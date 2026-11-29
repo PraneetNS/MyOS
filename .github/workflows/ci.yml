@@ -46,6 +46,7 @@ jobs:
 
       - name: Build Kernel & Userland
         run: |
+          chmod +x tools/* userland/build.sh
           export MYOS_PREFIX=/opt/myos-cross
           export PATH=/opt/myos-cross/bin:$PATH
           make clean
@@ -157,6 +158,7 @@ jobs:
 
       - name: Build Everything
         run: |
+          chmod +x tools/* userland/build.sh
           export MYOS_PREFIX=/opt/myos-cross
           export PATH=/opt/myos-cross/bin:$PATH
           make clean
