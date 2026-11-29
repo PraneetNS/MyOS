@@ -72,7 +72,7 @@ time.sleep(1)
 # 1. Musl Libc Regression Suite
 assert run_cmd("musltest.elf", expect_pattern="ALL MUSL TESTS PASSED", timeout=20)
 
-# 2. BusyBox Applets Verification
+# 2. BusyBox Applets Smoke Test (26 cases)
 assert run_cmd("busybox --help", expect_pattern="Currently defined functions:", timeout=15)
 assert run_cmd("busybox echo HELLO_FROM_BUSYBOX", expect_pattern="HELLO_FROM_BUSYBOX", timeout=10)
 assert run_cmd("busybox uname -a", expect_pattern="6.1.0-myos", timeout=10)

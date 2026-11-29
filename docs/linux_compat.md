@@ -31,7 +31,7 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 | Software | Variant / Version | Status | Notes |
 |---|---|---|---|
 | **Musl Libc** | Static binaries | **PASS** | Stdio, malloc/mmap, stat, symlinks, fork, pipes, waitpid, signals |
-| **BusyBox** | 1.36.1 (static musl) | **PASS** | Full suite: ash, sed, awk, sort, uniq, tr, cut, xargs, tar, gzip, find -exec, diff, cp -r, ln -s, chmod, date, etc. |
+| **BusyBox** | 1.36.1 (static musl) | **PASS** | 26-case smoke test (ash, sed, awk, sort, uniq, tr, cut, xargs, tar, gzip, find -exec, diff, cp -r, ln -s, chmod, date, etc.); upstream testsuite: 912 passed, 19 failed, 5 skipped |
 | **Lua** | 5.4.6 (static musl) | **PASS** | Full language interpreter, expression evaluation (`6*7 = 42`) |
 | **MicroPython** | MicroPython 3.4.0 unix minimal | **PASS** | Python 3.4-compatible subset, AST execution, `sys.version`, standard objects, math |
 | **TCC (Tiny C Compiler)** | 0.9.28rc (static musl) | **PASS** | **Self-hosting**: compiles `/hello.c` to static ELF64 on MyOS and executes natively |

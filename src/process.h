@@ -182,6 +182,18 @@ typedef struct process {
     char  exe_path[256];        /* Executable path for /proc/self/exe */
     uint32_t umask_val;         /* File mode creation mask */
     uint64_t logged_unimpl_syscalls[8]; /* Bitmap of logged unhandled syscall numbers (0..511) */
+
+    /* Exec cost and page fault metrics */
+    uint64_t exec_lookup_cycles;
+    uint64_t exec_read_cycles;
+    uint64_t exec_read_bytes;
+    uint64_t exec_bcache_hits;
+    uint64_t exec_bcache_misses;
+    uint64_t exec_map_cycles;
+    uint64_t page_fault_count;
+    uint64_t page_fault_cycles;
+    uint64_t page_fault_bcache_hits;
+    uint64_t page_fault_bcache_misses;
 } process_t;
 
 void process_init_table(int use_kshell);

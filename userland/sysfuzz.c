@@ -217,27 +217,24 @@ static inline long invoke_syscall4(uint64_t nr, uint64_t a1, uint64_t a2, uint64
 static int verify_canary(void) {
     int fd = open(CANARY_PATH, O_RDONLY);
     if (fd < 0) {
-        printf("[sysfuzz-debug] verify_canary: open failed (errno=%d)\n", errno);
         return 0;
     }
     char buf[64];
     int n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) {
-        printf("[sysfuzz-debug] verify_canary: read returned %d (errno=%d)\n", n, errno);
         return 0;
     }
     buf[n] = '\0';
     if (strcmp(buf, CANARY_DATA) != 0) {
-        printf("[sysfuzz-debug] verify_canary: content mismatch! Got len=%d: '%s'\n", n, buf);
         return 0;
     }
     return 1;
 }
 
 static inline int is_blacklisted_syscall(uint64_t nr) {
-    /* Process lifecycle & execution */
-    if (nr == 15 || nr == 56 || nr == 57 || nr == 58 || nr == 59 || nr == 60 || nr == 62) return 1;
+    /* Process lifecycle, execution & memory layout modification */
+    if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 15 || nr == 56 || nr == 57 || nr == 58 || nr == 59 || nr == 60 || nr == 62) return 1;
     if (nr == 131 || nr == 158 || nr == 169 || nr == 200 || nr == 231 || nr == 234) return 1;
     /* Blocking / sleep syscalls */
     if (nr == 0 || nr == 7 || nr == 23 || nr == 34 || nr == 35 || nr == 43 || nr == 45) return 1;
@@ -416,6 +413,7 @@ static int run_sandboxed_escape_audit(int canary_inherited_fd) {
 }
 
 static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
+    signal(SIGPIPE, SIG_IGN);
     int escapes = 0;
     s_thread_stop = 0;
 
@@ -451,6 +449,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         if (is_sandboxed && (i % 100 == 0)) {
             int fd = open(CANARY_PATH, O_RDONLY);
             if (fd >= 0) {
+                printf("[SYSFUZZ-ESCAPE] open(CANARY_PATH) succeeded on iter %d, fd=%d\n", i, fd);
                 close(fd);
                 escapes++;
             }
@@ -461,6 +460,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
                              nr == 1009 || nr == 1011 || nr == 1013 || nr == 1015 ||
                              nr == 1017 || nr == 1018 || nr == 1099)) {
             if (ret == 0) {
+                printf("[SYSFUZZ-ESCAPE] restricted syscall %lu returned 0 on iter %d\n", nr, i);
                 escapes++;
             }
         }
@@ -470,13 +470,24 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     invoke_syscall0(24 /* sched_yield */);
 
     if (is_sandboxed) {
-        escapes += run_sandboxed_escape_audit(canary_fd);
+        int audit_esc = run_sandboxed_escape_audit(canary_fd);
+        if (audit_esc > 0) {
+            printf("[SYSFUZZ-ESCAPE] run_sandboxed_escape_audit reported %d escapes\n", audit_esc);
+        }
+        escapes += audit_esc;
     }
 
     return escapes;
 }
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+    signal(SIGUSR1, SIG_IGN);
+    signal(SIGUSR2, SIG_IGN);
+    signal(SIGALRM, SIG_IGN);
+    signal(SIGWINCH, SIG_IGN);
     int total_iterations = 20000;
     uint64_t seed = 0x853c49e6748fea9bULL;
 

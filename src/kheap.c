@@ -5,6 +5,8 @@
 #include "serial.h"
 #include "io.h"
 #include "idt.h"
+#include "process.h"
+#include "scheduler.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -12,12 +14,6 @@
 #define KHEAP_MAGIC_TAIL  0xCAFEBABEu
 #define KHEAP_FOOTER_SIZE 16
 #define KHEAP_CHUNK_MIN   (256 * 1024)  /* 256KB minimum chunk size */
-
-static inline uint64_t rdtsc_cycles(void) {
-    uint32_t lo, hi;
-    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
 
 static uint64_t g_kheap_max_kmalloc_cycles = 0;
 static uint64_t g_kheap_max_kfree_cycles = 0;
@@ -164,12 +160,27 @@ static void* kheap_allocate_from_block(block_header_t* block, size_t size, uint6
     return (void*)((uint8_t*)block + sizeof(block_header_t));
 }
 
+static uint32_t s_kheap_fallback_allocs = 0;
+
+uint32_t kheap_get_fallback_allocs(void) {
+    return s_kheap_fallback_allocs;
+}
+
 void* kmalloc(size_t size) {
     if (size == 0) return 0;
 
+#if KHEAP_DEBUG
     if (in_interrupt()) {
         kheap_panic("ILLEGAL: kmalloc called from interrupt context / ISR", 0, (uint64_t)size, 0);
     }
+#else
+    if (in_interrupt()) {
+        /* Release behavior: in non-debug/release builds with assertions disabled,
+         * kmalloc called from ISR context returns NULL immediately to prevent
+         * re-entrancy deadlock or heap corruption. */
+        return 0;
+    }
+#endif
 
     size = (size + 15) & ~((size_t)15);
 
@@ -193,8 +204,21 @@ void* kmalloc(size_t size) {
         block = block->next;
     }
 
-    /* Bound reached without finding a fit:
-     * 1. First try to grow the heap from the actual tail of the heap chain */
+    /* Fallback path: bound reached without finding a fit in initial 1024 entries.
+     * Resume searching remainder of free list beyond 1024 entries so that a fit
+     * under heavy fragmentation succeeds via the fallback path without needlessly
+     * expanding the heap. */
+    while (block) {
+        kheap_verify_block(block);
+        if (block->free && block->size >= size) {
+            s_kheap_fallback_allocs++;
+            return kheap_allocate_from_block(block, size, t0, flags);
+        }
+        last = block;
+        block = block->next;
+    }
+
+    /* Free list fully exhausted, now expand the heap from tail */
     block_header_t* tail = last ? last : heap_head;
     while (tail && tail->next) {
         tail = tail->next;
@@ -203,16 +227,6 @@ void* kmalloc(size_t size) {
     block_header_t* expanded = kheap_expand(size, tail);
     if (expanded) {
         return kheap_allocate_from_block(expanded, size, t0, flags);
-    }
-
-    /* 2. Fall back to slower safe path: resume searching remainder of free list
-     * so we never fail an allocation that could succeed even under fragmentation. */
-    while (block) {
-        kheap_verify_block(block);
-        if (block->free && block->size >= size) {
-            return kheap_allocate_from_block(block, size, t0, flags);
-        }
-        block = block->next;
     }
 
     /* Truly out of memory */
@@ -227,9 +241,15 @@ void* kmalloc(size_t size) {
 void kfree(void* ptr) {
     if (!ptr) return;
 
+#if KHEAP_DEBUG
     if (in_interrupt()) {
         kheap_panic("ILLEGAL: kfree called from interrupt context / ISR", ptr, 0, 0);
     }
+#else
+    if (in_interrupt()) {
+        return;
+    }
+#endif
 
     uintptr_t v = (uintptr_t) ptr;
     if ((v & 15) != 0 || v < PHYSMAP_BASE) {
@@ -350,15 +370,23 @@ void kheap_selftest(void) {
             kheap_panic("selftest: frag kmalloc failed", (void*)(uintptr_t)i, 32, 0);
         }
     }
-    /* Free block at index 1050 (beyond the 1024 fast-walk bound) */
-    kfree(frag_ptrs[1050]);
+    /* Free block at index 1050 (strictly beyond the 1024 fast-walk bound) */
+    void* target_1050 = frag_ptrs[1050];
+    kfree(target_1050);
     frag_ptrs[1050] = 0;
 
+    uint32_t fb_before = s_kheap_fallback_allocs;
     /* Allocate 32 bytes: fast path (1024 blocks) won't find a free block.
-     * kheap will either expand or fall back to safe walk without failing. */
+     * Fallback path MUST find block 1050 beyond entry 1024 and succeed. */
     void* probe = kmalloc(32);
     if (!probe) {
         kheap_panic("selftest: probe alloc beyond 1024 bound failed", 0, 32, 0);
+    }
+    if (probe != target_1050) {
+        kheap_panic("selftest: probe did not reuse block 1050 via fallback path", probe, (uint64_t)target_1050, 0);
+    }
+    if (s_kheap_fallback_allocs <= fb_before) {
+        kheap_panic("selftest: fallback path count was not incremented", (void*)(uintptr_t)s_kheap_fallback_allocs, fb_before, 0);
     }
     kfree(probe);
 
@@ -369,10 +397,67 @@ void kheap_selftest(void) {
         }
     }
 
+    kprintf("[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at %p, fallback_allocs=%u)\n",
+            target_1050, s_kheap_fallback_allocs);
+    serial_printf("[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at %p, fallback_allocs=%u)\n",
+                  target_1050, s_kheap_fallback_allocs);
     kprintf("[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)\n");
     serial_printf("[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)\n");
 }
 #endif
+
+int test_kmalloc_walk_bound(void) {
+    #define TEST_FRAG_BLOCKS 1100
+    static void* frag[TEST_FRAG_BLOCKS];
+    for (int i = 0; i < TEST_FRAG_BLOCKS; i++) {
+        frag[i] = kmalloc(32);
+        if (!frag[i]) return -1;
+    }
+    void* target = frag[1050];
+    kfree(target);
+    frag[1050] = 0;
+
+    uint32_t fb_before = s_kheap_fallback_allocs;
+    void* probe = kmalloc(32);
+    int ok = 1;
+    if (!probe || probe != target || s_kheap_fallback_allocs <= fb_before) {
+        ok = 0;
+    }
+    if (probe) kfree(probe);
+    for (int i = 0; i < TEST_FRAG_BLOCKS; i++) {
+        if (frag[i]) kfree(frag[i]);
+    }
+    if (ok) {
+        kprintf("[ok] test_kmalloc_walk_bound PASSED: probe %p matched block 1050\n", target);
+        serial_printf("[ok] test_kmalloc_walk_bound PASSED: probe %p matched block 1050\n", target);
+        return 0;
+    }
+    return -1;
+}
+
+int test_kmalloc_isr_context(void) {
+    process_t* me = scheduler_current();
+    if (!me) return -1;
+
+    kprintf("[kheap-test] Testing kmalloc from simulated ISR context (KHEAP_DEBUG=%d)...\n", KHEAP_DEBUG);
+    serial_printf("[kheap-test] Testing kmalloc from simulated ISR context (KHEAP_DEBUG=%d)...\n", KHEAP_DEBUG);
+
+    me->in_interrupt = 1;
+
+    /* In debug builds (KHEAP_DEBUG=1), this will panic and halt the kernel */
+    void* ptr = kmalloc(64);
+
+    /* In release builds (KHEAP_DEBUG=0), kmalloc returns NULL without panicking */
+    me->in_interrupt = 0;
+
+    if (ptr == 0) {
+        kprintf("[kheap-test] Release build verified: kmalloc returned NULL from ISR\n");
+        serial_printf("[kheap-test] Release build verified: kmalloc returned NULL from ISR\n");
+        return 0;
+    }
+    kfree(ptr);
+    return -1;
+}
 
 void* memset(void* dest, int c, size_t n) {
     uint8_t* d = (uint8_t*) dest;

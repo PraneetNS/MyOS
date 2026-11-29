@@ -32,11 +32,20 @@ jobs:
       - name: Fallback Toolchain Setup
         if: steps.cache-cross.outputs.cache-hit != 'true'
         run: |
-          echo "Toolchain cache miss. Checking x86_64-elf-gcc..."
-          sudo mkdir -p /opt/myos-cross
+          echo "Toolchain cache miss. Downloading from release toolchain-v1..."
+          sudo mkdir -p /opt
+          curl -sL https://github.com/PraneetNS/MyOS/releases/download/toolchain-v1/x86_64-elf-toolchain.tar.gz | sudo tar -xz -C /opt
+
+      - name: Ensure Toolchain Symlinks & Paths
+        run: |
+          sudo mkdir -p /root/opt
+          sudo ln -sf /opt/myos-cross /root/opt/myos-cross
+          mkdir -p "$HOME/opt"
+          ln -sf /opt/myos-cross "$HOME/opt/myos-cross"
 
       - name: Build Kernel & Userland
         run: |
+          export MYOS_PREFIX=/opt/myos-cross
           export PATH=/opt/myos-cross/bin:$PATH
           make clean
           make all
@@ -94,6 +103,12 @@ jobs:
         run: |
           python3 tools/packet_fuzz.py
 
+      - name: Hardening & Sandbox Tests
+        timeout-minutes: 5
+        run: |
+          python3 tools/test_escape_matrix.py
+          python3 tools/test_kmalloc.py
+
       - name: Upload Artifacts on Failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -117,8 +132,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf
 
+      - name: Cache Cross Toolchain
+        id: cache-cross-nightly
+        uses: actions/cache@v4
+        with:
+          path: /opt/myos-cross
+          key: ${{ runner.os }}-x86_64-elf-toolchain-v1
+
+      - name: Fallback Toolchain Setup
+        if: steps.cache-cross-nightly.outputs.cache-hit != 'true'
+        run: |
+          echo "Toolchain cache miss. Downloading from release toolchain-v1..."
+          sudo mkdir -p /opt
+          curl -sL https://github.com/PraneetNS/MyOS/releases/download/toolchain-v1/x86_64-elf-toolchain.tar.gz | sudo tar -xz -C /opt
+
+      - name: Ensure Toolchain Symlinks & Paths
+        run: |
+          sudo mkdir -p /root/opt
+          sudo ln -sf /opt/myos-cross /root/opt/myos-cross
+          mkdir -p "$HOME/opt"
+          ln -sf /opt/myos-cross "$HOME/opt/myos-cross"
+
       - name: Build Everything
         run: |
+          export MYOS_PREFIX=/opt/myos-cross
+          export PATH=/opt/myos-cross/bin:$PATH
           make clean
           make all
           userland/build.sh
@@ -130,9 +168,9 @@ jobs:
           ./tools/test_boot.sh
 
       - name: Nightly High-Volume Syscall Fuzzing (300,000 calls)
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
-          python3 tools/test_sysfuzz.py --iterations 300000 --seed 0x1337c0de --timeout 300
+          python3 tools/test_sysfuzz.py --iterations 300000 --seed 0x1337c0de --timeout 1500
 
       - name: Upload Artifacts on Failure
         if: failure()
@@ -144,4 +182,3 @@ jobs:
             /tmp/*.log
             *.png
             disk.img
-

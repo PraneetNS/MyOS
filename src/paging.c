@@ -13,6 +13,8 @@
 #include "tmpfs.h"
 #include "kstack.h"
 #include "kmutex.h"
+#include "bcache.h"
+#include "io.h"
 
 extern void paging_flush(uint64_t pml4_phys);
 extern void invlpg_page(uint64_t vaddr);
@@ -176,6 +178,10 @@ static void page_fault_handler(struct registers* regs) {
                     }
                 }
 
+                uint64_t pf_start = rdtsc_cycles();
+                uint64_t pf_bh_before = 0, pf_bm_before = 0;
+                bcache_get_stats(&pf_bh_before, &pf_bm_before);
+
                 uint64_t frame_phys = pmm_alloc_frame();
                 if (!frame_phys) {
                     serial_printf("[pf] OOM: cannot allocate frame for PID %d\n", proc->pid);
@@ -207,6 +213,15 @@ static void page_fault_handler(struct registers* regs) {
                 }
 
                 invlpg_page(page_va);
+
+                uint64_t pf_bh_after = 0, pf_bm_after = 0;
+                bcache_get_stats(&pf_bh_after, &pf_bm_after);
+                if (proc) {
+                    proc->page_fault_count++;
+                    proc->page_fault_cycles += (rdtsc_cycles() - pf_start);
+                    proc->page_fault_bcache_hits += (pf_bh_after - pf_bh_before);
+                    proc->page_fault_bcache_misses += (pf_bm_after - pf_bm_before);
+                }
                 return;
             }
         }

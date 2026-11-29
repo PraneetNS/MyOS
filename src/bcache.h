@@ -17,4 +17,7 @@ int bcache_write(uint32_t lba, const uint8_t* in);
 /* Flushes all dirty cached blocks to disk and triggers ATA cache flush. Returns 0 on success, -1 on error. */
 int bcache_sync(void);
 
+void bcache_get_stats(uint64_t* hits, uint64_t* misses);
+void bcache_reset_stats(void);
+
 #endif

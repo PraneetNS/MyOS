@@ -318,8 +318,9 @@ void futex_handle_thread_exit(process_t* p) {
     /* 1. Clear child TID if registered */
     if (p->clear_child_tid) {
         uint32_t zero = 0;
-        copy_to_user(p->clear_child_tid, &zero, sizeof(zero));
-        futex_wake((uint32_t*)p->clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY);
+        if (copy_to_user(p->clear_child_tid, &zero, sizeof(zero)) == 0) {
+            futex_wake((uint32_t*)p->clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY);
+        }
         p->clear_child_tid = 0;
     }
 

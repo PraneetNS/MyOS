@@ -312,3 +312,21 @@ Any physical frame allocated by `pmm_alloc_frame()` (e.g. `frame_phys`) is acces
   - `CR4.SMEP`: Prevents supervisor execution from user space.
   - `CR4.SMAP`: Blocks supervisor data access to user space without explicit `stac` / `clac` (`user_access_begin()` / `user_access_end()`).
   - `ASLR`: Randomizes userspace `mmap` allocations with 17 bits of CSPRNG page entropy.
+
+### 7.3 Kernel Heap Hardening & ISR Safety
+- **Free-List Walk Bound & Fragmentation Fallback**:
+  - `kmalloc` initially bounds its free-list scan to the first 1,024 blocks (`KHEAP_FAST_WALK_LIMIT`) to ensure predictable, bounded allocation latency under normal operation.
+  - If no suitable free block is found within the first 1,024 entries (e.g. under severe heap fragmentation where a freed block exists beyond entry 1,024), `kmalloc` does not fail or blindly over-expand the heap. Instead, it enters a dedicated **fallback path** that continues traversing the remaining free-list entries.
+  - Verified by self-test and `SYS_TEST_HARDENING` (type 3), where 1,100 blocks are allocated and entry 1,050 is freed: `kmalloc` successfully finds and reuses block 1,050 via the fallback path (`fallback_allocs` incremented) without expanding the heap.
+- **ISR Context Protection & Debug vs Release Behavior**:
+  - Kernel heap allocation (`kmalloc`) and deallocation (`kfree`) are non-reentrant and take heap spinlocks; invoking them from interrupt context (ISR) risks deadlock and heap metadata corruption.
+  - **Debug Builds (`KHEAP_DEBUG=1`)**:
+    - When `in_interrupt()` is true, `kmalloc()` and `kfree()` immediately trigger a kernel panic:
+      `KERNEL PANIC [kheap]: ILLEGAL: kmalloc called from interrupt context / ISR`
+    - Halts the kernel and logs register state to serial for rapid post-mortem debugging.
+  - **Release Builds (`KHEAP_DEBUG=0`)**:
+    - Assertions and panics are compiled out to maximize availability.
+    - If `kmalloc()` is called when `in_interrupt()` is detected, it safely returns `NULL` (`0`) immediately without touching heap structures or locks.
+    - If `kfree()` is called from an ISR, it safely no-ops and returns immediately.
+    - Verified via `SYS_TEST_HARDENING` (type 4) across both debug and release binaries.
+

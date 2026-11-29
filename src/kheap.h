@@ -14,6 +14,9 @@ void kfree(void* ptr);
 
 uint64_t kheap_get_max_kmalloc_cycles(void);
 uint64_t kheap_get_max_kfree_cycles(void);
+uint32_t kheap_get_fallback_allocs(void);
+int test_kmalloc_walk_bound(void);
+int test_kmalloc_isr_context(void);
 
 void* memset(void* dest, int c, size_t n);
 void* memcpy(void* dest, const void* src, size_t n);

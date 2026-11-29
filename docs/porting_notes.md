@@ -106,7 +106,7 @@ MyOS produces a hybrid bootable ISO (`myos.iso`) compatible with both legacy BIO
    - Core Linux syscall coverage: 144 of 145 defined core calls implemented (99.3%).
    - Verified static software stack:
      - Musl libc regression test (`userland/musltest.elf`): 100% PASS (memory, stdio, stat, symlinks, fork, pipes, waitpid, signals, procfs).
-     - BusyBox 1.36.1: Full multi-call applet suite functional (`ash`, `ls`, `cat`, `grep`, `head`, `tail`, `wc`, `uname`, `find`, `test`, `printf`, `true`).
+     - BusyBox 1.36.1: 26-case smoke test verified (upstream testsuite passes 912 tests) (`ash`, `ls`, `cat`, `grep`, `head`, `tail`, `wc`, `uname`, `find`, `test`, `printf`, `true`).
      - Lua 5.4.6: Interactive and one-liner execution functional (`LUA_RESULT=42`).
      - MicroPython 3.4 unix: Standard Python script execution functional (`PYTHON_SYS_VERSION=3.4.0`).
      - Tiny C Compiler (TCC 0.9.28rc): **Self-hosting achieved**. Successfully compiles C source (`/hello.c`) to native static ELF64 on MyOS and executes.

@@ -48,4 +48,10 @@ static inline void irq_restore(uint64_t flags) {
     asm volatile ("pushq %0; popfq" : : "r"(flags) : "memory");
 }
 
+static inline uint64_t rdtsc_cycles(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 #endif

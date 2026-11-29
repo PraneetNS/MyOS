@@ -183,9 +183,9 @@ _start:
     or $0x00000900, %eax   /* LME (bit 8) | NXE (bit 11) */
     wrmsr
 
-    /* 10. Enable Paging (PG) and Protection (PE) in CR0 */
+    /* 10. Enable Paging (PG), Write-Protect (WP) and Protection (PE) in CR0 */
     mov %cr0, %eax
-    or $0x80000001, %eax   /* PG (bit 31) | PE (bit 0) */
+    or $0x80010001, %eax   /* PG (bit 31) | WP (bit 16) | PE (bit 0) */
     mov %eax, %cr0
 
     /* 11. Load 64-bit GDT */

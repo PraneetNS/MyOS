@@ -13,6 +13,18 @@ typedef struct {
 static bcache_entry_t cache[BCACHE_NUM_BLOCKS];
 static uint32_t access_counter = 0;
 static kmutex_t bcache_mutex;
+static uint64_t bcache_hits = 0;
+static uint64_t bcache_misses = 0;
+
+void bcache_get_stats(uint64_t* hits, uint64_t* misses) {
+    if (hits) *hits = bcache_hits;
+    if (misses) *misses = bcache_misses;
+}
+
+void bcache_reset_stats(void) {
+    bcache_hits = 0;
+    bcache_misses = 0;
+}
 
 void bcache_init(void) {
     kmutex_init(&bcache_mutex, "bcache");
@@ -67,6 +79,7 @@ int bcache_read(uint32_t lba, uint8_t* out) {
     access_counter++;
     int slot = find_slot(lba);
     if (slot >= 0) {
+        bcache_hits++;
         cache[slot].last_used = access_counter;
         for (int i = 0; i < BCACHE_BLOCK_SIZE; i++) {
             out[i] = cache[slot].data[i];
@@ -74,6 +87,8 @@ int bcache_read(uint32_t lba, uint8_t* out) {
         kmutex_unlock(&bcache_mutex);
         return 0;
     }
+
+    bcache_misses++;
 
     /* Miss: pick victim and read from ATA (interrupts enabled) */
     slot = pick_victim();

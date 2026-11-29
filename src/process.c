@@ -618,6 +618,12 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     if ((clone_flags & CLONE_THREAD) && !(clone_flags & CLONE_SIGHAND)) {
         return -EINVAL;
     }
+    if ((clone_flags & CLONE_THREAD) && !(clone_flags & CLONE_VM)) {
+        return -EINVAL;
+    }
+    if ((clone_flags & CLONE_VM) && !(clone_flags & CLONE_THREAD)) {
+        return -EINVAL;
+    }
 
     if (parent->agent_id > 0) {
         if (clone_flags & CLONE_THREAD) {

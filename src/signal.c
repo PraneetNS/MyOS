@@ -6,6 +6,7 @@
 #include "uaccess.h"
 #include "timer.h"
 #include "fpu.h"
+#include "agent.h"
 #include <string.h>
 
 typedef enum {
@@ -99,6 +100,7 @@ int sig_send_pid(int pid, int sig) {
         process_t* p = process_find_by_pid(pid);
         if (!p) return -ESRCH;
         if (me && me->agent_id > 0 && p->agent_id != me->agent_id) {
+            agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "kill outside sandbox denied");
             return -EPERM;
         }
         if (sig == 0) return 0;

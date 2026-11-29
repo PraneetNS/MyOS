@@ -175,6 +175,10 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
         vmm_unmap_user_page(&proc->as, va);
     }
 
+    if (proc->group && proc->group->vma_list) {
+        proc->vma_list = proc->group->vma_list;
+    }
+
     vma_t** curr_ptr = &proc->vma_list;
     while (*curr_ptr) {
         vma_t* vma = *curr_ptr;
@@ -233,6 +237,10 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
         }
     }
 
+    if (proc->group) {
+        proc->group->vma_list = proc->vma_list;
+    }
+
     return 0;
 }
 
@@ -254,6 +262,10 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     if (prot & 0x1) vprot |= VMA_PROT_READ;
     if (prot & 0x2) vprot |= VMA_PROT_WRITE;
     if (prot & 0x4) vprot |= VMA_PROT_EXEC;
+
+    if (proc->group && proc->group->vma_list) {
+        proc->vma_list = proc->group->vma_list;
+    }
 
     vma_t** curr_ptr = &proc->vma_list;
     while (*curr_ptr) {
@@ -332,6 +344,10 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
             curr_ptr = &right_vma->next;
             continue;
         }
+    }
+
+    if (proc->group) {
+        proc->group->vma_list = proc->vma_list;
     }
 
     return 0;

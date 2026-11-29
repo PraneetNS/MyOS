@@ -12,6 +12,7 @@
 #include "serial.h"
 #include "keyboard.h"
 #include "bcache.h"
+#include "io.h"
 #include "vfs.h"
 #include "errno.h"
 #include "timer.h"
@@ -708,8 +709,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                         futex_handle_thread_exit(other);
                         if (other->clear_child_tid) {
                             int zero = 0;
-                            copy_to_user(other->clear_child_tid, &zero, sizeof(int));
-                            futex_wake((uint32_t*)other->clear_child_tid, 1, 0xFFFFFFFF);
+                            if (copy_to_user(other->clear_child_tid, &zero, sizeof(int)) == 0) {
+                                futex_wake((uint32_t*)other->clear_child_tid, 1, 0xFFFFFFFF);
+                            }
                             other->clear_child_tid = 0;
                         }
                         if (other->agent_id > 0) {
@@ -923,6 +925,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             ep->kname[ki] = '\0';
             ep->resolved_canon[0] = '\0';
 
+            uint64_t t_lookup_start = rdtsc_cycles();
             vnode_t* vn = 0;
             if (vfs_resolve_path_ex(ep->kname, me->cwd, &vn, 1, ep->resolved_canon, sizeof(ep->resolved_canon)) != 0 || !vn) {
                 ep->bin_path[0] = '/'; ep->bin_path[1] = 'b'; ep->bin_path[2] = 'i'; ep->bin_path[3] = 'n'; ep->bin_path[4] = '/';
@@ -938,6 +941,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
+            uint64_t t_lookup_cycles = rdtsc_cycles() - t_lookup_start;
 
             if (me->agent_id > 0 && ep->resolved_canon[0]) {
                 int aerr = agent_check_access(me, CAP_EXEC, ep->resolved_canon, "exec");
@@ -1053,7 +1057,18 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
+            uint64_t bc_hits_before = 0, bc_miss_before = 0;
+            bcache_get_stats(&bc_hits_before, &bc_miss_before);
+            uint64_t t_read_start = rdtsc_cycles();
+
             int n = vn->ops->read(vn, 0, buf, vn->size);
+
+            uint64_t t_read_cycles = rdtsc_cycles() - t_read_start;
+            uint64_t bc_hits_after = 0, bc_miss_after = 0;
+            bcache_get_stats(&bc_hits_after, &bc_miss_after);
+            uint64_t bc_hits = bc_hits_after - bc_hits_before;
+            uint64_t bc_misses = bc_miss_after - bc_miss_before;
+
             if (n <= 0) {
                 vnode_unref(vn);
                 kfree(buf);
@@ -1122,6 +1137,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
+            uint64_t t_map_start = rdtsc_cycles();
             address_space_t new_as = vmm_create_address_space();
             if (!new_as.pml4) {
                 vnode_unref(vn);
@@ -1150,8 +1166,26 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOEXEC;
                 break;
             }
+            uint64_t t_map_cycles = rdtsc_cycles() - t_map_start;
             vnode_unref(vn);
             kfree(buf);
+
+            me->exec_lookup_cycles = t_lookup_cycles;
+            me->exec_read_cycles   = t_read_cycles;
+            me->exec_read_bytes    = (uint64_t)n;
+            me->exec_bcache_hits   = bc_hits;
+            me->exec_bcache_misses = bc_misses;
+            me->exec_map_cycles    = t_map_cycles;
+            me->page_fault_count   = 0;
+            me->page_fault_cycles  = 0;
+            me->page_fault_bcache_hits   = 0;
+            me->page_fault_bcache_misses = 0;
+
+            serial_printf("[EXEC_METRICS] %s (size: %lu bytes): lookup=%lu cycles, read=%lu cycles (bcache: %lu hits, %lu misses), map=%lu cycles\n",
+                          ep->kname, (unsigned long)n,
+                          (unsigned long)t_lookup_cycles, (unsigned long)t_read_cycles,
+                          (unsigned long)bc_hits, (unsigned long)bc_misses,
+                          (unsigned long)t_map_cycles);
 
             /* Close file descriptors marked with FD_CLOEXEC */
             for (int fd = 0; fd < MAX_FDS; fd++) {
@@ -1170,8 +1204,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                         futex_handle_thread_exit(other);
                         if (other->clear_child_tid) {
                             int zero = 0;
-                            copy_to_user(other->clear_child_tid, &zero, sizeof(int));
-                            futex_wake((uint32_t*)other->clear_child_tid, 1, 0xFFFFFFFF);
+                            if (copy_to_user(other->clear_child_tid, &zero, sizeof(int)) == 0) {
+                                futex_wake((uint32_t*)other->clear_child_tid, 1, 0xFFFFFFFF);
+                            }
+                            other->clear_child_tid = 0;
                         }
                         if (other->agent_id > 0) agent_thread_exited(other->agent_id);
                         if (other->kernel_stack_base) {
@@ -2342,6 +2378,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int* tidptr = (int*) regs->ebx;
             process_t* me = scheduler_current();
             if (me) {
+                if (tidptr && validate_user_buffer(tidptr, sizeof(int), 1) != 0) {
+                    regs->eax = (uint64_t) -EFAULT;
+                    break;
+                }
                 me->clear_child_tid = tidptr;
                 regs->eax = (uint64_t) me->tid;
             } else {
@@ -3100,6 +3140,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint64_t) -ENOMEM;
                 break;
             }
+            if (me->group) {
+                me->group->vma_list = me->vma_list;
+            }
 
             if (is_device && file && file->ops && file->ops->mmap) {
                 int mr = file->ops->mmap(file, new_vma);
@@ -3260,6 +3303,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             if (me->agent_id > 0 && target->agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "setpgid outside sandbox denied");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -3741,27 +3785,35 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             const struct sockaddr* uaddr = (const struct sockaddr*) regs->ecx;
             uint32_t addrlen = (uint32_t) regs->edx;
 
-            if (addrlen > sizeof(struct sockaddr_un) + 128) {
+            if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_un) + 128) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
             int err = validate_user_buffer(uaddr, addrlen, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
 
+            struct sockaddr_un kun;
+            memset(&kun, 0, sizeof(kun));
+            uint32_t to_copy = addrlen < sizeof(kun) ? addrlen : sizeof(kun);
+            if (copy_from_user(&kun, uaddr, to_copy) != 0) {
+                regs->eax = (uint32_t) -EFAULT;
+                break;
+            }
+            kun.sun_path[sizeof(kun.sun_path) - 1] = '\0';
+
             process_t* me = scheduler_current();
-            if (me->agent_id > 0 && uaddr) {
-                const struct sockaddr_un* un = (const struct sockaddr_un*) uaddr;
-                if (un->sun_family == 1) { /* AF_UNIX */
-                    if (kstrstr(un->sun_path, "approval.sock") ||
-                        kstrstr(un->sun_path, "intent.sock") ||
-                        kstrstr(un->sun_path, "display.sock")) {
+            if (me->agent_id > 0) {
+                if (kun.sun_family == 1) { /* AF_UNIX */
+                    if (kstrstr(kun.sun_path, "approval.sock") ||
+                        kstrstr(kun.sun_path, "intent.sock") ||
+                        kstrstr(kun.sun_path, "display.sock")) {
                         agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "bind to system socket denied");
                         regs->eax = (uint32_t) -EACCES;
                         break;
                     }
-                    int aerr = agent_check_access(me, CAP_FS_WRITE, un->sun_path, "bind");
+                    int aerr = agent_check_access(me, CAP_FS_WRITE, kun.sun_path, "bind");
                     if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
-                } else if (un->sun_family == 2) { /* AF_INET */
+                } else if (kun.sun_family == 2) { /* AF_INET */
                     agent_t* ag = agent_get_by_id(me->agent_id);
                     if (!ag || (!(ag->caps.mask & CAP_NET_RAW_INET))) {
                         agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "AF_INET bind denied: missing CAP_NET_RAW_INET");
@@ -3874,23 +3926,31 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             const struct sockaddr* uaddr = (const struct sockaddr*) regs->ecx;
             uint32_t addrlen = (uint32_t) regs->edx;
 
-            if (addrlen > sizeof(struct sockaddr_un) + 128) {
+            if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_un) + 128) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
             int err = validate_user_buffer(uaddr, addrlen, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
 
+            struct sockaddr_un kun;
+            memset(&kun, 0, sizeof(kun));
+            uint32_t to_copy = addrlen < sizeof(kun) ? addrlen : sizeof(kun);
+            if (copy_from_user(&kun, uaddr, to_copy) != 0) {
+                regs->eax = (uint32_t) -EFAULT;
+                break;
+            }
+            kun.sun_path[sizeof(kun.sun_path) - 1] = '\0';
+
             process_t* me = scheduler_current();
-            if (me->agent_id > 0 && uaddr) {
-                const struct sockaddr_un* un = (const struct sockaddr_un*) uaddr;
-                if (un->sun_family == 1) { /* AF_UNIX */
-                    if (kstrstr(un->sun_path, "approval.sock")) {
+            if (me->agent_id > 0) {
+                if (kun.sun_family == 1) { /* AF_UNIX */
+                    if (kstrstr(kun.sun_path, "approval.sock")) {
                         agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "connect to approval.sock denied");
                         regs->eax = (uint32_t) -EACCES;
                         break;
                     }
-                    if (kstrstr(un->sun_path, "intent.sock")) {
+                    if (kstrstr(kun.sun_path, "intent.sock")) {
                         agent_t* ag = agent_get_by_id(me->agent_id);
                         if (!ag || (!(ag->caps.mask & (CAP_BUS_CALL | CAP_BUS_PROVIDE)))) {
                             agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "connect to intent.sock denied: missing CAP_BUS_*");
@@ -3898,7 +3958,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                             break;
                         }
                     }
-                    if (kstrstr(un->sun_path, "display.sock")) {
+                    if (kstrstr(kun.sun_path, "display.sock")) {
                         agent_t* ag = agent_get_by_id(me->agent_id);
                         if (!ag || (!(ag->caps.mask & (CAP_WINDOW | CAP_WINDOW_OBSERVE | CAP_WINDOW_ACT)))) {
                             agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "connect to display.sock denied: missing CAP_WINDOW_*");
@@ -3906,9 +3966,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                             break;
                         }
                     }
-                    int aerr = agent_check_access(me, CAP_SOCKET_CONNECT, un->sun_path, "connect");
+                    int aerr = agent_check_access(me, CAP_SOCKET_CONNECT, kun.sun_path, "connect");
                     if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
-                } else if (un->sun_family == 2) { /* AF_INET */
+                } else if (kun.sun_family == 2) { /* AF_INET */
                     agent_t* ag = agent_get_by_id(me->agent_id);
                     if (!ag || (!(ag->caps.mask & (CAP_NET_RAW_INET | CAP_NET_HTTP)))) {
                         agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "AF_INET connect denied: missing CAP_NET_*");
@@ -4211,6 +4271,17 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
         case 46: /* SYS_SENDMSG */
         case 47: /* SYS_RECVMSG */ {
+            int sockfd = (int) regs->ebx;
+            process_t* me = scheduler_current();
+            if (sockfd < 0 || sockfd >= MAX_FDS || !me->fds[sockfd]) {
+                regs->eax = (uint32_t) -EBADF;
+                break;
+            }
+            if (me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "sendmsg/recvmsg SCM_RIGHTS denied");
+                regs->eax = (uint32_t) -EPERM;
+                break;
+            }
             /* SCM_RIGHTS / ancillary data passing is unsupported; return -EOPNOTSUPP */
             regs->eax = (uint32_t) -EOPNOTSUPP;
             break;
@@ -4218,6 +4289,35 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
         case 86:  /* SYS_LINK */
         case 265: /* SYS_LINKAT */ {
+            int olddirfd = (regs->eax == 86) ? AT_FDCWD : (int) regs->ebx;
+            const char* oldpath = (const char*) ((regs->eax == 86) ? regs->ebx : regs->ecx);
+            int newdirfd = (regs->eax == 86) ? AT_FDCWD : (int) regs->edx;
+            const char* newpath = (const char*) ((regs->eax == 86) ? regs->ecx : regs->esi);
+
+            int err = validate_user_string(oldpath);
+            if (err != 0) { regs->eax = (uint32_t) err; break; }
+            err = validate_user_string(newpath);
+            if (err != 0) { regs->eax = (uint32_t) err; break; }
+
+            process_t* me = scheduler_current();
+            const char* old_base = me->cwd;
+            const char* new_base = me->cwd;
+            err = resolve_dirfd_base(me, olddirfd, oldpath, &old_base);
+            if (err != 0) { regs->eax = (uint32_t) err; break; }
+            err = resolve_dirfd_base(me, newdirfd, newpath, &new_base);
+            if (err != 0) { regs->eax = (uint32_t) err; break; }
+
+            char old_full[PATH_MAX], new_full[PATH_MAX];
+            vfs_path_canonical(oldpath, old_base, old_full, sizeof(old_full));
+            vfs_path_canonical(newpath, new_base, new_full, sizeof(new_full));
+
+            if (me->agent_id > 0) {
+                int aerr = agent_check_access(me, CAP_FS_READ, old_full, "link_old");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                aerr = agent_check_access(me, CAP_FS_WRITE, new_full, "link_new");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+            }
+
             /* Hard links are not supported on FAT16 */
             regs->eax = (uint32_t) -EPERM;
             break;
@@ -4300,6 +4400,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_ATTACH: {
             process_t* me = scheduler_current();
             if (me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_ATTACH");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4312,6 +4413,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_KILL: {
             process_t* me = scheduler_current();
             if (me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_KILL");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4324,6 +4426,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_SUSPEND: {
             process_t* me = scheduler_current();
             if (me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_SUSPEND");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4336,6 +4439,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_RESUME: {
             process_t* me = scheduler_current();
             if (me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_RESUME");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4449,6 +4553,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_BUS_DAEMON_REGISTER: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_BUS_DAEMON_REGISTER");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4486,6 +4591,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_CHARGE_TOKENS: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_CHARGE_TOKENS");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4511,6 +4617,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_MODEL_DAEMON_REGISTER: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_MODEL_DAEMON_REGISTER");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4538,6 +4645,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_CHARGE_NET: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_CHARGE_NET");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4563,6 +4671,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_NET_DAEMON_REGISTER: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_NET_DAEMON_REGISTER");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4575,6 +4684,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_TEST_HARDENING: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_TEST_HARDENING");
                 regs->eax = (uint64_t) -EPERM;
                 break;
             }
@@ -4584,6 +4694,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint64_t) test_smap_behavior(ptr);
             } else if (type == 2) {
                 regs->eax = (uint64_t) test_smep_behavior(ptr);
+            } else if (type == 3) {
+                regs->eax = (uint64_t) test_kmalloc_walk_bound();
+            } else if (type == 4) {
+                regs->eax = (uint64_t) test_kmalloc_isr_context();
             } else {
                 regs->eax = (uint64_t) -EINVAL;
             }
@@ -4593,6 +4707,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case 1099: {
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: 1099");
                 regs->eax = (uint64_t) -EPERM;
                 break;
             }

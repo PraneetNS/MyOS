@@ -182,8 +182,9 @@ void scheduler_exit_current(int exit_status) {
     futex_handle_thread_exit(p);
     if (p->clear_child_tid) {
         int zero = 0;
-        copy_to_user(p->clear_child_tid, &zero, sizeof(int));
-        futex_wake((uint32_t*)p->clear_child_tid, 1, 0xFFFFFFFF);
+        if (copy_to_user(p->clear_child_tid, &zero, sizeof(int)) == 0) {
+            futex_wake((uint32_t*)p->clear_child_tid, 1, 0xFFFFFFFF);
+        }
         p->clear_child_tid = 0;
     }
 
@@ -197,6 +198,7 @@ void scheduler_exit_current(int exit_status) {
         p->exit_code = exit_status;
         p->state = PROC_ZOMBIE;
         p->as.pml4 = 0;
+        p->vma_list = NULL;
 
         vmm_switch_to_kernel();
         wake_waiters_for(p->tid);
@@ -206,6 +208,29 @@ void scheduler_exit_current(int exit_status) {
         }
 
         console_on_process_exit(exiting_pid);
+
+        if (p->exec_read_bytes > 0) {
+            serial_printf("\n============================================================\n"
+                          "[EXEC_BREAKDOWN] Process: %s (PID %d)\n"
+                          "  Binary size       : %lu bytes\n"
+                          "  1. Path lookup    : %lu cycles\n"
+                          "  2. File read      : %lu cycles (ATA PIO / bcache: %lu hits, %lu misses)\n"
+                          "  3. ELF mapping    : %lu cycles\n"
+                          "  4. Page faults    : %lu faults, %lu cycles (bcache: %lu hits, %lu misses)\n"
+                          "  Total Execve Cost : %lu cycles\n"
+                          "============================================================\n\n",
+                          p->name, p->pid, (unsigned long)p->exec_read_bytes,
+                          (unsigned long)p->exec_lookup_cycles,
+                          (unsigned long)p->exec_read_cycles,
+                          (unsigned long)p->exec_bcache_hits,
+                          (unsigned long)p->exec_bcache_misses,
+                          (unsigned long)p->exec_map_cycles,
+                          (unsigned long)p->page_fault_count,
+                          (unsigned long)p->page_fault_cycles,
+                          (unsigned long)p->page_fault_bcache_hits,
+                          (unsigned long)p->page_fault_bcache_misses,
+                          (unsigned long)(p->exec_lookup_cycles + p->exec_read_cycles + p->exec_map_cycles));
+        }
 
         /* Reparent children to PID 1 (init / shell) */
         for (int i = 0; i < MAX_PROCESSES; i++) {
