@@ -12,7 +12,7 @@ on:
 jobs:
   build-and-smoke:
     name: Build & Smoke Test
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -121,7 +121,7 @@ jobs:
 
   nightly-tests:
     name: Nightly Full Regression (Sessions 1-24)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout Code
