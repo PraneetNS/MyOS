@@ -38,6 +38,7 @@ jobs:
 
       - name: Ensure Toolchain Symlinks & Paths
         run: |
+          sudo chown -R $USER:$USER /opt/myos-cross
           sudo mkdir -p /root/opt
           sudo ln -sf /opt/myos-cross /root/opt/myos-cross
           mkdir -p "$HOME/opt"
@@ -148,6 +149,7 @@ jobs:
 
       - name: Ensure Toolchain Symlinks & Paths
         run: |
+          sudo chown -R $USER:$USER /opt/myos-cross
           sudo mkdir -p /root/opt
           sudo ln -sf /opt/myos-cross /root/opt/myos-cross
           mkdir -p "$HOME/opt"
