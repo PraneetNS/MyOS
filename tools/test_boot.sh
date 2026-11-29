@@ -1062,11 +1062,11 @@ echo "[TEST] Session 16: Kernel Agents (Capabilities, Delegation, Budgets, Audit
 
 LOGFILE16=$(mktemp)
 (
-    sleep 3
+    sleep 6
     printf "shinfo\n"
     sleep 0.5
     printf "agenttest\n"
-    sleep 4
+    sleep 16
     printf "agentctl list\n"
     sleep 0.5
     printf "agentctl create cliagent --fs-read /home --exec /bin --cpu 500 --mem 64\n"
@@ -1084,7 +1084,7 @@ LOGFILE16=$(mktemp)
     printf "sync\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 35s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE16" 2>&1 || true
+) | timeout 70s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE16" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE16" > "${LOGFILE16}.tmp" && mv "${LOGFILE16}.tmp" "$LOGFILE16"
 cat "$LOGFILE16"

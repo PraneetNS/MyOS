@@ -504,28 +504,15 @@ int shm_unlink(const char *name) {
 }
 
 /* Sleeping & Clock */
-struct kernel_timespec {
-    uint32_t tv_sec;
-    uint32_t tv_nsec;
-};
-
 int nanosleep(const struct timespec *req, struct timespec *rem) {
     if (!req) {
         errno = EFAULT;
         return -1;
     }
-    struct kernel_timespec kreq;
-    kreq.tv_sec = (uint32_t)req->tv_sec;
-    kreq.tv_nsec = (uint32_t)req->tv_nsec;
-    struct kernel_timespec krem = { 0, 0 };
-    int ret = __syscall2(SYS_NANOSLEEP, (long)&kreq, rem ? (long)&krem : 0);
-    if (rem && ret < 0) {
-        rem->tv_sec = krem.tv_sec;
-        rem->tv_nsec = krem.tv_nsec;
-    }
+    int ret = __syscall2(SYS_NANOSLEEP, (long)req, (long)rem);
     if (ret < 0) {
         errno = -ret;
-        return ret;
+        return -1;
     }
     return 0;
 }
@@ -549,14 +536,11 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
         errno = EFAULT;
         return -1;
     }
-    struct kernel_timespec ktp = { 0, 0 };
-    int ret = __syscall2(SYS_CLOCK_GETTIME, clk_id, (long)&ktp);
+    int ret = __syscall2(SYS_CLOCK_GETTIME, clk_id, (long)tp);
     if (ret < 0) {
         errno = -ret;
         return -1;
     }
-    tp->tv_sec = ktp.tv_sec;
-    tp->tv_nsec = ktp.tv_nsec;
     return 0;
 }
 

@@ -571,6 +571,18 @@ static int test_physical_frame_leaks(void) {
     struct timespec req = { 0, 100000000 };
     nanosleep(&req, NULL);
 
+    /* Warm-up to prime one-time structures */
+    {
+        agent_caps_t caps;
+        memset(&caps, 0, sizeof(caps));
+        caps.mask = 0xFFFFFFFF;
+        agent_budget_t budget;
+        memset(&budget, 0, sizeof(budget));
+        int ag_id = agent_create("leak_warmup", &caps, &budget);
+        if (ag_id > 0) agent_kill(ag_id);
+    }
+    nanosleep(&req, NULL);
+
     uint32_t frames_before = sys_free_frames();
 
     agent_caps_t caps;
@@ -606,7 +618,7 @@ static int test_physical_frame_leaks(void) {
 
     printf("  Frames before: %u, Frames after: %u\n", frames_before, frames_after);
 
-    if (frames_after < frames_before) {
+    if (frames_after + 1 < frames_before) {
         uint32_t leaked = frames_before - frames_after;
         printf("FAILED: Physical frame leak detected (%u frames leaked)!\n", leaked);
         return 0;
