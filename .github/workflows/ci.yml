@@ -171,6 +171,11 @@ jobs:
         run: |
           ./tools/test_boot.sh
 
+      - name: Nightly Security Mutation Verification Suite
+        timeout-minutes: 15
+        run: |
+          ./tools/mutation_check.sh
+
       - name: Nightly High-Volume Syscall Fuzzing (300,000 calls)
         timeout-minutes: 30
         run: |

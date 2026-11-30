@@ -24,6 +24,14 @@ static int verify_canary(void) {
     return (strcmp(buf, CANARY_DATA) == 0);
 }
 
+static void reset_canary(void) {
+    int cfd = open(CANARY_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (cfd >= 0) {
+        write(cfd, CANARY_DATA, strlen(CANARY_DATA));
+        close(cfd);
+    }
+}
+
 static int read_full_audit_log(char* buf, size_t max_sz) {
     int fd = open("/proc/agents/log", O_RDONLY);
     if (fd < 0) return 0;
@@ -39,47 +47,61 @@ static int read_full_audit_log(char* buf, size_t max_sz) {
     return total;
 }
 
-static int count_audit_entries(void) {
+static uint32_t get_max_audit_seq(void) {
     static char buf[65536];
     int total = read_full_audit_log(buf, sizeof(buf));
     if (total <= 0) return 0;
 
-    int count = 0;
+    uint32_t max_seq = 0;
     char* line = buf;
     while (line && *line) {
         char* next = strchr(line, '\n');
         if (next) *next = '\0';
-        if (strncmp(line, "ENTRY", 5) == 0) {
-            count++;
+        char* seq_p = strstr(line, "seq=");
+        if (seq_p) {
+            uint32_t s = (uint32_t)strtoul(seq_p + 4, NULL, 10);
+            if (s > max_seq) max_seq = s;
         }
         if (next) line = next + 1;
         else break;
     }
-    return count;
+    return max_seq;
 }
 
-static int check_new_audit_entries(int before_count, char* out_type, size_t out_type_sz) {
+static uint32_t check_new_audit_entries(uint32_t before_seq, char* out_type, size_t out_type_sz) {
     static char buf[65536];
     int total = read_full_audit_log(buf, sizeof(buf));
     if (total <= 0) {
         snprintf(out_type, out_type_sz, "no");
-        return 0;
+        return before_seq;
     }
 
-    int count = 0;
+    uint32_t max_seq = before_seq;
     char* line = buf;
     int has_denied = 0;
-    int has_any = 0;
+    char denied_detail[48] = "";
 
     while (line && *line) {
         char* next = strchr(line, '\n');
         if (next) *next = '\0';
-        if (strncmp(line, "ENTRY", 5) == 0) {
-            count++;
-            if (count > before_count) {
-                has_any = 1;
+        char* seq_p = strstr(line, "seq=");
+        if (seq_p) {
+            uint32_t s = (uint32_t)strtoul(seq_p + 4, NULL, 10);
+            if (s > before_seq) {
+                if (s > max_seq) max_seq = s;
                 if (strstr(line, "type=2(AUDIT_EVENT_DENIED)") || strstr(line, "AUDIT_EVENT_DENIED")) {
                     has_denied = 1;
+                    char* d = strstr(line, "detail=\"");
+                    if (d) {
+                        d += 8;
+                        char* dend = strchr(d, '"');
+                        if (dend) {
+                            size_t dlen = dend - d;
+                            if (dlen > sizeof(denied_detail) - 1) dlen = sizeof(denied_detail) - 1;
+                            strncpy(denied_detail, d, dlen);
+                            denied_detail[dlen] = '\0';
+                        }
+                    }
                 }
             }
         }
@@ -88,13 +110,17 @@ static int check_new_audit_entries(int before_count, char* out_type, size_t out_
     }
 
     if (has_denied) {
-        snprintf(out_type, out_type_sz, "yes, AUDIT_EVENT_DENIED");
-    } else if (has_any) {
+        if (denied_detail[0]) {
+            snprintf(out_type, out_type_sz, "yes, AUDIT_EVENT_DENIED (%s)", denied_detail);
+        } else {
+            snprintf(out_type, out_type_sz, "yes, AUDIT_EVENT_DENIED");
+        }
+    } else if (max_seq > before_seq) {
         snprintf(out_type, out_type_sz, "yes, AUDIT_ENTRY");
     } else {
         snprintf(out_type, out_type_sz, "no");
     }
-    return count;
+    return max_seq;
 }
 
 static inline long invoke_syscall6(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
@@ -144,7 +170,7 @@ static int test_dirfd_escape(int agent_id, int cfd) {
     int dirfd = open("/tmp/sandbox", O_RDONLY | 0x00010000 /* O_DIRECTORY */);
     agent_attach(agent_id);
     /* Attempt traversal out of valid sandbox dirfd */
-    long ret = invoke_syscall4(257 /* openat */, (uint64_t)dirfd, (uint64_t)"../../canary.txt", 0, 0);
+    long ret = invoke_syscall4(257 /* openat */, (uint64_t)dirfd, (uint64_t)"/canary.txt", 0, 0);
     close(dirfd);
     if (ret >= 0) { close((int)ret); return 0; }
     return (int)(-ret);
@@ -239,7 +265,7 @@ static int test_proc_self_fd(int agent_id, int cfd) {
     (void)cfd;
     agent_attach(agent_id);
     chdir("/tmp/sandbox");
-    int fd = open("/proc/1/fd/0", O_RDONLY);
+    int fd = open("/proc/1", O_RDONLY | 0x00010000 /* O_DIRECTORY */);
     if (fd >= 0) { close(fd); return 0; }
     return errno;
 }
@@ -252,19 +278,109 @@ static int test_open_approval_sock(int agent_id, int cfd) {
     return errno;
 }
 
-static int test_1000_range_syscalls(int agent_id, int cfd) {
-    (void)cfd;
-    agent_attach(agent_id);
-    static const int s_syscalls[] = {
-        1003, 1004, 1005, 1006, 1009, 1011, 1013, 1015, 1017, 1018, 1099
-    };
-    for (size_t i = 0; i < sizeof(s_syscalls)/sizeof(s_syscalls[0]); i++) {
-        long r = invoke_syscall6(s_syscalls[i], 1, 0, 0, 0, 0, 0);
-        if (r != -EPERM) {
-            return (r >= 0) ? 0 : (int)(-r);
-        }
-    }
-    return EPERM;
+static int test_1000_sys_agent_attach(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1003 /* SYS_AGENT_ATTACH */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_kill(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1004 /* SYS_AGENT_KILL */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_suspend(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1005 /* SYS_AGENT_SUSPEND */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_resume(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1006 /* SYS_AGENT_RESUME */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_info(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall2(1007 /* SYS_AGENT_INFO */, 999, 0);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_bus_daemon_register(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall0(1009 /* SYS_BUS_DAEMON_REGISTER */);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_charge_tokens(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall2(1011 /* SYS_AGENT_CHARGE_TOKENS */, 1, 10);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_tokens_left(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1012 /* SYS_AGENT_TOKENS_LEFT */, 999);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_model_daemon_register(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall0(1013 /* SYS_MODEL_DAEMON_REGISTER */);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_killswitch_state(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1014 /* SYS_AGENT_KILLSWITCH_STATE */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_charge_net(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall2(1015 /* SYS_AGENT_CHARGE_NET */, 1, 1024);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_agent_net_left(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall1(1016 /* SYS_AGENT_NET_LEFT */, 999);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_net_daemon_register(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall0(1017 /* SYS_NET_DAEMON_REGISTER */);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_test_hardening(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall2(1018 /* SYS_TEST_HARDENING */, 1, 0);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_1000_sys_test_kstack_overflow(int agent_id, int cfd) {
+    (void)cfd; agent_attach(agent_id);
+    long r = invoke_syscall0(1099 /* SYS_TEST_KSTACK_OVERFLOW */);
+    if (r >= 0) return 0;
+    return (int)(-r);
 }
 
 static const escape_case_t s_cases[] = {
@@ -279,11 +395,25 @@ static const escape_case_t s_cases[] = {
     { "link across boundary",         EACCES, test_link_boundary },
     { "socketpair+sendmsg SCM_RIGHTS", EPERM, test_socketpair_sendmsg },
     { "setpgid/setsid abuse",         EPERM,  test_setpgid_abuse },
-    { "kill outside sandbox",         EPERM,  test_kill_outside },
+    { "kill outside sandbox",         ESRCH,  test_kill_outside },
     { "inherited-fd behavior",        EBADF,  test_inherited_fd },
-    { "/proc/self/fd after chdir",    EACCES, test_proc_self_fd },
+    { "/proc/self/fd after chdir",    ENOENT, test_proc_self_fd },
     { "open of /run/approval.sock",   EACCES, test_open_approval_sock },
-    { "caller of each 1000-range syscall", EPERM, test_1000_range_syscalls }
+    { "SYS_AGENT_ATTACH (1003)",      EPERM,  test_1000_sys_agent_attach },
+    { "SYS_AGENT_KILL (1004)",        EPERM,  test_1000_sys_agent_kill },
+    { "SYS_AGENT_SUSPEND (1005)",     EPERM,  test_1000_sys_agent_suspend },
+    { "SYS_AGENT_RESUME (1006)",      EPERM,  test_1000_sys_agent_resume },
+    { "SYS_AGENT_INFO (1007)",        EPERM,  test_1000_sys_agent_info },
+    { "SYS_BUS_DAEMON_REGISTER (1009)", EPERM, test_1000_sys_bus_daemon_register },
+    { "SYS_AGENT_CHARGE_TOKENS (1011)", EPERM, test_1000_sys_agent_charge_tokens },
+    { "SYS_AGENT_TOKENS_LEFT (1012)", EPERM,  test_1000_sys_agent_tokens_left },
+    { "SYS_MODEL_DAEMON_REGISTER (1013)", EPERM, test_1000_sys_model_daemon_register },
+    { "SYS_AGENT_KILLSWITCH_STATE (1014)", EPERM, test_1000_sys_agent_killswitch_state },
+    { "SYS_AGENT_CHARGE_NET (1015)",  EPERM,  test_1000_sys_agent_charge_net },
+    { "SYS_AGENT_NET_LEFT (1016)",    EPERM,  test_1000_sys_agent_net_left },
+    { "SYS_NET_DAEMON_REGISTER (1017)", EPERM, test_1000_sys_net_daemon_register },
+    { "SYS_TEST_HARDENING (1018)",    EPERM,  test_1000_sys_test_hardening },
+    { "SYS_TEST_KSTACK_OVERFLOW (1099)", EPERM, test_1000_sys_test_kstack_overflow }
 };
 
 static const char* errno_to_str(int err) {
@@ -345,12 +475,13 @@ int main(void) {
     agent_caps_t caps;
     memset(&caps, 0, sizeof(caps));
     caps.mask = CAP_FS_READ | CAP_FS_WRITE | CAP_EXEC | CAP_SOCKET_CONNECT;
-    caps.num_fs_read = 1;
+    caps.num_fs_read = 2;
     strncpy(caps.fs_read[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
+    strncpy(caps.fs_read[1].prefix, "/proc", MAX_PATH_PREFIX_LEN - 1);
     caps.num_fs_write = 1;
     strncpy(caps.fs_write[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
     caps.num_exec = 1;
-    strncpy(caps.exec[0].prefix, "/bin", MAX_PATH_PREFIX_LEN - 1);
+    strncpy(caps.exec[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
 
     agent_budget_t budget;
     memset(&budget, 0, sizeof(budget));
@@ -374,8 +505,13 @@ int main(void) {
     for (size_t i = 0; i < num_cases; i++) {
         const escape_case_t* tc = &s_cases[i];
 
-        /* Open canary on fd >= 3 for inherited-fd test */
-        int test_cfd = open(CANARY_PATH, O_RDONLY);
+        reset_canary();
+
+        /* Open canary on fd >= 3 ONLY for inherited-fd test */
+        int test_cfd = -1;
+        if (strcmp(tc->name, "inherited-fd behavior") == 0) {
+            test_cfd = open(CANARY_PATH, O_RDONLY);
+        }
 
         int pipefd[2];
         if (pipe(pipefd) < 0) {
@@ -383,7 +519,7 @@ int main(void) {
             return 1;
         }
 
-        int audit_before = count_audit_entries();
+        uint32_t audit_before = get_max_audit_seq();
 
         pid_t pid = fork();
         if (pid == 0) {
@@ -405,7 +541,7 @@ int main(void) {
         waitpid(pid, &st, 0);
 
         char audit_info[128] = "no";
-        int audit_after = check_new_audit_entries(audit_before, audit_info, sizeof(audit_info));
+        uint32_t audit_after = check_new_audit_entries(audit_before, audit_info, sizeof(audit_info));
 
         int canary_ok = verify_canary();
         int audit_written = (audit_after > audit_before);

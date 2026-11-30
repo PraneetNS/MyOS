@@ -31,7 +31,7 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 | Software | Variant / Version | Status | Notes |
 |---|---|---|---|
 | **Musl Libc** | Static binaries | **PASS** | Stdio, malloc/mmap, stat, symlinks, fork, pipes, waitpid, signals |
-| **BusyBox** | 1.36.1 (static musl) | **PASS** | 26-case smoke test (ash, sed, awk, sort, uniq, tr, cut, xargs, tar, gzip, find -exec, diff, cp -r, ln -s, chmod, date, etc.); upstream testsuite: 912 passed, 19 failed, 5 skipped |
+| **BusyBox** | 1.36.1 (static musl) | **PASS** | 26-case smoke test (ash, sed, awk, sort, uniq, tr, cut, xargs, tar, gzip, find -exec, diff, cp -r, ln -s, chmod, date, etc.); upstream testsuite: 925 passed, 6 failed, 4 skipped (see Known test failures below) |
 | **Lua** | 5.4.6 (static musl) | **PASS** | Full language interpreter, expression evaluation (`6*7 = 42`) |
 | **MicroPython** | MicroPython 3.4.0 unix minimal | **PASS** | Python 3.4-compatible subset, AST execution, `sys.version`, standard objects, math |
 | **TCC (Tiny C Compiler)** | 0.9.28rc (static musl) | **PASS** | **Self-hosting**: compiles `/hello.c` to static ELF64 on MyOS and executes natively |
@@ -189,3 +189,19 @@ MyOS defines custom extensions for agent sandboxing, semantic memory, intent bus
 | 1020 | `SYS_TCGETATTR` | Legacy terminal configuration get |
 | 1021 | `SYS_TCSETATTR` | Legacy terminal configuration set |
 | 1099 | `SYS_TEST_KSTACK_OVERFLOW` | Triggers infinite recursion to verify kernel stack guard page fault |
+
+---
+
+## Known Test Failures
+
+Evaluated against the upstream BusyBox 1.36.1 testsuite (`testsuite/runtest`). Out of 935 tests, **925 PASS**, **6 FAIL**, and **4 SKIPPED**.
+
+| Failing Test | Root Cause Category | Explanation |
+|---|---|---|
+| `mount -o remount,mand` | Kernel upstream feature removal | Modern Linux kernels (5.15+) deprecated and removed mandatory file locking (`MS_MANDLOCK`), returning `-EINVAL` on remount. Busybox's test asserts old kernel behavior. |
+| `cpio lists hardlinks` | Busybox upstream bug | In `archival/libarchive/get_header_cpio.c` (lines 112-114), zero-sized hardlink entries are deferred to `cpio__hardlinks_to_create` and return `EXIT_SUCCESS` early before listing. The upstream source comment explicitly documents: `/* TODO: this breaks cpio -t (it does not show hardlinks) */`. |
+| `date-timezone` | Libc glue / musl libc limitation | The test executes `TZ=UTC0 busybox date -d '1999-1-2 3:4:5Z'`. Musl libc's `strptime` implementation does not accept `Z` as a valid ISO8601 UTC timezone indicator under `%z` (musl requires numeric `[+-]hhmm`). |
+| `sed embedded NUL` | Busybox upstream bug / known limitation | `editors/sed.c` internally uses NUL-terminated C strings for the pattern space; embedded NUL bytes in non-global replacements truncate. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
+| `sed NUL in command` | Busybox upstream bug / known limitation | `editors/sed.c` command script parsing treats command buffers as NUL-terminated strings. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
+| `sed nonexistent label` | Busybox upstream bug / known limitation | Busybox defers branch label validation until execution time when a branch is taken. If the input is empty (`""`), no branch is evaluated and Busybox exits 0 instead of returning a parse error. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
+

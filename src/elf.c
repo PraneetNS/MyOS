@@ -3,6 +3,8 @@
 #include "vmm.h"
 #include "paging.h"
 #include "process.h"
+#include "io.h"
+#include "serial.h"
 
 #define EI_NIDENT 16
 
@@ -107,12 +109,11 @@ int elf_load_into(const uint8_t* image, uint64_t image_size,
         load_base = 0x0000555555550000ULL + (proc ? proc->aslr_pie_offset : 0);
     }
 
-    terminal_writestring("[elf] valid ELF64/x86-64 binary, type=");
-    terminal_writestring(eh->e_type == ET_DYN ? "ET_DYN(PIE)" : "ET_EXEC");
-    terminal_writestring(", entry=0x");
-    print_hex64(load_base + eh->e_entry);
-    terminal_writestring("\n");
+    serial_printf("[elf] valid ELF64/x86-64 binary, type=%s, entry=0x%lx\n",
+                  eh->e_type == ET_DYN ? "ET_DYN(PIE)" : "ET_EXEC",
+                  (unsigned long)(load_base + eh->e_entry));
 
+    uint64_t t_vma_start = rdtsc_cycles();
     const Elf64_Phdr* phdrs = (const Elf64_Phdr*)(image + eh->e_phoff);
     uint64_t phdr_va = 0;
 
@@ -185,12 +186,17 @@ int elf_load_into(const uint8_t* image, uint64_t image_size,
     }
 
     /* Map initial top stack page */
+    uint64_t t_vma = rdtsc_cycles() - t_vma_start;
+    uint64_t t_stack_start = rdtsc_cycles();
     uint64_t top_frame_phys = vmm_map_user_page(as, top_page_vaddr);
     if (!top_frame_phys) {
         terminal_writestring("[elf] failed to map user stack\n");
         vma_free_list(vmas);
         return -1;
     }
+    uint64_t t_stack_map = rdtsc_cycles() - t_stack_start;
+
+    uint64_t t_auxv_start = rdtsc_cycles();
 
     if (argc < 0 || !argv) argc = 0;
     if (argc > 64) argc = 64;
@@ -306,6 +312,10 @@ int elf_load_into(const uint8_t* image, uint64_t image_size,
     /* Push argc */
     cur_sp -= 8;
     *(uint64_t*)(page_ptr + (cur_sp - top_page_vaddr)) = (uint64_t) argc;
+
+    uint64_t t_auxv = rdtsc_cycles() - t_auxv_start;
+    serial_printf("[ELF_LOAD_PROFILE] vma=%lu, stack_map=%lu, auxv=%lu\n",
+                  (unsigned long)t_vma, (unsigned long)t_stack_map, (unsigned long)t_auxv);
 
     *out_entry = load_base + eh->e_entry;
     *out_stack_top = cur_sp;

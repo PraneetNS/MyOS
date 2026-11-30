@@ -781,7 +781,9 @@ void vfs_path_canonical(const char* path, const char* cwd, char* out, int max) {
         if (len == 1 && combined[start] == '.') {
             continue;
         } else if (len == 2 && combined[start] == '.' && combined[start + 1] == '.') {
+#ifndef MYOS_MUTATE_DOTDOT
             if (nsegs > 0) nsegs--;
+#endif
         } else {
             if (nsegs < 64) {
                 seg_start[nsegs] = start;

@@ -266,6 +266,17 @@ static size_t kstrlen(const char* s) {
     return len;
 }
 
+static int kstrcmp(const char* s1, const char* s2) {
+    if (!s1 && !s2) return 0;
+    if (!s1) return -1;
+    if (!s2) return 1;
+    while (*s1 && (*s1 == *s2)) {
+        s1++;
+        s2++;
+    }
+    return *(const unsigned char*)s1 - *(const unsigned char*)s2;
+}
+
 static const char* kstrstr(const char* haystack, const char* needle) {
     if (!haystack || !needle) return 0;
     if (!*needle) return haystack;
@@ -335,13 +346,18 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
     vfs_path_canonical(path, base_cwd, full_path, sizeof(full_path));
 
     if (me->agent_id > 0) {
-        if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
-            int aerr = agent_check_access(me, CAP_FS_WRITE, full_path, "open_write");
-            if (aerr < 0) return aerr;
-        }
-        if (((flags & 3) == O_RDONLY) || (flags & O_RDWR)) {
-            int aerr = agent_check_access(me, CAP_FS_READ, full_path, "open_read");
-            if (aerr < 0) return aerr;
+#ifdef MYOS_MUTATE_OPENAT_DIRFD
+        if (dirfd == AT_FDCWD)
+#endif
+        {
+            if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
+                int aerr = agent_check_access(me, CAP_FS_WRITE, full_path, "open_write");
+                if (aerr < 0) return aerr;
+            }
+            if (((flags & 3) == O_RDONLY) || (flags & O_RDWR)) {
+                int aerr = agent_check_access(me, CAP_FS_READ, full_path, "open_read");
+                if (aerr < 0) return aerr;
+            }
         }
     }
 
@@ -365,7 +381,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
             vnode_unref(vn);
             return -ENOTDIR;
         }
-        if (me->agent_id > 0 && resolved_canon[0]) {
+#ifndef MYOS_MUTATE_SYMLINK
+        if (me->agent_id > 0 && resolved_canon[0] && kstrcmp(resolved_canon, full_path) != 0) {
             if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, resolved_canon, "open_write");
                 if (aerr < 0) { vnode_unref(vn); return aerr; }
@@ -375,6 +392,7 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
                 if (aerr < 0) { vnode_unref(vn); return aerr; }
             }
         }
+#endif
         if ((flags & O_CREAT) && (flags & O_EXCL)) {
             vnode_unref(vn);
             return -EEXIST;
@@ -1095,6 +1113,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOENT;
                     break;
                 }
+#ifndef MYOS_MUTATE_SHEBANG
                 if (me->agent_id > 0 && ep->resolved_canon[0]) {
                     int aerr = agent_check_access(me, CAP_EXEC, ep->resolved_canon, "exec_interp");
                     if (aerr < 0) {
@@ -1104,6 +1123,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                         break;
                     }
                 }
+#endif
                 if (argc < 31) {
                     for (int a = argc; a >= 1; a--) {
                         for (int c = 0; c <= NAME_MAX; c++) ep->kargv_buf[a][c] = ep->kargv_buf[a - 1][c];
@@ -1138,7 +1158,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             uint64_t t_map_start = rdtsc_cycles();
+            uint64_t t0 = t_map_start;
             address_space_t new_as = vmm_create_address_space();
+            uint64_t t_pml4 = rdtsc_cycles() - t0;
             if (!new_as.pml4) {
                 vnode_unref(vn);
                 kfree(buf);
@@ -1148,16 +1170,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             me = scheduler_current();
+            uint64_t t1 = rdtsc_cycles();
             me->aslr_mmap_offset  = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_stack_offset = (((uint64_t)(random_u32() & 0x7FFULL)) << 12) | (((uint64_t)(random_u32() & 0x1FULL)) << 4);
             me->aslr_brk_offset   = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_pie_offset   = ((uint64_t)(random_u32() & 0x3FFFFULL)) << 12;
+            uint64_t t_aslr = rdtsc_cycles() - t1;
             me->fs_base = 0;
             me->gs_base = 0;
             me->clear_child_tid = 0;
 
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
+            uint64_t t2 = rdtsc_cycles();
             if (elf_load_into(buf, (uint32_t) n, vn, me, &new_as, argc, kargv, envc, kenvp, &entry, &stack_top, &new_vmas) != 0) {
                 vnode_unref(vn);
                 kfree(buf);
@@ -1166,7 +1191,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOEXEC;
                 break;
             }
+            uint64_t t_elf = rdtsc_cycles() - t2;
             uint64_t t_map_cycles = rdtsc_cycles() - t_map_start;
+            serial_printf("[ELF_PROFILE] %s: pml4=%lu, aslr=%lu, elf_load=%lu (total=%lu)\n",
+                          ep->kname, (unsigned long)t_pml4, (unsigned long)t_aslr, (unsigned long)t_elf, (unsigned long)t_map_cycles);
             vnode_unref(vn);
             kfree(buf);
 
@@ -1638,10 +1666,12 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             process_t* me = scheduler_current();
             char full_path[PATH_MAX];
             vfs_path_canonical(path, me->cwd, full_path, sizeof(full_path));
+#ifndef MYOS_MUTATE_CAPS
             if (me->agent_id > 0) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, full_path, "truncate");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
+#endif
 
             vnode_t* vn = 0;
             char resolved_canon[PATH_MAX];
@@ -1652,6 +1682,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
+#ifndef MYOS_MUTATE_CAPS
             if (me->agent_id > 0 && resolved_canon[0]) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, resolved_canon, "truncate");
                 if (aerr < 0) {
@@ -1660,6 +1691,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
+#endif
 
             ret = vfs_truncate(vn, (uint32_t) length);
             vnode_unref(vn);
@@ -1917,12 +1949,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             vfs_path_canonical(oldpath, old_base, old_full, sizeof(old_full));
             vfs_path_canonical(newpath, new_base, new_full, sizeof(new_full));
 
+#ifndef MYOS_MUTATE_RENAME_LINK
             if (me->agent_id > 0) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, old_full, "rename_old");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
                 aerr = agent_check_access(me, CAP_FS_WRITE, new_full, "rename_new");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
+#endif
             vnode_t *old_parent = 0, *new_parent = 0;
             char old_child[NAME_MAX + 1], new_child[NAME_MAX + 1];
             char old_pcanon[PATH_MAX], new_pcanon[PATH_MAX];
@@ -1938,6 +1972,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) (ret ? ret : -ENOENT);
                 break;
             }
+#ifndef MYOS_MUTATE_RENAME_LINK
             if (me->agent_id > 0) {
                 if (old_pcanon[0]) {
                     char tc[PATH_MAX];
@@ -1952,6 +1987,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     if (aerr < 0) { vnode_unref(old_parent); vnode_unref(new_parent); regs->eax = (uint32_t) aerr; break; }
                 }
             }
+#endif
             if (!old_parent->ops || !old_parent->ops->rename) {
                 vnode_unref(old_parent);
                 vnode_unref(new_parent);
@@ -2583,7 +2619,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0 && p->agent_id != me->agent_id) {
-                regs->eax = (uint64_t) -EPERM;
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "tkill outside sandbox denied");
+                regs->eax = (uint64_t) -ESRCH;
                 break;
             }
             if (sig == 0) { regs->eax = 0; break; }
@@ -2603,7 +2640,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
             process_t* me = scheduler_current();
             if (me && me->agent_id > 0 && p->agent_id != me->agent_id) {
-                regs->eax = (uint64_t) -EPERM;
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "tgkill outside sandbox denied");
+                regs->eax = (uint64_t) -ESRCH;
                 break;
             }
             if (sig == 0) { regs->eax = 0; break; }
@@ -4399,11 +4437,13 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
         case SYS_AGENT_ATTACH: {
             process_t* me = scheduler_current();
+#ifndef MYOS_MUTATE_1000_CALLER
             if (me->agent_id > 0) {
                 agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_ATTACH");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
+#endif
             int agent_id = (int) regs->ebx;
             int ret = agent_attach_proc(agent_id, me);
             regs->eax = (uint32_t) ret;
@@ -4453,6 +4493,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             process_t* me = scheduler_current();
             int agent_id = (int) regs->ebx;
             if (me->agent_id > 0 && agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_INFO");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4606,6 +4647,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             process_t* me = scheduler_current();
             int agent_id = (int) regs->ebx;
             if (me->agent_id > 0 && agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_TOKENS_LEFT");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4629,6 +4671,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_KILLSWITCH_STATE: {
             process_t* me = scheduler_current();
             if (regs->ebx == 1 && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_KILLSWITCH_STATE");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }
@@ -4660,6 +4703,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             process_t* me = scheduler_current();
             int agent_id = (int) regs->ebx;
             if (me->agent_id > 0 && agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_NET_LEFT");
                 regs->eax = (uint32_t) -EPERM;
                 break;
             }

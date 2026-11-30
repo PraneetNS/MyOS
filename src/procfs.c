@@ -1538,9 +1538,12 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         for (int i = 0; i < MAX_PROCESSES; i++) {
             process_t* p = process_table_entry(i);
             if (p && p->state != PROC_UNUSED && p->state != PROC_EXITED && p->pid == pid) {
+#ifndef MYOS_MUTATE_PROCFS_VIS
                 if (me && me->agent_id > 0 && p->agent_id != me->agent_id) {
+                    agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "procfs_pid_lookup");
                     return -ENOENT; /* Sandboxed agent sees only its own processes */
                 }
+#endif
                 *out = &proc_dir_vnodes[i];
                 vnode_ref(&proc_dir_vnodes[i]);
                 return 0;

@@ -101,7 +101,7 @@ int sig_send_pid(int pid, int sig) {
         if (!p) return -ESRCH;
         if (me && me->agent_id > 0 && p->agent_id != me->agent_id) {
             agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "kill outside sandbox denied");
-            return -EPERM;
+            return -ESRCH;
         }
         if (sig == 0) return 0;
         return sig_send(p, sig);
