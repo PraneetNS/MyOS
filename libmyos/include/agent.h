@@ -97,7 +97,18 @@ typedef struct {
     uint32_t num_net_http;
     agent_path_rule_t net_http[MAX_PATH_RULES];
     uint32_t model_backends; /* Bitmask of allowed backends: 0 = MODEL_BACKEND_ALL */
+    uint32_t syscall_profile; /* AGENT_SC_PROFILE_* (0 = standard) */
 } agent_caps_t;
+
+/* Per-agent syscall allowlist profiles (seccomp-like, narrowing-only) */
+typedef enum {
+    AGENT_SC_PROFILE_STANDARD          = 0,
+    AGENT_SC_PROFILE_READONLY_RESEARCH = 1,
+    AGENT_SC_PROFILE_NO_NETWORK        = 2,
+    AGENT_SC_PROFILE_NO_EXEC           = 3,
+    AGENT_SC_PROFILE_STRICT            = 4
+} agent_syscall_profile_t;
+#define AGENT_SC_PROFILE_MAX 4
 
 typedef struct {
     uint32_t max_cpu_ticks;     /* 0 = unlimited */

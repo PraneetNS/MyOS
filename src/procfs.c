@@ -1344,6 +1344,9 @@ static int proc_agent_caps_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint
     } else {
         append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "none");
     }
+    append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\nSyscallProfile:\t");
+    append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text),
+               agent_sc_profile_name(s_proc_agent_info.caps.syscall_profile));
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\n");
 
     return procfs_read_helper(s_proc_agent_text, pos, offset, buf, count);

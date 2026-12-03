@@ -5183,7 +5183,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             uint32_t caps_len = sizeof(agent_caps_t);
             if (validate_user_buffer(ucaps, caps_len, 0) != 0) {
-                if (validate_user_buffer(ucaps, sizeof(agent_caps_v4_t), 0) == 0) {
+                if (validate_user_buffer(ucaps, sizeof(agent_caps_t) - sizeof(uint32_t), 0) == 0) {
+                    caps_len = sizeof(agent_caps_t) - sizeof(uint32_t);
+                } else if (validate_user_buffer(ucaps, sizeof(agent_caps_v4_t), 0) == 0) {
                     caps_len = sizeof(agent_caps_v4_t);
                 } else if (validate_user_buffer(ucaps, sizeof(agent_caps_v3_t), 0) == 0) {
                     caps_len = sizeof(agent_caps_v3_t);
@@ -5242,7 +5244,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 s_kcaps.principal[0] = '\0';
                 memcpy(&s_kcaps.num_fs_read, &v3->num_fs_read, 3096);
             } else {
-                memcpy(&s_kcaps, ucaps, sizeof(agent_caps_t));
+                memcpy(&s_kcaps, ucaps, caps_len);
             }
 
             static agent_budget_t s_kbudget;
@@ -5705,6 +5707,44 @@ void syscall_dispatch(struct registers* raw_regs) {
 #endif
         raw_regs->rax = (uint64_t)(int64_t)-EPERM;
         return;
+    }
+
+    /* Per-agent syscall allowlist enforcement (seccomp-like, kernel-enforced) */
+    process_t* caller = scheduler_current();
+    if (caller && !caller->is_kernel_task && caller->agent_id > 0 && pol) {
+        agent_t* ag = agent_get_by_id(caller->agent_id);
+        uint32_t prof = ag ? ag->caps.syscall_profile : AGENT_SC_PROFILE_STANDARD;
+        if (prof > AGENT_SC_PROFILE_MAX) prof = AGENT_SC_PROFILE_STRICT;
+        uint32_t pbit = 1U << prof;
+        int deny_allowlist = ((pol->profile_mask & pbit) == 0);
+
+        /* In readonly-research and strict profiles, block mutating open/openat flags */
+        if (!deny_allowlist && (prof == AGENT_SC_PROFILE_READONLY_RESEARCH || prof == AGENT_SC_PROFILE_STRICT)) {
+            if (sa.eax == SYS_OPEN || sa.eax == SYS_OPENAT) {
+                int oflags = (sa.eax == SYS_OPEN) ? (int)sa.ecx : (int)sa.edx;
+                if (oflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | 0x400 /* O_APPEND */)) {
+                    deny_allowlist = 1;
+                }
+            }
+        }
+#ifdef MYOS_MUTATE_1000_CALLER
+        if (sa.eax == SYS_AGENT_ATTACH) deny_allowlist = 0;
+#endif
+#ifdef MYOS_MUTATE_SYSCALL_ALLOWLIST
+        if (sa.eax != SYS_AGENT_ATTACH) deny_allowlist = 0;
+#endif
+        if (deny_allowlist) {
+            char detail[64];
+            ksnprintf(detail, sizeof(detail), "syscall_allowlist[%s]: %s (%u)",
+                      agent_sc_profile_name(prof), pol->name, pol->nr);
+            agent_audit_log(caller->agent_id, AUDIT_EVENT_DENIED, detail);
+            raw_regs->rax = (uint64_t)(int64_t)-EPERM;
+            if (prof == AGENT_SC_PROFILE_STRICT && (raw_regs->cs & 3) == 3) {
+                sig_send(caller, SIGKILL);
+                signal_handle_pending(raw_regs);
+            }
+            return;
+        }
     }
 
     user_access_begin();

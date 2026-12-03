@@ -76,6 +76,27 @@ const char* agent_event_name(uint32_t event_type) {
     return s_event_names[event_type];
 }
 
+const char* agent_sc_profile_name(uint32_t profile) {
+    switch (profile) {
+        case AGENT_SC_PROFILE_STANDARD:          return "standard";
+        case AGENT_SC_PROFILE_READONLY_RESEARCH: return "readonly-research";
+        case AGENT_SC_PROFILE_NO_NETWORK:        return "no-network";
+        case AGENT_SC_PROFILE_NO_EXEC:           return "no-exec";
+        case AGENT_SC_PROFILE_STRICT:            return "strict";
+        default:                                 return "unknown";
+    }
+}
+
+static int agent_sc_profile_is_subset(uint32_t child, uint32_t parent) {
+    if (child > AGENT_SC_PROFILE_MAX || parent > AGENT_SC_PROFILE_MAX) return 0;
+    if (parent == AGENT_SC_PROFILE_STANDARD) return 1;
+    if (child == AGENT_SC_PROFILE_STRICT) return 1; /* strict is subset of every profile */
+    if (child == parent) return 1;
+    /* readonly-research blocks writes & network, so it is narrower than no-network */
+    if (parent == AGENT_SC_PROFILE_NO_NETWORK && child == AGENT_SC_PROFILE_READONLY_RESEARCH) return 1;
+    return 0;
+}
+
 static void bin_to_hex(const uint8_t* bin, size_t len, char* hex) {
     const char hex_chars[] = "0123456789abcdef";
     for (size_t i = 0; i < len; i++) {
@@ -167,6 +188,7 @@ static int path_matches_prefix(const char* path, const char* prefix) {
 
 int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_budget_t* budget, int owner_pid, int parent_agent_id) {
     if (!name || !caps || !budget) return -EINVAL;
+    if (caps->syscall_profile > AGENT_SC_PROFILE_MAX) return -EINVAL;
 
     kmutex_lock(&s_agent_lock);
 
@@ -382,6 +404,17 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             kmutex_unlock(&s_agent_lock);
             agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: model_backends widening attempted");
             serial_printf("[agent %d] DENIED: model_backends widening attempted\n", parent_agent_id);
+            return -EACCES;
+        }
+
+        /* Check syscall_profile narrowing (cannot widen to less restrictive profile) */
+        if (!agent_sc_profile_is_subset(caps->syscall_profile, parent->caps.syscall_profile)) {
+            kmutex_unlock(&s_agent_lock);
+            agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: syscall_profile widening attempted");
+            serial_printf("[agent %d] DENIED: syscall_profile '%s' widens parent '%s'\n",
+                          parent_agent_id,
+                          agent_sc_profile_name(caps->syscall_profile),
+                          agent_sc_profile_name(parent->caps.syscall_profile));
             return -EACCES;
         }
     }
