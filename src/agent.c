@@ -8,6 +8,7 @@
 #include "vfs.h"
 #include "errno.h"
 #include "serial.h"
+#include "io.h"
 #include "vga.h"
 #include "signal.h"
 #include "kheap.h"
@@ -114,6 +115,7 @@ int agent_is_runnable(int agent_id) {
 }
 
 static void agent_audit_log_locked(int agent_id, uint32_t event_type, const char* detail) {
+    uint64_t af = irq_save();
     audit_entry_t* entry = &s_audit_entries[s_audit_head];
     memcpy(entry->prev_hash, s_current_hash, 32);
 
@@ -145,12 +147,13 @@ static void agent_audit_log_locked(int agent_id, uint32_t event_type, const char
     s_audit_head = (s_audit_head + 1) % MAX_AUDIT_ENTRIES;
     if (s_audit_count < MAX_AUDIT_ENTRIES)
         s_audit_count++;
+    irq_restore(af);
 }
 
 void agent_audit_log(int agent_id, uint32_t event_type, const char* detail) {
-    kmutex_lock(&s_agent_lock);
+    /* ISR-safe: uses irq_save() inside agent_audit_log_locked so timer IRQ0
+       (agent_charge_cpu) can log BUDGET_EXCEEDED without calling sleeping kmutex_lock */
     agent_audit_log_locked(agent_id, event_type, detail);
-    kmutex_unlock(&s_agent_lock);
 }
 
 static int path_matches_prefix(const char* path, const char* prefix) {
@@ -784,8 +787,12 @@ static void append_uint_to_buf(char* buf, int* pos, int max, uint32_t val) {
         tmp[i++] = (char)('0' + (val % 10));
         val /= 10;
     }
+    /* Truncate when the buffer is full. (Previously `i` was only decremented
+       inside the bounds check, so a full /proc/agents/log buffer spun forever
+       in the kernel holding s_agent_lock -- found by MYOS_STRESS seed 1005.) */
     while (i > 0) {
-        if (*pos < max - 1) buf[(*pos)++] = tmp[--i];
+        if (*pos >= max - 1) break;
+        buf[(*pos)++] = tmp[--i];
     }
 }
 
@@ -836,12 +843,14 @@ int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
         append_str_to_buf(text, &pos, sizeof(text), "\n");
     }
 
+    /* Copy out while still holding the lock: `text` is static and shared. */
+    uint32_t to_copy = 0;
+    if (offset < (uint32_t)pos) {
+        uint32_t avail = (uint32_t)pos - offset;
+        to_copy = (avail < count) ? avail : count;
+        memcpy(buf, text + offset, to_copy);
+    }
     kmutex_unlock(&s_agent_lock);
-
-    if (offset >= (uint32_t)pos) return 0;
-    uint32_t avail = (uint32_t)pos - offset;
-    uint32_t to_copy = (avail < count) ? avail : count;
-    memcpy(buf, text + offset, to_copy);
     return to_copy;
 }
 
