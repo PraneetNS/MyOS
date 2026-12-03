@@ -5526,6 +5526,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 }
 
 void syscall_dispatch(struct registers* raw_regs) {
+    if (raw_regs->rflags & 0x200) {
+        asm volatile ("sti");
+    }
     agent_killswitch_check_deferred();
 
     struct syscall_args sa;

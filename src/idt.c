@@ -7,6 +7,17 @@
 #include "kstack.h"
 #include "kmutex.h"
 
+/* Deliver pending signals on return to user mode with IF restored: default
+   actions (exit/core) take sleeping kmutexes (vfs/fat close, process_destroy),
+   which must never run with IF=0. Found by MYOS_STRESS might_sleep (seed 1004). */
+static void signal_deliver_irqs_on(struct registers* regs) {
+    int was_on = (regs->rflags & 0x200) != 0;
+    if (was_on) asm volatile ("sti");
+    signal_handle_pending(regs);
+    asm volatile ("cli");
+}
+
+
 /* 16-byte IDT Gate Descriptor on x86-64 */
 struct idt_entry64 {
     uint16_t offset_low;
@@ -140,8 +151,8 @@ void idt_install(void) {
     idt_set_gate(44, (uint64_t)irq12, 0x08, 0x8E); idt_set_gate(45, (uint64_t)irq13, 0x08, 0x8E);
     idt_set_gate(46, (uint64_t)irq14, 0x08, 0x8E); idt_set_gate(47, (uint64_t)irq15, 0x08, 0x8E);
 
-    /* System call gate: 0xEE = DPL 3 (user accessible) */
-    idt_set_gate(128, (uint64_t)isr128, 0x08, 0xEE);
+    /* System call gate: 0xEF = DPL 3 Trap Gate (preserves IF=1 across int 0x80) */
+    idt_set_gate(128, (uint64_t)isr128, 0x08, 0xEF);
 
     idt_flush((uint64_t) &idt_pointer);
 }
@@ -179,7 +190,7 @@ void isr_handler(struct registers* regs) {
     if (interrupt_handler_counts[regs->int_no] > 0 && interrupt_handlers[regs->int_no][0] != 0) {
         interrupt_handlers[regs->int_no][0](regs);
         if ((regs->cs & 0x3) == 3) {
-            signal_handle_pending(regs);
+            signal_deliver_irqs_on(regs);
         }
         return;
     }
@@ -224,7 +235,7 @@ void isr_handler(struct registers* regs) {
         if (proc) {
             sig_send(proc, sig);
         }
-        signal_handle_pending(regs);
+        signal_deliver_irqs_on(regs);
         return;
     }
 
@@ -275,6 +286,6 @@ void irq_handler(struct registers* regs) {
     if (g_irq_nesting > 0) g_irq_nesting--;
 
     if ((regs->cs & 0x3) == 3) {
-        signal_handle_pending(regs);
+        signal_deliver_irqs_on(regs);
     }
 }

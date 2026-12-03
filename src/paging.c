@@ -54,6 +54,12 @@ static void page_fault_handler(struct registers* regs) {
         return;
     }
 
+    /* CR2 is now safely captured in faulting_addr; re-enable interrupts if caller had IF=1
+       so demand-paging file I/O and kmutex_lock run with interrupts enabled */
+    if (regs->rflags & 0x200) {
+        asm volatile ("sti");
+    }
+
     int in_uaccess = ((uint64_t)regs->rip >= (uint64_t)copy_user_start && (uint64_t)regs->rip < (uint64_t)copy_user_end) ||
                      ((uint64_t)regs->rip >= (uint64_t)copy_user_start2 && (uint64_t)regs->rip < (uint64_t)copy_user_end2);
 
