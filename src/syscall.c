@@ -1,4 +1,5 @@
 #include "syscall.h"
+#include "syscall_table.h"
 #include "idt.h"
 #include "vga.h"
 #include "scheduler.h"
@@ -54,19 +55,6 @@
 #define WNOHANG        1
 
 extern void isr128(void); /* defined in isr.s */
-
-struct syscall_args {
-    uint64_t eax;  /* Syscall number on entry, return value on exit */
-    uint64_t ebx;  /* Arg 1 */
-    uint64_t ecx;  /* Arg 2 */
-    uint64_t edx;  /* Arg 3 */
-    uint64_t esi;  /* Arg 4 */
-    uint64_t edi;  /* Arg 5 */
-    uint64_t ebp;  /* Arg 6 */
-    uint64_t cs;
-    uint64_t rflags;
-    struct registers* raw;
-};
 
 int validate_user_buffer(const void* ptr, uint64_t len, int write) {
     if (len == 0) return 0;
@@ -750,7 +738,7 @@ static int do_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufs
     return (int)to_copy;
 }
 
-static void syscall_handler_internal(struct syscall_args* regs) {
+void syscall_handler_internal(struct syscall_args* regs) {
     agent_killswitch_check_deferred();
     STRESS_PREEMPT("syscall_entry", 16);
     process_t* me_syscall_proc = scheduler_current();
@@ -5614,6 +5602,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 #endif
 
         default: {
+            regs->unimpl = 1;
             process_t* me = scheduler_current();
             uint64_t nr = regs->eax;
             int should_log = 1;
@@ -5685,6 +5674,7 @@ void syscall_dispatch(struct registers* raw_regs) {
     sa.eax = raw_regs->rax;
     sa.cs = raw_regs->cs;
     sa.rflags = raw_regs->rflags;
+    sa.unimpl = 0;
 
     if (raw_regs->int_no == 128) {
         /* Legacy 32-bit int 0x80 register layout */
@@ -5705,9 +5695,36 @@ void syscall_dispatch(struct registers* raw_regs) {
         sa.ebp = raw_regs->r9;
     }
 
+    const syscall_policy_entry_t* pol = syscall_policy_lookup((uint32_t)sa.eax);
+    if (pol && pol->policy_class == SC_POLICY_NONE) {
+        serial_printf("[syscall-policy] REFUSED unclassed syscall %lu\n", (unsigned long)sa.eax);
+#if defined(MYOS_TESTING) || defined(MYOS_STRESS)
+        terminal_writestring("\n*** KERNEL PANIC [syscall]: unclassed syscall dispatched! ***\n");
+        asm volatile ("cli");
+        for (;;) asm volatile ("hlt");
+#endif
+        raw_regs->rax = (uint64_t)(int64_t)-EPERM;
+        return;
+    }
+
     user_access_begin();
-    syscall_handler_internal(&sa);
+    if (pol && pol->handler) {
+        pol->handler(&sa);
+    } else {
+        syscall_handler_internal(&sa);
+    }
     user_access_end();
+
+    if (!sa.unimpl && !pol) {
+        serial_printf("[syscall-policy] PANIC/DENIED implemented syscall %lu missing from central policy table!\n",
+                      (unsigned long)raw_regs->rax);
+#if defined(MYOS_TESTING) || defined(MYOS_STRESS)
+        terminal_writestring("\n*** KERNEL PANIC [syscall]: implemented syscall missing from policy table! ***\n");
+        asm volatile ("cli");
+        for (;;) asm volatile ("hlt");
+#endif
+        sa.eax = (uint32_t)-EPERM;
+    }
 
     /* In 64-bit, sign-extend 32-bit negative return values (-1 .. -4095) */
     if ((int32_t)sa.eax < 0 && (int32_t)sa.eax >= -4095) {
@@ -5759,6 +5776,7 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
 extern void syscall_entry(void);
 
 void syscall_install(void) {
+    syscall_table_validate_or_panic();
 #ifdef MYOS_LEGACY_INT80
     /* 1. Optional legacy vector 128 (int $0x80) in 64-bit IDT */
     idt_set_gate(128, (uint64_t) isr128, 0x08, 0xEE);
