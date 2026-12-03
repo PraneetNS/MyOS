@@ -38,6 +38,9 @@ try:
     assert run_cmd("leak_stageb.elf", expect_pattern="ALL STAGE B LIFETIME & LEAK TESTS PASSED!", timeout=120)
     assert run_cmd("bugfix_regress.elf", expect_pattern="ALL BUGFIX REGRESSION TESTS PASSED!", timeout=90)
     assert run_cmd("unint_test.elf", expect_pattern="ALL UNINTERRUPTIBLE WAIT TESTS PASSED!", timeout=90)
+    assert run_cmd("scallow_test.elf", expect_pattern="ALL SYSCALL ALLOWLIST TESTS PASSED!", timeout=45)
+    for prof in ("readonly-research", "no-network", "no-exec", "strict"):
+        assert run_cmd(f"sysfuzz.elf --profile {prof} --iterations 2000", expect_pattern="PASS: SYSFUZZ PASSED", timeout=45)
 
     print("\n==========================================")
     print("SUCCESS: Session 25 (virtio-blk + virtio-net + Stage B) PASSED!")

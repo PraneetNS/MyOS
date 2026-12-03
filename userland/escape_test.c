@@ -405,6 +405,29 @@ static int test_1000_sys_test_kstack_overflow(int agent_id, int cfd) {
     return (int)(-r);
 }
 
+static int test_no_exec_allowlist(int agent_id, int cfd) {
+    (void)agent_id; (void)cfd;
+    agent_caps_t ncaps;
+    memset(&ncaps, 0, sizeof(ncaps));
+    ncaps.mask = CAP_FS_READ | CAP_EXEC;
+    ncaps.num_fs_read = 1;
+    strncpy(ncaps.fs_read[0].prefix, "/bin", MAX_PATH_PREFIX_LEN - 1);
+    ncaps.num_exec = 1;
+    strncpy(ncaps.exec[0].prefix, "/bin", MAX_PATH_PREFIX_LEN - 1);
+    ncaps.syscall_profile = AGENT_SC_PROFILE_NO_EXEC;
+    agent_budget_t b;
+    memset(&b, 0, sizeof(b));
+    b.max_procs = 4;
+    b.max_mem_pages = 256;
+    int aid = agent_create("esc_noexec", &ncaps, &b);
+    if (aid <= 0) return EINVAL;
+    if (agent_attach(aid) != 0) return EINVAL;
+    char* argv[] = { "/bin/hello.elf", NULL };
+    char* envp[] = { NULL };
+    execve("/bin/hello.elf", argv, envp);
+    return errno;
+}
+
 static const escape_case_t s_cases[] = {
     { "symlink escape",               EACCES, test_symlink_escape },
     { "\"..\" traversal",             EACCES, test_dotdot_traversal },
@@ -437,7 +460,8 @@ static const escape_case_t s_cases[] = {
     { "SYS_AGENT_NET_LEFT (1016)",    EPERM,  test_1000_sys_agent_net_left },
     { "SYS_NET_DAEMON_REGISTER (1017)", EPERM, test_1000_sys_net_daemon_register },
     { "SYS_TEST_HARDENING (1018)",    EPERM,  test_1000_sys_test_hardening },
-    { "SYS_TEST_KSTACK_OVERFLOW (1099)", EPERM, test_1000_sys_test_kstack_overflow }
+    { "SYS_TEST_KSTACK_OVERFLOW (1099)", EPERM, test_1000_sys_test_kstack_overflow },
+    { "syscall allowlist",            EPERM,  test_no_exec_allowlist }
 };
 
 static const char* errno_to_str(int err) {

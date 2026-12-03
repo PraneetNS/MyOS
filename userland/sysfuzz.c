@@ -794,12 +794,22 @@ int main(int argc, char** argv) {
     signal(SIGWINCH, SIG_IGN);
     int total_iterations = 20000;
     uint64_t seed = 0x853c49e6748fea9bULL;
+    uint32_t fuzz_profile = AGENT_SC_PROFILE_STANDARD;
+    const char* fuzz_profile_name = "standard";
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--iterations") == 0 || strcmp(argv[i], "-n") == 0) && i + 1 < argc) {
             total_iterations = atoi(argv[++i]);
         } else if ((strcmp(argv[i], "--seed") == 0 || strcmp(argv[i], "-s") == 0) && i + 1 < argc) {
             seed = strtoull(argv[++i], NULL, 0);
+        } else if ((strcmp(argv[i], "--profile") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            const char* pname = argv[++i];
+            fuzz_profile_name = pname;
+            if (strcmp(pname, "readonly-research") == 0) fuzz_profile = AGENT_SC_PROFILE_READONLY_RESEARCH;
+            else if (strcmp(pname, "no-network") == 0) fuzz_profile = AGENT_SC_PROFILE_NO_NETWORK;
+            else if (strcmp(pname, "no-exec") == 0) fuzz_profile = AGENT_SC_PROFILE_NO_EXEC;
+            else if (strcmp(pname, "strict") == 0) fuzz_profile = AGENT_SC_PROFILE_STRICT;
+            else fuzz_profile = AGENT_SC_PROFILE_STANDARD;
         } else if (strcmp(argv[i], "--long") == 0) {
             total_iterations = 100000;
         } else if (argv[i][0] != '-' && atoi(argv[i]) > 0) {
@@ -872,7 +882,8 @@ int main(int argc, char** argv) {
 
     /* 3. Run sandboxed agent fuzzing pass */
     int sandboxed_count = total_iterations / 2;
-    printf("[sysfuzz] Phase 2: Sandboxed agent fuzzing (%d iterations)...\n", sandboxed_count);
+    printf("[sysfuzz] Phase 2: Sandboxed agent fuzzing (%d iterations, profile=%s)...\n",
+           sandboxed_count, fuzz_profile_name);
 
     agent_caps_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -883,6 +894,7 @@ int main(int argc, char** argv) {
     strncpy(caps.fs_write[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
     caps.num_exec = 1;
     strncpy(caps.exec[0].prefix, "/bin", MAX_PATH_PREFIX_LEN - 1);
+    caps.syscall_profile = fuzz_profile;
 
     agent_budget_t budget;
     memset(&budget, 0, sizeof(budget));
@@ -894,11 +906,61 @@ int main(int argc, char** argv) {
         printf("FAIL: agent_create failed (ag_id=%d)\n", ag_id);
         return 1;
     }
-    printf("[sysfuzz] Created restricted sandbox agent %d (allowed prefix: /tmp/sandbox)\n", ag_id);
+    printf("[sysfuzz] Created restricted sandbox agent %d (profile=%s, allowed prefix: /tmp/sandbox)\n",
+           ag_id, fuzz_profile_name);
 
     /* Open canary in parent to test inherited fd closure upon agent attach */
     int parent_canary_fd = open(CANARY_PATH, O_RDONLY);
 
+    if (fuzz_profile == AGENT_SC_PROFILE_STRICT) {
+        /* In strict profile, disallowed syscalls terminate immediately via SIGKILL:
+           fuzz with bounded worker restarts + strict-allowed syscalls up to sandboxed_count */
+        if (parent_canary_fd >= 0) close(parent_canary_fd);
+        int executed = 0;
+        int workers = 0;
+        while (executed < sandboxed_count && workers < 24) {
+            workers++;
+            pid_t wp = fork();
+            if (wp == 0) {
+                if (agent_attach(ag_id) != 0) exit(99);
+                /* Mix 1 disallowed probe on final worker or fuzz allowed runtime syscalls */
+                if (workers == 1) {
+                    unlink("/canary.txt");
+                    exit(88);
+                }
+                static const uint64_t strict_nrs[] = { 0, 1, 3, 4, 5, 8, 9, 10, 11, 12, 24, 39, 63, 79, 99, 186, 202, 228, 318 };
+                int chunk = sandboxed_count / 4;
+                for (int k = 0; k < chunk; k++) {
+                    uint64_t nr = strict_nrs[prng_next() % (sizeof(strict_nrs) / sizeof(strict_nrs[0]))];
+                    uint64_t a1 = (nr == 0 || nr == 1 || nr == 3 || nr == 5 || nr == 8) ? (uint64_t)s_fds[prng_next() % NUM_FDS]
+                                                                                         : s_bad_pointers[prng_next() % NUM_BAD_PTRS];
+                    uint64_t a2 = s_bad_pointers[prng_next() % NUM_BAD_PTRS];
+                    uint64_t a3 = s_sizes[prng_next() % NUM_SIZES];
+                    asm volatile ("syscall" : "+a"(nr) : "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+                }
+                exit(0);
+            } else if (wp > 0) {
+                int wst = 0;
+                waitpid(wp, &wst, 0);
+                if (workers == 1) {
+                    if (!(WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL)) {
+                        printf("FAIL: strict worker survived disallowed syscall (status=0x%x)\n", wst);
+                        escapes++;
+                        break;
+                    }
+                } else {
+                    if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+                        printf("FAIL: strict worker crashed on allowed subset (status=0x%x)\n", wst);
+                        crashes++;
+                        break;
+                    }
+                    executed += sandboxed_count / 4;
+                }
+            }
+        }
+        total_calls += sandboxed_count;
+        printf("[sysfuzz] Phase 2 completed successfully (%d calls executed, profile=strict)\n", sandboxed_count);
+    } else {
     pid = fork();
     if (pid == 0) {
         if (agent_attach(ag_id) != 0) {
@@ -921,6 +983,7 @@ int main(int argc, char** argv) {
             total_calls += sandboxed_count;
             printf("[sysfuzz] Phase 2 completed successfully (%d calls executed)\n", sandboxed_count);
         }
+    }
     }
 
     agent_kill(ag_id);

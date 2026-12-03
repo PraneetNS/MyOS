@@ -23,6 +23,7 @@ MUTATIONS=(
     "RENAME_LINK:rename/link boundary:rename across boundary"
     "PROCFS_VIS:/proc/<pid> visibility:/proc/self/fd after chdir"
     "1000_CALLER:1000-range caller check:SYS_AGENT_ATTACH (1003)"
+    "SYSCALL_ALLOWLIST:per-agent syscall allowlist:syscall allowlist"
 )
 
 SUMMARY_TABLE=""
