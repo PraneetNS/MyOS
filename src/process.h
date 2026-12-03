@@ -132,6 +132,7 @@ typedef struct process {
     proc_state_t state;
     int exiting;                /* 1 while executing scheduler_exit_current (non-preemptible) */
     int uninterruptible_wait;   /* 1 while sleeping in kmutex/block-IO (signals must not wake prematurely) */
+    int kmutex_held_count;      /* Number of kernel mutexes currently held (must finish before agent freeze) */
     int is_kernel_task;         /* process 0 (the shell/idle) runs in ring0, in the kernel's own address space */
     char name[32];
 

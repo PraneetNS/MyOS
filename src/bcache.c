@@ -359,6 +359,7 @@ int bcache_sync(void) {
     if (!s_meta || !s_io_buf || !s_dirty_slots) return 0;
 
     kmutex_lock(&bcache_mutex);
+    kmutex_begin_long_op(&bcache_mutex);
     uint32_t ndirty = 0;
     for (uint32_t i = 0; i < s_num_blocks; i++) {
         if (s_meta[i].valid && s_meta[i].dirty) {
@@ -411,6 +412,7 @@ int bcache_sync(void) {
         err = -1;
     }
 
+    kmutex_end_long_op(&bcache_mutex);
     kmutex_unlock(&bcache_mutex);
     return err;
 }

@@ -821,6 +821,7 @@ int tmpfs_mount(const char* mount_path) {
 
     tmpfs_node_t* root = tmpfs_alloc_node(fs, TMPFS_NODE_DIR, S_IFDIR | 0777);
     if (!root) {
+        kmutex_destroy(&fs->lock);
         kfree(fs);
         return -ENOMEM;
     }
@@ -829,6 +830,7 @@ int tmpfs_mount(const char* mount_path) {
     vnode_t* vn = vnode_alloc(VNODE_DIR, &tmpfs_ops, root);
     if (!vn) {
         tmpfs_node_unref(root);
+        kmutex_destroy(&fs->lock);
         kfree(fs);
         return -ENOMEM;
     }

@@ -178,6 +178,7 @@ void socket_unref(socket_t* s) {
         if (pending) socket_unref(pending);
     }
 
+    kmutex_destroy(&s->lock);
     kfree(s);
 }
 

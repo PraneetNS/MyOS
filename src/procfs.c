@@ -22,6 +22,7 @@
 #include "serial.h"
 #include "kstack.h"
 #include "kheap.h"
+#include "kmutex.h"
 
 static vnode_t proc_root_vnode;
 static vnode_t proc_meminfo_vnode;
@@ -31,6 +32,7 @@ static vnode_t proc_cpuinfo_vnode;
 static vnode_t proc_mounts_vnode;
 static vnode_t proc_global_cmdline_vnode;
 static vnode_t proc_pci_vnode;
+static vnode_t proc_kmutex_vnode;
 static vnode_t proc_net_dir_vnode;
 static vnode_t proc_net_unix_vnode;
 static vnode_t proc_net_dev_vnode;
@@ -398,6 +400,18 @@ static int procfs_dir_stat(vnode_t* vn, struct stat* st) {
     st->st_atime = st->st_mtime;
     return 0;
 }
+
+static int proc_kmutex_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    static char text[2048];
+    int pos = kmutex_format_stats(text, sizeof(text));
+    return procfs_read_helper(text, pos, offset, buf, count);
+}
+
+static const struct fs_ops kmutex_proc_ops = {
+    .read = proc_kmutex_read,
+    .stat = procfs_file_stat
+};
 
 static const struct fs_ops meminfo_ops = {
     .read = proc_meminfo_read,
@@ -1554,6 +1568,11 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_pci_vnode);
         return 0;
     }
+    if (streq(name, "kmutex")) {
+        *out = &proc_kmutex_vnode;
+        vnode_ref(&proc_kmutex_vnode);
+        return 0;
+    }
     if (streq(name, "sys")) {
         *out = &proc_sys_dir_vnode;
         vnode_ref(&proc_sys_dir_vnode);
@@ -1693,6 +1712,13 @@ void procfs_init(void) {
 
     proc_meminfo_vnode.type = VNODE_FILE;
     proc_meminfo_vnode.size = 0;
+
+    proc_kmutex_vnode.type = VNODE_FILE;
+    proc_kmutex_vnode.size = 0;
+    proc_kmutex_vnode.fs_data = 0;
+    proc_kmutex_vnode.ops = &kmutex_proc_ops;
+    proc_kmutex_vnode.refcount = 1000;
+    proc_kmutex_vnode.parent = &proc_root_vnode;
     proc_meminfo_vnode.fs_data = 0;
     proc_meminfo_vnode.ops = &meminfo_ops;
     proc_meminfo_vnode.refcount = 1000;

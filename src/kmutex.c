@@ -2,9 +2,11 @@
 #include "vga.h"
 #include "serial.h"
 #include "scheduler.h"
+#include "timer.h"
 #include "io.h"
+#include <string.h>
 
-#define MAX_REGISTERED_MUTEXES 16
+#define MAX_REGISTERED_MUTEXES 128
 static kmutex_t* registered_mutexes[MAX_REGISTERED_MUTEXES];
 static int registered_count = 0;
 
@@ -18,6 +20,20 @@ static void kmutex_register(kmutex_t* m) {
     }
     if (registered_count < MAX_REGISTERED_MUTEXES) {
         registered_mutexes[registered_count++] = m;
+    }
+    irq_restore(flags);
+}
+
+void kmutex_destroy(kmutex_t* m) {
+    if (!m) return;
+    uint64_t flags = irq_save();
+    for (int i = 0; i < registered_count; i++) {
+        if (registered_mutexes[i] == m) {
+            registered_mutexes[i] = registered_mutexes[registered_count - 1];
+            registered_mutexes[registered_count - 1] = 0;
+            registered_count--;
+            break;
+        }
     }
     irq_restore(flags);
 }
@@ -52,10 +68,39 @@ void kmutex_init(kmutex_t* m, const char* name) {
     m->wait_tail = 0;
     m->wait_count = 0;
     m->name = name ? name : "unnamed";
+    m->lock_tick = 0;
+    m->max_held_ms = 0;
+    m->warn_threshold_ms = KMUTEX_DEFAULT_WARN_MS;
+    m->acquisitions = 0;
+    m->contentions = 0;
+    m->long_hold_warnings = 0;
+    m->allow_long_hold = 0;
     for (int i = 0; i < KMUTEX_MAX_WAITERS; i++) {
         m->waiters[i] = 0;
     }
     kmutex_register(m);
+}
+
+void kmutex_begin_long_op(kmutex_t* m) {
+    if (m) m->allow_long_hold++;
+}
+
+void kmutex_end_long_op(kmutex_t* m) {
+    if (m && m->allow_long_hold > 0) m->allow_long_hold--;
+}
+
+static void kmutex_record_release_duration(kmutex_t* m, int owner_id) {
+    uint32_t now = timer_get_ticks();
+    uint32_t elapsed_ticks = now - m->lock_tick;
+    uint32_t held_ms = elapsed_ticks * 10U;
+    if (held_ms > m->max_held_ms) {
+        m->max_held_ms = held_ms;
+    }
+    if (!m->allow_long_hold && m->warn_threshold_ms > 0 && held_ms > m->warn_threshold_ms) {
+        m->long_hold_warnings++;
+        serial_printf("[kmutex] WARNING: mutex '%s' held for %u ms (> %u ms threshold) by tid=%d\n",
+                      m->name ? m->name : "unnamed", held_ms, m->warn_threshold_ms, owner_id);
+    }
 }
 
 void kmutex_lock(kmutex_t* m) {
@@ -71,6 +116,9 @@ void kmutex_lock(kmutex_t* m) {
             m->locked = 1;
             m->depth = 1;
             m->owner_pid = my_id;
+            m->lock_tick = timer_get_ticks();
+            m->acquisitions++;
+            if (me) me->kmutex_held_count++;
             irq_restore(flags);
             return;
         }
@@ -81,6 +129,8 @@ void kmutex_lock(kmutex_t* m) {
             irq_restore(flags);
             return;
         }
+
+        m->contentions++;
 
         /* Enqueue calling thread onto wait queue (never duplicate an already-queued waiter) */
         int already_queued = 0;
@@ -137,6 +187,9 @@ int kmutex_trylock(kmutex_t* m) {
     m->locked = 1;
     m->depth = 1;
     m->owner_pid = kmutex_self_id(me);
+    m->lock_tick = timer_get_ticks();
+    m->acquisitions++;
+    if (me) me->kmutex_held_count++;
     irq_restore(flags);
     return 1;
 }
@@ -167,6 +220,9 @@ void kmutex_unlock(kmutex_t* m) {
         return;
     }
 
+    kmutex_record_release_duration(m, my_id);
+    if (me && me->kmutex_held_count > 0) me->kmutex_held_count--;
+
     /* Wake next valid waiter in FIFO order */
     while (m->wait_count > 0) {
         process_t* waiter = m->waiters[m->wait_head];
@@ -178,6 +234,9 @@ void kmutex_unlock(kmutex_t* m) {
             m->locked = 1;
             m->depth = 1;
             m->owner_pid = kmutex_self_id(waiter);
+            m->lock_tick = timer_get_ticks();
+            m->acquisitions++;
+            waiter->kmutex_held_count++;
             waiter->state = PROC_READY;
             waiter->wait_channel = 0;
             waiter->uninterruptible_wait = 0;
@@ -206,24 +265,74 @@ void kmutex_assert_none_held(void) {
     if (!me || me->is_kernel_task) return;
     int my_pid = kmutex_self_id(me);
 
+    uint64_t flags = irq_save();
     for (int i = 0; i < registered_count; i++) {
         kmutex_t* m = registered_mutexes[i];
         if (m && m->locked && m->owner_pid == my_pid) {
+            irq_restore(flags);
             terminal_writestring("\n*** KERNEL PANIC [kmutex]: mutex held across syscall return or at exit! ***\n");
             kmutex_panic("mutex held at syscall return or process exit", m);
         }
     }
+    irq_restore(flags);
 }
 
 int kmutex_any_held_by_current(void) {
     process_t* me = scheduler_current();
     if (!me) return 0;
+    if (me->kmutex_held_count > 0) return 1;
     int my_pid = kmutex_self_id(me);
+    uint64_t flags = irq_save();
     for (int i = 0; i < registered_count; i++) {
         kmutex_t* m = registered_mutexes[i];
         if (m && m->locked && m->owner_pid == my_pid) {
+            irq_restore(flags);
             return 1;
         }
     }
+    irq_restore(flags);
     return 0;
+}
+
+static void km_append_str(char* buf, size_t* pos, size_t cap, const char* s) {
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+    buf[*pos] = '\0';
+}
+
+static void km_append_u32(char* buf, size_t* pos, size_t cap, uint32_t v) {
+    char tmp[16];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else { while (v > 0 && n < 15) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; } }
+    while (n > 0 && *pos + 1 < cap) buf[(*pos)++] = tmp[--n];
+    buf[*pos] = '\0';
+}
+
+int kmutex_format_stats(char* buf, size_t cap) {
+    if (!buf || cap < 2) return 0;
+    size_t pos = 0;
+    buf[0] = '\0';
+    km_append_str(buf, &pos, cap, "uninterruptible_sites: kmutex_lock scheduler_wait_until\n");
+    km_append_str(buf, &pos, cap, "name\tlocked\towner\tacqs\tcontends\tmax_ms\twarnings\n");
+    uint64_t f = irq_save();
+    for (int i = 0; i < registered_count; i++) {
+        kmutex_t* m = registered_mutexes[i];
+        if (!m) continue;
+        km_append_str(buf, &pos, cap, m->name ? m->name : "unnamed");
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, (uint32_t)m->locked);
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, (uint32_t)(m->owner_pid > 0 ? m->owner_pid : 0));
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, m->acquisitions);
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, m->contentions);
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, m->max_held_ms);
+        km_append_str(buf, &pos, cap, "\t");
+        km_append_u32(buf, &pos, cap, m->long_hold_warnings);
+        km_append_str(buf, &pos, cap, "\n");
+    }
+    irq_restore(f);
+    return (int)pos;
 }
