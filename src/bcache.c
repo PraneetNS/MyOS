@@ -34,6 +34,7 @@ static int32_t        s_lru_tail = -1; /* Least recently used */
 static int32_t        s_free_next = 0; /* Bump index for never-used slots */
 
 static uint8_t*       s_io_buf = NULL;    /* 128 KB staging buffer for multi-sector DMA */
+static uint8_t*       s_evict_buf = NULL; /* 16 KB buffer for dirty victim eviction (separate from s_io_buf) */
 static uint32_t*      s_dirty_slots = NULL;
 
 static kmutex_t       bcache_mutex;
@@ -154,6 +155,7 @@ void bcache_init(void) {
 
     s_meta = (bcache_meta_t*) kmalloc(sizeof(bcache_meta_t) * s_num_blocks);
     s_io_buf = (uint8_t*) kmalloc(BLKDEV_MAX_SECTORS * BCACHE_BLOCK_SIZE);
+    s_evict_buf = (uint8_t*) kmalloc(32U * BCACHE_BLOCK_SIZE);
     s_dirty_slots = (uint32_t*) kmalloc(sizeof(uint32_t) * s_num_blocks);
 
     for (uint32_t i = 0; i < BCACHE_HASH_BUCKETS; i++) {
@@ -198,11 +200,11 @@ static int32_t pick_victim(void) {
         while (run < 32U) {
             int32_t sl = (run == 0) ? victim : find_slot(base_lba + run);
             if (sl < 0 || !s_meta[sl].dirty) break;
-            memcpy(s_io_buf + run * BCACHE_BLOCK_SIZE, slot_data(sl), BCACHE_BLOCK_SIZE);
+            memcpy(s_evict_buf + run * BCACHE_BLOCK_SIZE, slot_data(sl), BCACHE_BLOCK_SIZE);
             flush_slots[run] = sl;
             run++;
         }
-        if (blkdev_write(base_lba, run, s_io_buf) != 0) {
+        if (blkdev_write(base_lba, run, s_evict_buf) != 0) {
             return -1;
         }
         for (uint32_t k = 0; k < run; k++) {

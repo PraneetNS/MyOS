@@ -309,6 +309,29 @@ static void test_agent_info_cross_denied(void) {
 
 }
 
+static void test_bcache_dirty_evict_readahead(void) {
+
+    int fd = open("/bcache_evict_test.bin", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    uint8_t buf[4096];
+    int ok = (fd >= 0);
+    for (int p = 0; ok && p < 32; p++) {
+        for (int i = 0; i < 4096; i++) buf[i] = (uint8_t)((p * 17 + i) & 0xff);
+        if (write(fd, buf, 4096) != 4096) ok = 0;
+    }
+    if (ok) lseek(fd, 0, SEEK_SET);
+    for (int p = 0; ok && p < 32; p++) {
+        uint8_t rb[4096];
+        if (read(fd, rb, 4096) != 4096) { ok = 0; break; }
+        for (int i = 0; i < 4096; i++) {
+            if (rb[i] != (uint8_t)((p * 17 + i) & 0xff)) { ok = 0; break; }
+        }
+    }
+    if (fd >= 0) close(fd);
+    unlink("/bcache_evict_test.bin");
+    CHECK(ok, "bcache dirty eviction uses separate buffer without corrupting read-ahead");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -344,6 +367,7 @@ int main(void) {
 
     test_agent_info_cross_denied();
 
+    test_bcache_dirty_evict_readahead();
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
     if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");
