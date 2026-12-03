@@ -6,6 +6,8 @@
 #include "errno.h"
 #include "console.h"
 #include "serial.h"
+#include "io.h"
+#include "idt.h"
 #include <string.h>
 
 #define TCP_MAX_SOCKETS 64
@@ -726,7 +728,9 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
         return;
     }
 
-    kmutex_lock(&sock->lock);
+    int is_isr = in_interrupt();
+    if (!is_isr) kmutex_lock(&sock->lock);
+    uint64_t rx_irq_f = irq_save();
     tcp_cb_t* tcb = (tcp_cb_t*) sock->inet_data;
 
     if (tcb && tcb->state == TCP_STATE_TIME_WAIT) {
@@ -745,7 +749,8 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             scheduler_wake_channel(&sock->rx_ring.read_wait);
             scheduler_wake_channel(&sock->rx_ring.write_wait);
         }
-        kmutex_unlock(&sock->lock);
+        irq_restore(rx_irq_f);
+        if (!is_isr) kmutex_unlock(&sock->lock);
         pbuf_free(pbuf);
         return;
     }
@@ -763,7 +768,8 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             }
         }
         if (pending_syns >= sock->accept_backlog * 2 || pending_syns >= 8) {
-            kmutex_unlock(&sock->lock);
+            irq_restore(rx_irq_f);
+            if (!is_isr) kmutex_unlock(&sock->lock);
             pbuf_free(pbuf);
             return;
         }
@@ -778,7 +784,9 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                 }
             }
             if (child_slot >= 0) {
+                if (!is_isr) irq_restore(rx_irq_f);
                 socket_t* child = socket_alloc(AF_INET, SOCK_STREAM, 0);
+                if (!is_isr) rx_irq_f = irq_save();
                 if (child) {
                     child->local_ip = ip->dst_ip;
                     child->local_port = dst_port;
@@ -787,7 +795,9 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                     child->ops = &tcp_socket_ops;
                     s_tcp_sockets[child_slot] = child;
 
+                    if (!is_isr) irq_restore(rx_irq_f);
                     tcp_cb_t* c_tcb = get_or_create_tcb(child);
+                    if (!is_isr) rx_irq_f = irq_save();
                     if (c_tcb) {
                         c_tcb->parent = sock;
                         c_tcb->irs = seq;
@@ -796,20 +806,26 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                         c_tcb->snd_nxt = c_tcb->iss;
                         c_tcb->snd_una = c_tcb->iss;
                         c_tcb->state = TCP_STATE_SYN_RECEIVED;
-
-                        tcp_send_segment(child, TCP_SYN | TCP_ACK, c_tcb->snd_nxt, c_tcb->rcv_nxt, NULL, 0);
+                        uint32_t send_seq = c_tcb->snd_nxt;
+                        uint32_t send_ack = c_tcb->rcv_nxt;
                         c_tcb->snd_nxt++;
+
+                        if (!is_isr) irq_restore(rx_irq_f);
+                        tcp_send_segment(child, TCP_SYN | TCP_ACK, send_seq, send_ack, NULL, 0);
+                        if (!is_isr) rx_irq_f = irq_save();
                     }
                 }
             }
         }
-        kmutex_unlock(&sock->lock);
+        irq_restore(rx_irq_f);
+        if (!is_isr) kmutex_unlock(&sock->lock);
         pbuf_free(pbuf);
         return;
     }
 
     if (!tcb) {
-        kmutex_unlock(&sock->lock);
+        irq_restore(rx_irq_f);
+        if (!is_isr) kmutex_unlock(&sock->lock);
         pbuf_free(pbuf);
         return;
     }
@@ -822,11 +838,16 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             tcb->snd_una = ack;
             tcb->state = TCP_STATE_ESTABLISHED;
             sock->state = SS_CONNECTED;
+            uint32_t send_seq = tcb->snd_nxt;
+            uint32_t send_ack = tcb->rcv_nxt;
 
-            tcp_send_segment(sock, TCP_ACK, tcb->snd_nxt, tcb->rcv_nxt, NULL, 0);
+            if (!is_isr) irq_restore(rx_irq_f);
+            tcp_send_segment(sock, TCP_ACK, send_seq, send_ack, NULL, 0);
+            if (!is_isr) rx_irq_f = irq_save();
             scheduler_wake_channel(&tcb->connect_wait);
         }
-        kmutex_unlock(&sock->lock);
+        irq_restore(rx_irq_f);
+        if (!is_isr) kmutex_unlock(&sock->lock);
         pbuf_free(pbuf);
         return;
     }
@@ -838,17 +859,26 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             sock->state = SS_CONNECTED;
 
             if (tcb->parent) {
-                kmutex_lock(&tcb->parent->lock);
+                if (!is_isr) {
+                    irq_restore(rx_irq_f);
+                    kmutex_lock(&tcb->parent->lock);
+                    rx_irq_f = irq_save();
+                }
                 if (tcb->parent->accept_count < UNIX_BACKLOG_MAX) {
                     tcb->parent->accept_queue[tcb->parent->accept_tail] = sock;
                     tcb->parent->accept_tail = (tcb->parent->accept_tail + 1) % UNIX_BACKLOG_MAX;
                     tcb->parent->accept_count++;
                     scheduler_wake_channel(&tcb->parent->accept_wait);
                 }
-                kmutex_unlock(&tcb->parent->lock);
+                if (!is_isr) {
+                    irq_restore(rx_irq_f);
+                    kmutex_unlock(&tcb->parent->lock);
+                    rx_irq_f = irq_save();
+                }
             }
         }
-        kmutex_unlock(&sock->lock);
+        irq_restore(rx_irq_f);
+        if (!is_isr) kmutex_unlock(&sock->lock);
         pbuf_free(pbuf);
         return;
     }
@@ -902,13 +932,21 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                 tcb->rcv_nxt += payload_len;
                 scheduler_wake_channel(&sock->rx_ring.read_wait);
                 /* Send ACK */
-                tcp_send_segment(sock, TCP_ACK, tcb->snd_nxt, tcb->rcv_nxt, NULL, 0);
+                uint32_t ack_seq = tcb->snd_nxt;
+                uint32_t ack_nxt = tcb->rcv_nxt;
+                if (!is_isr) irq_restore(rx_irq_f);
+                tcp_send_segment(sock, TCP_ACK, ack_seq, ack_nxt, NULL, 0);
+                if (!is_isr) rx_irq_f = irq_save();
             }
         }
 
         if (flags & TCP_FIN) {
             tcb->rcv_nxt++;
-            tcp_send_segment(sock, TCP_ACK, tcb->snd_nxt, tcb->rcv_nxt, NULL, 0);
+            uint32_t fin_seq = tcb->snd_nxt;
+            uint32_t fin_ack = tcb->rcv_nxt;
+            if (!is_isr) irq_restore(rx_irq_f);
+            tcp_send_segment(sock, TCP_ACK, fin_seq, fin_ack, NULL, 0);
+            if (!is_isr) rx_irq_f = irq_save();
             if (tcb->state == TCP_STATE_ESTABLISHED) {
                 tcb->state = TCP_STATE_CLOSE_WAIT;
             } else if (tcb->state == TCP_STATE_FIN_WAIT_1 || tcb->state == TCP_STATE_FIN_WAIT_2) {
@@ -920,7 +958,8 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
         }
     }
 
-    kmutex_unlock(&sock->lock);
+    irq_restore(rx_irq_f);
+    if (!is_isr) kmutex_unlock(&sock->lock);
     pbuf_free(pbuf);
 }
 
