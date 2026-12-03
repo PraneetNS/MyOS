@@ -150,6 +150,25 @@ static void test_kmutex_reentrant_demand_fault(void) {
 
 }
 
+static void test_scheduler_preempt_fork_storm(void) {
+
+    int ok = 1;
+    pid_t pids[12];
+    for (int i = 0; i < 12; i++) {
+        pids[i] = fork();
+        if (pids[i] == 0) {
+            for (int k = 0; k < 20; k++) sched_yield();
+            _exit(i);
+        }
+    }
+    for (int i = 0; i < 12; i++) {
+        int st = 0;
+        if (waitpid(pids[i], &st, 0) != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != i) ok = 0;
+    }
+    CHECK(ok, "concurrent 12-way fork/yield/exit storm without IRQ/context-switch GPF");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -164,6 +183,8 @@ int main(void) {
     test_exec_large_argv_and_sh_c();
 
     test_kmutex_reentrant_demand_fault();
+
+    test_scheduler_preempt_fork_storm();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

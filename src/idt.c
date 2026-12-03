@@ -230,15 +230,14 @@ void isr_handler(struct registers* regs) {
     for (;;) asm volatile ("hlt");
 }
 
+volatile int g_irq_nesting = 0;
+
 int in_interrupt(void) {
-    process_t* cur = scheduler_current();
-    if (!cur) return 0;
-    return cur->in_interrupt > 0;
+    return g_irq_nesting > 0;
 }
 
 void irq_handler(struct registers* regs) {
-    process_t* cur = scheduler_current();
-    if (cur) cur->in_interrupt++;
+    g_irq_nesting++;
 
     if (regs->int_no >= 40)
         outb(0xA0, 0x20);
@@ -247,11 +246,7 @@ void irq_handler(struct registers* regs) {
     if (interrupt_handlers[regs->int_no] != 0)
         interrupt_handlers[regs->int_no](regs);
 
-    cur = scheduler_current();
-    if (cur && cur->in_interrupt > 0) cur->in_interrupt--;
-    if ((regs->cs & 0x3) == 3 && cur) {
-        cur->in_interrupt = 0;
-    }
+    if (g_irq_nesting > 0) g_irq_nesting--;
 
     if ((regs->cs & 0x3) == 3) {
         signal_handle_pending(regs);

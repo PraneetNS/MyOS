@@ -13,10 +13,12 @@
 #include "futex.h"
 #include "uaccess.h"
 #include "vma.h"
+#include "io.h"
 
 #define SWITCH_EVERY_N_TICKS 30 /* at 100Hz, ~0.3s per process's time slice */
 
 extern void switch_task(uint64_t* old_rsp_store, uint64_t new_rsp);
+extern volatile int g_irq_nesting;
 
 static process_t* current = 0;
 static uint32_t tick_counter = 0;
@@ -105,8 +107,12 @@ void scheduler_yield(void) {
     if (!started || !current) return;
     reap_zombie_threads();
     agent_killswitch_check_deferred();
+    uint32_t f = irq_save();
     process_t* next = pick_next_from(process_index(current));
-    if (!next || next == current) return;
+    if (!next || next == current) {
+        irq_restore(f);
+        return;
+    }
 
     tick_counter = 0;
     process_t* prev = current;
@@ -114,10 +120,13 @@ void scheduler_yield(void) {
     enter_process(next);
     fpu_switch(prev, next);
     switch_task(&prev->rsp, next->rsp);
+    irq_restore(f);
 }
 
 void scheduler_tick(void) {
     if (!started) return;
+    /* Never preempt a task that is mid-exit (exiting/PROC_ZOMBIE) or mid-sleep (PROC_WAITING) */
+    if (current && (current->state != PROC_READY || current->exiting)) return;
     reap_zombie_threads();
 
     agent_killswitch_check_deferred();
@@ -135,14 +144,20 @@ void scheduler_tick(void) {
             current = next;
             enter_process(next);
             fpu_switch(prev, next);
+            int saved_irq = g_irq_nesting;
+            g_irq_nesting = 0;
             switch_task(&prev->rsp, next->rsp);
+            g_irq_nesting = saved_irq;
             return;
         }
     }
 
     if (current && current->agent_id > 0 && !agent_is_runnable(current->agent_id)) {
         if (!(current->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM)))) {
+            int saved_irq = g_irq_nesting;
+            g_irq_nesting = 0;
             scheduler_yield();
+            g_irq_nesting = saved_irq;
             return;
         }
     }
@@ -158,7 +173,10 @@ void scheduler_tick(void) {
     current = next;
     enter_process(next);
     fpu_switch(prev, next);
+    int saved_irq = g_irq_nesting;
+    g_irq_nesting = 0;
     switch_task(&prev->rsp, next->rsp);
+    g_irq_nesting = saved_irq;
 }
 
 void scheduler_start(void) {
@@ -175,6 +193,7 @@ void scheduler_start(void) {
 
 void scheduler_exit_current(int exit_status) {
     process_t* p = current;
+    p->exiting = 1;
     int idx = process_index(p);
     int exiting_pid = p->pid;
 
@@ -352,13 +371,16 @@ void scheduler_exit_current(int exit_status) {
         for (;;) { asm volatile ("cli; hlt"); }
     }
 
+    asm volatile ("cli");
     process_t* next = pick_next_from(idx);
     while (!next) {
         while (serial_received()) {
             char c = serial_read();
             tty_input_char(global_tty, c);
         }
-        asm volatile ("sti; hlt");
+        next = pick_next_from(idx);
+        if (next) break;
+        asm volatile ("sti; hlt; cli");
         next = pick_next_from(idx);
     }
 
@@ -371,6 +393,7 @@ void scheduler_exit_current(int exit_status) {
 }
 
 void scheduler_wait_or_idle(process_t* me) {
+    uint32_t f = irq_save();
     process_t* next = pick_next_from(process_index(me));
     if (next) {
         process_t* prev = me;
@@ -378,6 +401,7 @@ void scheduler_wait_or_idle(process_t* me) {
         enter_process(next);
         fpu_switch(prev, next);
         switch_task(&me->rsp, next->rsp);
+        irq_restore(f);
     } else {
         while (me->state == PROC_WAITING) {
             while (serial_received()) {
@@ -385,8 +409,9 @@ void scheduler_wait_or_idle(process_t* me) {
                 tty_input_char(global_tty, c);
             }
             if (me->state != PROC_WAITING) break;
-            asm volatile ("sti; hlt");
+            asm volatile ("sti; hlt; cli");
         }
+        irq_restore(f);
     }
 }
 

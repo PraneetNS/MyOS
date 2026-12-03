@@ -378,6 +378,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->waiting_for_pid = -999;
     p->wait_channel = 0;
     p->exit_code = 0;
+    p->exiting = 0;
     p->is_forked = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
@@ -444,6 +445,7 @@ void process_destroy(process_t* p) {
     p->waiting_for_pid = -999;
     p->wait_channel = 0;
     p->exit_code = 0;
+    p->exiting = 0;
     p->in_interrupt = 0;
     p->state = PROC_UNUSED;
 }
@@ -546,6 +548,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;
+    p->exiting = 0;
     p->sig_pending = 0;
     p->sig_blocked = parent->sig_blocked;
     p->alarm_ticks = 0;
@@ -783,6 +786,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;
+    p->exiting = 0;
     p->sig_pending = 0;
     p->sig_blocked = parent->sig_blocked;
     p->alarm_ticks = 0;

@@ -127,6 +127,7 @@ typedef struct process {
     uint64_t entry_point;       /* read by process_trampoline on this process's first run */
     uint64_t user_stack_top;
     proc_state_t state;
+    int exiting;                /* 1 while executing scheduler_exit_current (non-preemptible) */
     int is_kernel_task;         /* process 0 (the shell/idle) runs in ring0, in the kernel's own address space */
     char name[32];
 
