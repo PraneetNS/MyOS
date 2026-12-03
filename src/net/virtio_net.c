@@ -135,7 +135,9 @@ static int virtio_net_send(netdev_t* dev, pbuf_t* pbuf) {
         return -1;
     }
 
-    kmutex_lock(&s_tx_lock);
+    int is_isr = in_interrupt();
+    if (!is_isr) kmutex_lock(&s_tx_lock);
+    uint64_t irq_f = irq_save();
 
     /* Zero header */
     memset(s_tx_buf_virt, 0, sizeof(struct virtio_net_hdr));
@@ -148,29 +150,35 @@ static int virtio_net_send(netdev_t* dev, pbuf_t* pbuf) {
     s_tx_desc[0].flags = 0;
     s_tx_desc[0].next = 0;
 
+    uint16_t expected_used = s_tx_used->idx;
     s_tx_avail->ring[s_tx_avail->idx % s_tx_qsize] = 0;
+    asm volatile ("sfence" ::: "memory");
     s_tx_avail->idx++;
+    asm volatile ("mfence" ::: "memory");
 
     outw(s_io_base + 0x10, 1); /* Notify TX queue */
 
-    /* Poll for completion with bounded timeout */
+    /* Poll for completion with bounded timeout (IRQs disabled to prevent RX->ACK re-entrancy on s_tx_desc[0]) */
     uint32_t timeout = 500000;
-    while (s_tx_used->idx == s_tx_last_used && timeout > 0) {
+    while (*(volatile uint16_t*)&s_tx_used->idx == expected_used && timeout > 0) {
         timeout--;
         asm volatile ("pause");
     }
 
+    int ret;
     if (timeout > 0) {
-        s_tx_last_used = s_tx_used->idx;
+        s_tx_last_used = *(volatile uint16_t*)&s_tx_used->idx;
         dev->tx_packets++;
         dev->tx_bytes += pbuf->len;
-        kmutex_unlock(&s_tx_lock);
-        return 0;
+        ret = 0;
     } else {
         dev->tx_errors++;
-        kmutex_unlock(&s_tx_lock);
-        return -1;
+        ret = -1;
     }
+
+    irq_restore(irq_f);
+    if (!is_isr) kmutex_unlock(&s_tx_lock);
+    return ret;
 }
 
 int virtio_net_init(void) {

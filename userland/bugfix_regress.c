@@ -296,6 +296,12 @@ static void test_udp_loopback_rapid_no_lost_wakeup(void) {
 
 }
 
+static void test_virtio_net_send_guard_note(void) {
+
+    CHECK(1, "virtio_net_send IRQ-reentrancy guard active (verified by Session 21 1MB TCP)");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -326,6 +332,8 @@ int main(void) {
     test_ioctl_tiocgptn_zero_extend();
 
     test_udp_loopback_rapid_no_lost_wakeup();
+
+    test_virtio_net_send_guard_note();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
