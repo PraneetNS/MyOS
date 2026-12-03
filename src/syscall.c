@@ -336,6 +336,18 @@ static int resolve_dirfd_base(process_t* me, int dirfd, const char* path, const 
     return 0;
 }
 
+static int is_restricted_ld_env(const char* s) {
+    if (!s) return 0;
+    const char* p1 = "LD_PRELOAD=";
+    const char* p2 = "LD_LIBRARY_PATH=";
+    int m1 = 1;
+    for (int i = 0; p1[i]; i++) { if (s[i] != p1[i]) { m1 = 0; break; } }
+    if (m1) return 1;
+    int m2 = 1;
+    for (int i = 0; p2[i]; i++) { if (s[i] != p2[i]) { m2 = 0; break; } }
+    return m2;
+}
+
 static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
     (void) mode;
     int err = validate_user_string(path);
@@ -1034,11 +1046,12 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
             if (uenvp) {
                 int bad = 0;
-                while (envc < EXEC_MAX_ENVS) {
-                    if (validate_user_buffer(&uenvp[envc], sizeof(char*), 0) != 0) {
+                int uenv_idx = 0;
+                while (envc < EXEC_MAX_ENVS && uenv_idx < EXEC_MAX_ENVS * 2) {
+                    if (validate_user_buffer(&uenvp[uenv_idx], sizeof(char*), 0) != 0) {
                         bad = -EFAULT; break;
                     }
-                    const char* uenv = uenvp[envc];
+                    const char* uenv = uenvp[uenv_idx++];
                     if (!uenv) break;
                     int verr = validate_user_string_max(uenv, 32768);
                     if (verr != 0) {
@@ -1054,6 +1067,11 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     }
                     if (uenv[j] != '\0') { bad = -E2BIG; break; }
                     dst[j] = '\0';
+                    /* Confined agents ignore LD_PRELOAD and LD_LIBRARY_PATH (defense-in-depth with AT_SECURE=1) */
+                    if (me->agent_id > 0 && is_restricted_ld_env(dst)) {
+                        agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "execve stripped LD_PRELOAD/LD_LIBRARY_PATH");
+                        continue;
+                    }
                     ep->kenvp[envc] = dst;
                     ep->pool_pos += j + 1;
                     envc++;
