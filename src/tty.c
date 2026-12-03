@@ -8,6 +8,7 @@
 #include "uaccess.h"
 #include "signal.h"
 #include "io.h"
+#include "stress.h"
 
 static tty_t main_tty;
 tty_t* global_tty = &main_tty;
@@ -241,67 +242,89 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
     }
 
     if (tty->termios.c_lflag & ICANON) {
-        /* Canonical mode: wait until line available or EOF */
-        while (tty->line_count == 0 && !tty->eof_pending) {
+        /* Canonical mode: wait atomically until line available or EOF */
+        for (;;) {
+            MIGHT_SLEEP("tty_read_canon");
+            STRESS_PREEMPT("tty_read_before_sleep", 6);
+            uint64_t f = irq_save();
+            if (tty->line_count > 0 || tty->eof_pending) {
+                if (tty->line_count == 0 && tty->eof_pending) {
+                    tty->eof_pending = 0;
+                    irq_restore(f);
+                    return 0;
+                }
+                uint32_t n = 0;
+                while (n < count && tty->line_count > 0) {
+                    char ch = tty->line_queue[tty->line_tail];
+                    tty->line_tail = (tty->line_tail + 1) % TTY_QUEUE_SIZE;
+                    tty->line_count--;
+                    buf[n++] = ch;
+                    if (ch == '\n') break;
+                }
+                irq_restore(f);
+                return (int) n;
+            }
             if (nonblock) {
+                irq_restore(f);
                 return -EAGAIN;
             }
             if (signal_has_deliverable(scheduler_current())) {
+                irq_restore(f);
                 return -EINTR;
             }
-            scheduler_wait_channel(&tty->read_wait);
+            STRESS_CHECK_SLEEP_COND(tty->line_count > 0 || tty->eof_pending, "tty_read_canon");
+            scheduler_sleep_channel_irq(&tty->read_wait, f);
             if (signal_has_deliverable(scheduler_current())) {
                 return -EINTR;
             }
         }
-
-        if (tty->line_count == 0 && tty->eof_pending) {
-            tty->eof_pending = 0;
-            return 0;
-        }
-
-        uint32_t n = 0;
-        uint64_t flags = irq_save();
-        while (n < count && tty->line_count > 0) {
-            char ch = tty->line_queue[tty->line_tail];
-            tty->line_tail = (tty->line_tail + 1) % TTY_QUEUE_SIZE;
-            tty->line_count--;
-            buf[n++] = ch;
-            if (ch == '\n') break;
-        }
-        irq_restore(flags);
-        return (int) n;
     } else {
         uint8_t vmin = tty->termios.c_cc[VMIN];
         if (vmin > 0) {
             uint32_t needed = (vmin < count) ? vmin : count;
-            while (tty->raw_count < (int) needed) {
+            for (;;) {
+                MIGHT_SLEEP("tty_read_raw");
+                STRESS_PREEMPT("tty_read_raw_before_sleep", 6);
+                uint64_t f = irq_save();
+                if (tty->raw_count >= (int) needed) {
+                    uint32_t n = 0;
+                    while (n < count && tty->raw_count > 0) {
+                        char ch = tty->raw_queue[tty->raw_tail];
+                        tty->raw_tail = (tty->raw_tail + 1) % TTY_QUEUE_SIZE;
+                        tty->raw_count--;
+                        buf[n++] = ch;
+                    }
+                    irq_restore(f);
+                    return (int) n;
+                }
                 if (nonblock) {
-                    return (tty->raw_count > 0) ? tty->raw_count : -EAGAIN;
+                    int rc = tty->raw_count;
+                    irq_restore(f);
+                    return (rc > 0) ? rc : -EAGAIN;
                 }
                 if (signal_has_deliverable(scheduler_current())) {
+                    irq_restore(f);
                     return -EINTR;
                 }
-                scheduler_wait_channel(&tty->read_wait);
+                STRESS_CHECK_SLEEP_COND(tty->raw_count >= (int) needed, "tty_read_raw");
+                scheduler_sleep_channel_irq(&tty->read_wait, f);
                 if (signal_has_deliverable(scheduler_current())) {
                     return -EINTR;
                 }
             }
         } else {
-            /* Non-blocking when VMIN == 0 */
-            if (tty->raw_count == 0) return 0;
+            uint64_t f = irq_save();
+            if (tty->raw_count == 0) { irq_restore(f); return 0; }
+            uint32_t n = 0;
+            while (n < count && tty->raw_count > 0) {
+                char ch = tty->raw_queue[tty->raw_tail];
+                tty->raw_tail = (tty->raw_tail + 1) % TTY_QUEUE_SIZE;
+                tty->raw_count--;
+                buf[n++] = ch;
+            }
+            irq_restore(f);
+            return (int) n;
         }
-
-        uint32_t n = 0;
-        uint64_t flags = irq_save();
-        while (n < count && tty->raw_count > 0) {
-            char ch = tty->raw_queue[tty->raw_tail];
-            tty->raw_tail = (tty->raw_tail + 1) % TTY_QUEUE_SIZE;
-            tty->raw_count--;
-            buf[n++] = ch;
-        }
-        irq_restore(flags);
-        return (int) n;
     }
 }
 

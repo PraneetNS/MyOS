@@ -8,6 +8,7 @@
 #include "vga.h"
 #include "errno.h"
 #include "agent.h"
+#include "stress.h"
 #include "tcp.h"
 #include "udp.h"
 #include "io.h"
@@ -271,24 +272,25 @@ int socket_accept(socket_t* s, struct sockaddr* addr, uint32_t* addrlen, int fla
         nonblock = 1;
     }
 
-    while (s->accept_count == 0) {
-        if (s->state != SS_LISTENING) return -EINVAL;
-        if (nonblock) return -EAGAIN;
-        if (signal_has_deliverable(scheduler_current())) return -EINTR;
-        scheduler_wait_channel(&s->accept_wait);
+    socket_t* conn = NULL;
+    for (;;) {
+        MIGHT_SLEEP("socket_accept");
+        STRESS_PREEMPT("socket_accept_before_sleep", 6);
+        uint64_t f = irq_save();
+        if (s->accept_count > 0) {
+            conn = s->accept_queue[s->accept_head];
+            s->accept_queue[s->accept_head] = NULL;
+            s->accept_head = (s->accept_head + 1) % UNIX_BACKLOG_MAX;
+            s->accept_count--;
+            irq_restore(f);
+            break;
+        }
+        if (s->state != SS_LISTENING) { irq_restore(f); return -EINVAL; }
+        if (nonblock) { irq_restore(f); return -EAGAIN; }
+        if (signal_has_deliverable(scheduler_current())) { irq_restore(f); return -EINTR; }
+        STRESS_CHECK_SLEEP_COND(s->accept_count > 0, "socket_accept");
+        scheduler_sleep_channel_irq(&s->accept_wait, f);
     }
-
-    uint32_t f = irq_save();
-    if (s->accept_count == 0) {
-        irq_restore(f);
-        return -EAGAIN;
-    }
-
-    socket_t* conn = s->accept_queue[s->accept_head];
-    s->accept_queue[s->accept_head] = NULL;
-    s->accept_head = (s->accept_head + 1) % UNIX_BACKLOG_MAX;
-    s->accept_count--;
-    irq_restore(f);
 
     if (addr && addrlen) {
         struct sockaddr_un un;
@@ -438,23 +440,29 @@ int socket_send(socket_t* s, const void* buf, uint32_t len, int flags) {
             return (written > 0) ? (int) written : -EPIPE;
         }
 
-        while (peer->rx_ring.count == UNIX_RING_SIZE) {
-            if (!s->peer || s->peer_closed || s->shutdown_wr) {
-                if (!(flags & MSG_NOSIGNAL) && me) {
-                    sig_send(me, SIGPIPE);
-                }
-                return (written > 0) ? (int) written : -EPIPE;
+        MIGHT_SLEEP("socket_send");
+        STRESS_PREEMPT("socket_send_before_sleep", 6);
+        uint64_t f = irq_save();
+        if (!s->peer || s->peer_closed || s->shutdown_wr) {
+            irq_restore(f);
+            if (!(flags & MSG_NOSIGNAL) && me) {
+                sig_send(me, SIGPIPE);
             }
+            return (written > 0) ? (int) written : -EPIPE;
+        }
+        if (peer->rx_ring.count == UNIX_RING_SIZE) {
             if (nonblock) {
+                irq_restore(f);
                 return (written > 0) ? (int) written : -EAGAIN;
             }
             if (signal_has_deliverable(scheduler_current())) {
+                irq_restore(f);
                 return (written > 0) ? (int) written : -EINTR;
             }
-            scheduler_wait_channel(&peer->rx_ring.write_wait);
+            STRESS_CHECK_SLEEP_COND(peer->rx_ring.count < UNIX_RING_SIZE, "socket_send");
+            scheduler_sleep_channel_irq(&peer->rx_ring.write_wait, f);
+            continue;
         }
-
-        uint32_t f = irq_save();
         while (written < len && peer->rx_ring.count < UNIX_RING_SIZE) {
             peer->rx_ring.buffer[peer->rx_ring.head] = src[written++];
             peer->rx_ring.head = (peer->rx_ring.head + 1) % UNIX_RING_SIZE;
@@ -486,26 +494,34 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
     uint8_t* dst = (uint8_t*) buf;
     uint32_t read_bytes = 0;
 
-    while (s->rx_ring.count == 0) {
+    for (;;) {
+        MIGHT_SLEEP("socket_recv");
+        STRESS_PREEMPT("socket_recv_before_sleep", 6);
+        uint64_t f = irq_save();
+        if (s->rx_ring.count > 0) {
+            while (read_bytes < len && s->rx_ring.count > 0) {
+                dst[read_bytes++] = s->rx_ring.buffer[s->rx_ring.tail];
+                s->rx_ring.tail = (s->rx_ring.tail + 1) % UNIX_RING_SIZE;
+                s->rx_ring.count--;
+            }
+            irq_restore(f);
+            break;
+        }
         if (s->peer_closed || s->peer_shutdown_wr || !s->peer) {
+            irq_restore(f);
             return 0; /* EOF */
         }
         if (nonblock) {
+            irq_restore(f);
             return -EAGAIN;
         }
         if (signal_has_deliverable(scheduler_current())) {
+            irq_restore(f);
             return -EINTR;
         }
-        scheduler_wait_channel(&s->rx_ring.read_wait);
+        STRESS_CHECK_SLEEP_COND(s->rx_ring.count > 0, "socket_recv");
+        scheduler_sleep_channel_irq(&s->rx_ring.read_wait, f);
     }
-
-    uint32_t f = irq_save();
-    while (read_bytes < len && s->rx_ring.count > 0) {
-        dst[read_bytes++] = s->rx_ring.buffer[s->rx_ring.tail];
-        s->rx_ring.tail = (s->rx_ring.tail + 1) % UNIX_RING_SIZE;
-        s->rx_ring.count--;
-    }
-    irq_restore(f);
 
     scheduler_wake_channel(&s->rx_ring.write_wait);
     return (int) read_bytes;

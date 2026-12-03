@@ -5,6 +5,8 @@
 #include "vga.h"
 #include "errno.h"
 #include "signal.h"
+#include "io.h"
+#include "stress.h"
 
 static int active_pipe_count = 0;
 
@@ -48,26 +50,36 @@ int pipe_read(pipe_t* p, void* buf, uint32_t count, int nonblock) {
     uint8_t* dst = (uint8_t*) buf;
     uint32_t read_bytes = 0;
 
-    while (p->count == 0) {
+    for (;;) {
+        MIGHT_SLEEP("pipe_read");
+        STRESS_PREEMPT("pipe_read_before_sleep", 6);
+        uint64_t f = irq_save();
+        if (p->count > 0) {
+            while (read_bytes < count && p->count > 0) {
+                dst[read_bytes++] = p->buffer[p->tail];
+                p->tail = (p->tail + 1) % PIPE_CAPACITY;
+                p->count--;
+            }
+            irq_restore(f);
+            break;
+        }
         if (p->writer_count == 0) {
+            irq_restore(f);
             return 0; /* EOF */
         }
         if (nonblock) {
+            irq_restore(f);
             return -EAGAIN;
         }
         if (signal_has_deliverable(scheduler_current())) {
+            irq_restore(f);
             return -EINTR;
         }
-        scheduler_wait_channel(&p->read_wait);
+        STRESS_CHECK_SLEEP_COND(p->count > 0 || p->writer_count == 0, "pipe_read");
+        scheduler_sleep_channel_irq(&p->read_wait, f);
         if (signal_has_deliverable(scheduler_current())) {
             return -EINTR;
         }
-    }
-
-    while (read_bytes < count && p->count > 0) {
-        dst[read_bytes++] = p->buffer[p->tail];
-        p->tail = (p->tail + 1) % PIPE_CAPACITY;
-        p->count--;
     }
 
     /* Buffer now has space: wake any blocked writers */
@@ -84,35 +96,34 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
     uint32_t written = 0;
 
     while (written < count) {
+        MIGHT_SLEEP("pipe_write");
+        STRESS_PREEMPT("pipe_write_before_sleep", 6);
+        uint64_t f = irq_save();
         if (p->reader_count == 0) {
+            irq_restore(f);
             sig_send(scheduler_current(), SIGPIPE);
             if (written > 0) return (int) written;
             return -EPIPE;
         }
-
-        while (p->count == PIPE_CAPACITY) {
+        if (p->count == PIPE_CAPACITY) {
             if (nonblock) {
+                irq_restore(f);
                 return (written > 0) ? (int) written : -EAGAIN;
             }
             if (signal_has_deliverable(scheduler_current())) {
+                irq_restore(f);
                 return (written > 0) ? (int) written : -EINTR;
             }
-            scheduler_wait_channel(&p->write_wait);
-            if (p->reader_count == 0) {
-                sig_send(scheduler_current(), SIGPIPE);
-                if (written > 0) return (int) written;
-                return -EPIPE;
-            }
-            if (signal_has_deliverable(scheduler_current())) {
-                return (written > 0) ? (int) written : -EINTR;
-            }
+            STRESS_CHECK_SLEEP_COND(p->count < PIPE_CAPACITY || p->reader_count == 0, "pipe_write");
+            scheduler_sleep_channel_irq(&p->write_wait, f);
+            continue;
         }
-
         while (written < count && p->count < PIPE_CAPACITY) {
             p->buffer[p->head] = src[written++];
             p->head = (p->head + 1) % PIPE_CAPACITY;
             p->count++;
         }
+        irq_restore(f);
 
         scheduler_wake_channel(&p->read_wait);
     }
