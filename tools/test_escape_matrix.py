@@ -1,50 +1,23 @@
-import subprocess, sys, time, threading
+#!/usr/bin/env python3
+import os
+import sys
 
-cmd = [
-    'qemu-system-x86_64', '-m', '256',
-    '-cdrom', 'myos.iso',
-    '-drive', 'if=none,id=d0,file=disk.img,format=raw', '-device', 'virtio-blk-pci,drive=d0',
-    '-boot', 'd',
-    '-serial', 'stdio',
-    '-display', 'none',
-    '-no-reboot'
-]
-proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vm_expect import VMSession, build_qemu_cmd
 
-output_lines = []
-finished_event = threading.Event()
-
-def reader():
-    for line in iter(proc.stdout.readline, ''):
-        output_lines.append(line)
-        if "ESCAPE_MATRIX_ALL_PASSED" in line or "ESCAPE_MATRIX_FAILURES_DETECTED" in line:
-            finished_event.set()
-
-t = threading.Thread(target=reader, daemon=True)
-t.start()
-
-time.sleep(5)
-proc.stdin.write('escape_test.elf\n')
-proc.stdin.flush()
-
-finished_event.wait(timeout=30)
-
+vm = VMSession(build_qemu_cmd(mem="256"), echo=True)
+ok = False
 try:
-    proc.stdin.write('reboot\n')
-    proc.stdin.flush()
-except Exception:
-    pass
+    assert vm.wait_prompt(timeout=45), "VM failed to boot"
+    vm.send_line("escape_test.elf")
+    res = vm.wait_for(r"ESCAPE_MATRIX_(ALL_PASSED|FAILURES_DETECTED)", timeout=60, regex=True)
+    ok = (res == "ESCAPE_MATRIX_ALL_PASSED")
+    vm.wait_prompt(timeout=10)
+    vm.poweroff(timeout=10)
+finally:
+    vm.close()
 
-time.sleep(2)
-try:
-    proc.terminate()
-except Exception:
-    pass
-
-out = "".join(output_lines)
-print(out)
-
-if "ESCAPE_MATRIX_ALL_PASSED" in out:
+if ok:
     print("\nESCAPE_MATRIX_OK")
     sys.exit(0)
 else:

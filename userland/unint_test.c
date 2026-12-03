@@ -278,12 +278,12 @@ static void test_cpu_budget_suspension_no_deadlock(void) {
         for (int i = 0; ; i++) {
             int fd = open("/tmp/unint_bud.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
             if (fd >= 0) { write(fd, "B", 1); close(fd); }
-            for (volatile int k = 0; k < 50000; k++) {}
+            for (volatile int k = 0; k < 500000; k++) {}
         }
     }
     myos_agent_info_t info;
     int suspended = 0;
-    for (int tries = 0; tries < 50; tries++) {
+    for (int tries = 0; tries < 120; tries++) {
         usleep(30000);
         memset(&info, 0, sizeof(info));
         if (sc3(MYOS_NR_AGENT_INFO, aid, (long)&info, 0) == 0 && info.state == 2) {

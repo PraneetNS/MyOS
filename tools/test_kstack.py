@@ -1,27 +1,15 @@
-import subprocess, sys, time
+#!/usr/bin/env python3
+import os
+import sys
 
-cmd = [
-    'qemu-system-x86_64', '-m', '256',
-    '-cdrom', 'myos.iso',
-    '-drive', 'if=none,id=d0,file=disk.img,format=raw', '-device', 'virtio-blk-pci,drive=d0',
-    '-boot', 'd',
-    '-serial', 'stdio',
-    '-display', 'none',
-    '-no-reboot'
-]
-proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-time.sleep(5)
-proc.stdin.write('stacktest.elf\n')
-proc.stdin.flush()
-time.sleep(3)
-proc.stdin.write('cat /proc/self/status\n')
-proc.stdin.flush()
-time.sleep(2)
-proc.stdin.write('reboot\n')
-proc.stdin.flush()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vm_expect import VMSession, build_qemu_cmd
+
+vm = VMSession(build_qemu_cmd(mem="256"), echo=True)
 try:
-    out, _ = proc.communicate(timeout=8)
-except Exception:
-    proc.kill()
-    out, _ = proc.communicate()
-print(out)
+    assert vm.wait_prompt(timeout=45), "VM failed to boot"
+    vm.run_cmd("stacktest.elf", expect="PASS: child terminated with SIGSEGV", timeout=30)
+    vm.run_cmd("cat /proc/self/status", timeout=15)
+    vm.poweroff(timeout=10)
+finally:
+    vm.close()

@@ -46,15 +46,22 @@ static int test_killswitch(void) {
     TEST_ASSERT(s1 == 1, "Killswitch toggle should activate (return 1)");
     TEST_ASSERT(agent_killswitch_state() == 1, "Killswitch state should be 1");
 
-    /* Verify audit log contains killswitch event */
+    /* Verify audit log contains killswitch event (read full /proc/agents/log to EOF) */
     int log_fd = open("/proc/agents/log", O_RDONLY);
     TEST_ASSERT(log_fd >= 0, "Failed to open /proc/agents/log");
     char logbuf[4096];
-    int n = read(log_fd, logbuf, sizeof(logbuf) - 1);
+    int found_ks = 0;
+    int total_read = 0;
+    for (;;) {
+        int n = read(log_fd, logbuf, sizeof(logbuf) - 1);
+        if (n <= 0) break;
+        total_read += n;
+        logbuf[n] = '\0';
+        if (strstr(logbuf, "KILLSWITCH") != NULL) found_ks = 1;
+    }
     close(log_fd);
-    TEST_ASSERT(n > 0, "Audit log empty");
-    logbuf[n] = '\0';
-    TEST_ASSERT(strstr(logbuf, "KILLSWITCH") != NULL, "Audit log missing KILLSWITCH entry");
+    TEST_ASSERT(total_read > 0, "Audit log empty");
+    TEST_ASSERT(found_ks, "Audit log missing KILLSWITCH entry");
 
     int s2 = agent_killswitch_toggle();
     TEST_ASSERT(s2 == 0, "Killswitch toggle should deactivate (return 0)");
