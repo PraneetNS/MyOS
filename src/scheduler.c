@@ -392,9 +392,29 @@ void scheduler_exit_current(int exit_status) {
     for (;;) asm volatile ("hlt"); /* unreachable */
 }
 
-void scheduler_wait_or_idle(process_t* me) {
+static process_t* pick_owner_if_runnable(process_t* me, int owner_id) {
+    if (owner_id <= 0) return 0;
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        process_t* p = process_table_entry(i);
+        if (!p || p == me || p->state != PROC_READY || p->is_stopped) continue;
+        int id = p->tid ? p->tid : p->pid;
+        if (id != owner_id) continue;
+        if (p->agent_id > 0 && !agent_is_runnable(p->agent_id)) {
+            if (!(p->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM)))) {
+                return 0;
+            }
+        }
+        return p;
+    }
+    return 0;
+}
+
+void scheduler_wait_or_idle_for_owner(process_t* me, int owner_id) {
     uint32_t f = irq_save();
-    process_t* next = pick_next_from(process_index(me));
+    process_t* next = pick_owner_if_runnable(me, owner_id);
+    if (!next) {
+        next = pick_next_from(process_index(me));
+    }
     if (next) {
         process_t* prev = me;
         current = next;
@@ -413,6 +433,10 @@ void scheduler_wait_or_idle(process_t* me) {
         }
         irq_restore(f);
     }
+}
+
+void scheduler_wait_or_idle(process_t* me) {
+    scheduler_wait_or_idle_for_owner(me, 0);
 }
 
 void scheduler_wait_for(int child_pid) {

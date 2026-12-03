@@ -39,5 +39,6 @@ void scheduler_yield(void);
 
 /* Wait for ready state or idle (used by blocking primitives) */
 void scheduler_wait_or_idle(process_t* me);
+void scheduler_wait_or_idle_for_owner(process_t* me, int owner_id);
 
 #endif

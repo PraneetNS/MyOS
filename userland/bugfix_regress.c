@@ -169,6 +169,37 @@ static void test_scheduler_preempt_fork_storm(void) {
 
 }
 
+static void test_kmutex_no_spinner_convoy(void) {
+
+    pid_t spin = fork();
+    if (spin == 0) {
+        volatile unsigned long x = 0;
+        for (;;) x++;
+    }
+    pid_t w[2];
+    for (int i = 0; i < 2; i++) {
+        w[i] = fork();
+        if (w[i] == 0) {
+            char p[64];
+            for (int it = 0; it < 20; it++) {
+                snprintf(p, sizeof(p), "/tmp/convoy_%d_%d", i, it);
+                int fd = open(p, O_CREAT | O_RDWR, 0644);
+                if (fd >= 0) { write(fd, "ok", 2); close(fd); unlink(p); }
+            }
+            _exit(0);
+        }
+    }
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+        int st = 0;
+        if (waitpid(w[i], &st, 0) != w[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
+    }
+    kill(spin, SIGTERM);
+    waitpid(spin, NULL, 0);
+    CHECK(ok, "kmutex directed yield completes concurrent FS ops with active spinner");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -185,6 +216,8 @@ int main(void) {
     test_kmutex_reentrant_demand_fault();
 
     test_scheduler_preempt_fork_storm();
+
+    test_kmutex_no_spinner_convoy();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

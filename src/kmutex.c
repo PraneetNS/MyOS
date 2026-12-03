@@ -98,8 +98,8 @@ void kmutex_lock(kmutex_t* m) {
             me->wait_channel = m;
         }
 
-        /* Switch away to next ready task. Interrupts will be restored when incoming task runs */
-        scheduler_wait_or_idle(me);
+        /* Directed yield to the lock owner if runnable, preventing lock-convoy stalls behind spinners */
+        scheduler_wait_or_idle_for_owner(me, m->owner_pid);
 
         if (me) {
             me->wait_channel = 0;
