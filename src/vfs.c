@@ -716,8 +716,8 @@ int vfs_readdir(open_file_t* of, struct dirent* entry) {
     if (!of->vnode->ops || !of->vnode->ops->readdir) return -ENOSYS;
 
     int ret = of->vnode->ops->readdir(of->vnode, of->offset, entry);
-    if (ret == 1) {
-        of->offset++;
+    if (ret > 0) {
+        of->offset += (uint32_t) ret;
         return 1;
     }
     return ret;

@@ -57,12 +57,40 @@ static void test_tmpfs_vnode_refcount_leak(void) {
 
 }
 
+static void test_tmpfs_readdir_unlink_all(void) {
+
+    mkdir("/tmp/rmrf_cook", 0755);
+    for (int i = 0; i < 32; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/tmp/rmrf_cook/item_%02d", i);
+        int fd = open(p, O_CREAT | O_WRONLY, 0644);
+        if (fd >= 0) close(fd);
+    }
+    DIR* d = opendir("/tmp/rmrf_cook");
+    int unlinked = 0;
+    if (d) {
+        struct dirent* de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char p[128];
+            snprintf(p, sizeof(p), "/tmp/rmrf_cook/%s", de->d_name);
+            if (unlink(p) == 0) unlinked++;
+        }
+        closedir(d);
+    }
+    int r = rmdir("/tmp/rmrf_cook");
+    CHECK(unlinked == 32 && r == 0, "tmpfs monotonic dirent cookies unlink all 32 entries during readdir");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
     test_mkdir_root_and_mountpoint();
 
     test_tmpfs_vnode_refcount_leak();
+
+    test_tmpfs_readdir_unlink_all();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

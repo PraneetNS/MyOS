@@ -17,6 +17,7 @@ typedef enum {
 
 typedef struct tmpfs_dirent {
     char name[NAME_MAX + 1];
+    uint32_t cookie;
     struct tmpfs_node* node;
     struct tmpfs_dirent* next;
 } tmpfs_dirent_t;
@@ -40,6 +41,7 @@ typedef struct tmpfs_node {
 
     /* Directory entries (if type == TMPFS_NODE_DIR) */
     tmpfs_dirent_t* children;
+    uint32_t next_cookie;
 
     /* Sparse frame array: two-level table (if type == TMPFS_NODE_REG) */
     uint64_t* page_blocks[TMPFS_MAX_BLOCKS];

@@ -317,6 +317,8 @@ static int tmpfs_op_create(vnode_t* dir, const char* name, vnode_t** out) {
     }
     strncpy(ent->name, name, NAME_MAX);
     ent->name[NAME_MAX] = '\0';
+    if (dir_node->next_cookie < 2) dir_node->next_cookie = 2;
+    ent->cookie = dir_node->next_cookie++;
     ent->node = new_node;
     ent->next = dir_node->children;
     dir_node->children = ent;
@@ -365,6 +367,8 @@ static int tmpfs_op_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     }
     strncpy(ent->name, name, NAME_MAX);
     ent->name[NAME_MAX] = '\0';
+    if (dir_node->next_cookie < 2) dir_node->next_cookie = 2;
+    ent->cookie = dir_node->next_cookie++;
     ent->node = new_node;
     ent->next = dir_node->children;
     dir_node->children = ent;
@@ -415,6 +419,8 @@ int tmpfs_create_socket_node(vnode_t* dir, const char* name, void* sock_ptr, vno
     }
     strncpy(ent->name, name, NAME_MAX);
     ent->name[NAME_MAX] = '\0';
+    if (dir_node->next_cookie < 2) dir_node->next_cookie = 2;
+    ent->cookie = dir_node->next_cookie++;
     ent->node = new_node;
     ent->next = dir_node->children;
     dir_node->children = ent;
@@ -588,21 +594,26 @@ static int tmpfs_op_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) 
         return 1;
     }
 
-    uint32_t target_idx = index - 2;
-    uint32_t cur_idx = 0;
+    tmpfs_dirent_t* best = NULL;
     tmpfs_dirent_t* curr = dir_node->children;
     while (curr) {
-        if (cur_idx == target_idx) {
-            entry->d_ino = curr->node->ino;
-            entry->d_type = (curr->node->type == TMPFS_NODE_DIR) ? 2 : 1;
-            entry->d_size = curr->node->size;
-            strncpy(entry->d_name, curr->name, NAME_MAX);
-            entry->d_name[NAME_MAX] = '\0';
-            kmutex_unlock(&fs->lock);
-            return 1;
+        if (curr->cookie >= index) {
+            if (!best || curr->cookie < best->cookie) {
+                best = curr;
+            }
         }
-        cur_idx++;
         curr = curr->next;
+    }
+
+    if (best) {
+        entry->d_ino = best->node->ino;
+        entry->d_type = (best->node->type == TMPFS_NODE_DIR) ? 2 : 1;
+        entry->d_size = best->node->size;
+        strncpy(entry->d_name, best->name, NAME_MAX);
+        entry->d_name[NAME_MAX] = '\0';
+        uint32_t advance = (best->cookie - index) + 1;
+        kmutex_unlock(&fs->lock);
+        return (int) advance;
     }
 
     kmutex_unlock(&fs->lock);
