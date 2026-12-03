@@ -863,8 +863,10 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (offset >= node->size) return 0;
     if (offset + count > node->size) count = node->size - offset;
+    if (count == 0) return 0;
 
-    uint32_t bytes_per_cluster = bpb.sectors_per_cluster * 512;
+    uint32_t spc = bpb.sectors_per_cluster;
+    uint32_t bytes_per_cluster = spc * 512;
     uint32_t cluster_idx = offset / bytes_per_cluster;
     uint32_t cluster_off = offset % bytes_per_cluster;
 
@@ -876,18 +878,53 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
 
     uint32_t done = 0;
     while (done < count && curr >= 2 && curr < 0xFFF8) {
-        uint32_t lba = cluster_to_lba(curr) + (cluster_off / 512);
+        uint32_t sec_in_clus = cluster_off / 512;
         uint32_t sec_off = cluster_off % 512;
+        uint32_t rem = count - done;
 
+        /* Fast path: aligned multi-sector read coalesced across contiguous clusters up to 128KB */
+        if (sec_off == 0 && rem >= 512) {
+            uint32_t start_lba = cluster_to_lba(curr) + sec_in_clus;
+            uint32_t max_full_secs = rem / 512;
+            if (max_full_secs > 256U) max_full_secs = 256U;
+
+            uint32_t avail_secs = spc - sec_in_clus;
+            uint32_t run_secs = (avail_secs < max_full_secs) ? avail_secs : max_full_secs;
+            uint16_t end_clus = curr;
+
+            /* Advance across contiguous clusters while still needing more full sectors */
+            while (run_secs < max_full_secs && (sec_in_clus + run_secs) % spc == 0) {
+                uint16_t nxt = fat_get_entry(end_clus);
+                if (nxt < 2 || nxt >= 0xFFF8 || nxt != end_clus + 1) break;
+                end_clus = nxt;
+                uint32_t add = spc;
+                if (run_secs + add > max_full_secs) add = max_full_secs - run_secs;
+                run_secs += add;
+            }
+
+            if (bcache_read_sectors(start_lba, run_secs, buf + done) != 0) break;
+            uint32_t bytes_read = run_secs * 512;
+            done += bytes_read;
+
+            /* Advance curr and cluster_off by run_secs */
+            uint32_t total_sec_pos = sec_in_clus + run_secs;
+            uint32_t clus_adv = total_sec_pos / spc;
+            uint32_t new_sec_in_clus = total_sec_pos % spc;
+            for (uint32_t c = 0; c < clus_adv; c++) {
+                curr = fat_get_entry(curr);
+                if (curr < 2 || curr >= 0xFFF8) break;
+            }
+            cluster_off = new_sec_in_clus * 512;
+            continue;
+        }
+
+        uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
         uint8_t sbuf[512];
         if (bcache_read(lba, sbuf) != 0) break;
 
         uint32_t chunk = 512 - sec_off;
-        if (chunk > count - done) chunk = count - done;
-
-        for (uint32_t i = 0; i < chunk; i++) {
-            buf[done + i] = sbuf[sec_off + i];
-        }
+        if (chunk > rem) chunk = rem;
+        memcpy(buf + done, sbuf + sec_off, chunk);
 
         done += chunk;
         cluster_off += chunk;
@@ -903,7 +940,8 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (count == 0) return 0;
 
-    uint32_t bytes_per_cluster = bpb.sectors_per_cluster * 512;
+    uint32_t spc = bpb.sectors_per_cluster;
+    uint32_t bytes_per_cluster = spc * 512;
 
     if (fnode->first_cluster == 0) {
         fnode->first_cluster = fat_alloc_cluster();
@@ -926,25 +964,35 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
 
     uint32_t done = 0;
     while (done < count) {
-        uint32_t lba = cluster_to_lba(curr) + (cluster_off / 512);
+        uint32_t sec_in_clus = cluster_off / 512;
         uint32_t sec_off = cluster_off % 512;
+        uint32_t rem = count - done;
 
-        uint32_t chunk = 512 - sec_off;
-        if (chunk > count - done) chunk = count - done;
-
-        if (sec_off == 0 && chunk == 512) {
-            if (bcache_write(lba, buf + done) != 0) break;
+        /* Fast path: aligned multi-sector write within current cluster */
+        if (sec_off == 0 && rem >= 512) {
+            uint32_t avail_secs = spc - sec_in_clus;
+            uint32_t run_secs = rem / 512;
+            if (run_secs > avail_secs) run_secs = avail_secs;
+            if (run_secs > 256U) run_secs = 256U;
+            uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
+            if (bcache_write_sectors(lba, run_secs, buf + done) != 0) break;
+            uint32_t written = run_secs * 512;
+            done += written;
+            cluster_off += written;
         } else {
+            uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
+            uint32_t chunk = 512 - sec_off;
+            if (chunk > rem) chunk = rem;
+
             uint8_t sbuf[512];
             bcache_read(lba, sbuf);
-            for (uint32_t i = 0; i < chunk; i++) {
-                sbuf[sec_off + i] = buf[done + i];
-            }
+            memcpy(sbuf + sec_off, buf + done, chunk);
             if (bcache_write(lba, sbuf) != 0) break;
+
+            done += chunk;
+            cluster_off += chunk;
         }
 
-        done += chunk;
-        cluster_off += chunk;
         if (cluster_off >= bytes_per_cluster) {
             cluster_off = 0;
             uint16_t next = fat_get_entry(curr);

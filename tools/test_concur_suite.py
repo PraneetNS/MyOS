@@ -25,7 +25,7 @@ if os.path.exists(MON_SOCK):
 
 cmd = [
     "qemu-system-x86_64", "-vga", "std", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-monitor", f"unix:{MON_SOCK},server,nowait",
     "-no-reboot"

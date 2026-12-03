@@ -29,7 +29,7 @@ LOGFILE=$(mktemp)
     printf "netstat -a\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 100s qemu-system-x86_64 -vga std -m 256 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE" 2>&1 || true
+) | timeout 100s qemu-system-x86_64 -vga std -m 256 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE" > "${LOGFILE}.tmp" && mv "${LOGFILE}.tmp" "$LOGFILE"
 cat "$LOGFILE"

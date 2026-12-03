@@ -23,7 +23,7 @@ for p in [SOCK_PATH, PPM_SHOT]:
 
 cmd = [
     "qemu-system-x86_64", "-vga", "std", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-monitor", f"unix:{SOCK_PATH},server,nowait",
     "-no-reboot"

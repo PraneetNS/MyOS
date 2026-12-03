@@ -179,7 +179,7 @@ def run_packet_fuzz_test():
         "qemu-system-x86_64", "-vga", "std", "-m", "256",
         "-device", "virtio-net-pci,netdev=n0",
         "-netdev", f"socket,id=n0,listen=127.0.0.1:{port}",
-        "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+        "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
         "-serial", "stdio", "-display", "none", "-no-reboot"
     ]
 

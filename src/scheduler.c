@@ -5,6 +5,7 @@
 #include "serial.h"
 #include "keyboard.h"
 #include "bcache.h"
+#include "blkdev.h"
 #include "tty.h"
 #include "fpu.h"
 #include "console.h"
@@ -22,10 +23,16 @@ extern volatile int g_irq_nesting;
 
 static process_t* current = 0;
 static uint32_t tick_counter = 0;
+static volatile int preempt_requested = 0;
 static int started = 0;
 static uint64_t discard_rsp; /* landing spot for switch_task's "old rsp" when there's no real predecessor to save */
 
+void scheduler_request_preempt(void) {
+    preempt_requested = 1;
+}
+
 process_t* scheduler_current(void) { return current; }
+int scheduler_is_started(void) { return started; }
 
 static int process_index(process_t* p) {
     for (int i = 0; i < MAX_PROCESSES; i++)
@@ -163,7 +170,8 @@ void scheduler_tick(void) {
     }
 
     int slice = time_slice_for(current);
-    if (++tick_counter < (uint32_t)slice) return;
+    if (!preempt_requested && ++tick_counter < (uint32_t)slice) return;
+    preempt_requested = 0;
     tick_counter = 0;
 
     process_t* next = pick_next_from(process_index(current));
@@ -464,6 +472,36 @@ void scheduler_wait_poll(void) {
     scheduler_wait_or_idle(me);
     me->wait_channel = 0;
     me->num_poll_channels = 0;
+}
+
+void scheduler_wait_until(volatile int* flag, void* channel) {
+    for (;;) {
+        asm volatile ("cli");
+        if (*flag) {
+            asm volatile ("sti");
+            return;
+        }
+        process_t* me = current;
+        if (!started || !me) {
+            asm volatile ("sti; hlt");
+            continue;
+        }
+        me->state = PROC_WAITING;
+        me->wait_channel = channel;
+        process_t* next = pick_next_from(process_index(me));
+        if (next) {
+            process_t* prev = me;
+            current = next;
+            enter_process(next);
+            fpu_switch(prev, next);
+            switch_task(&me->rsp, next->rsp);
+            asm volatile ("sti");
+        } else {
+            asm volatile ("sti; hlt");
+        }
+        me->wait_channel = 0;
+        me->num_poll_channels = 0;
+    }
 }
 
 void scheduler_wake_channel(void* channel) {

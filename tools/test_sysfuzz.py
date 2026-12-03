@@ -9,7 +9,7 @@ args = parser.parse_args()
 cmd = [
     'qemu-system-x86_64', '-m', '256',
     '-cdrom', 'myos.iso',
-    '-drive', 'file=disk.img,format=raw,index=0,media=disk',
+    '-drive', 'if=none,id=d0,file=disk.img,format=raw', '-device', 'virtio-blk-pci,drive=d0',
     '-boot', 'd',
     '-serial', 'stdio',
     '-display', 'none',

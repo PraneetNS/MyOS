@@ -3,7 +3,7 @@ import subprocess, time, sys
 cmd = [
     "qemu-system-x86_64", "-enable-kvm", "-m", "256",
     "-cdrom", "myos.iso",
-    "-drive", "file=disk.img,format=raw,index=0,media=disk",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0",
     "-boot", "d",
     "-serial", "stdio",
     "-display", "none",

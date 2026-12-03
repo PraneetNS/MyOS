@@ -31,7 +31,7 @@ if [ -n "$OVMF_PATH" ] && [ -f "$OVMF_PATH" ]; then
         printf "echo UEFI_BOOT_SUCCESS\n"
         sleep 1
         printf "exit\n"
-    ) | timeout 30s qemu-system-x86_64 -bios "$OVMF_PATH" -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_UEFI" 2>&1 || true
+    ) | timeout 30s qemu-system-x86_64 -bios "$OVMF_PATH" -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_UEFI" 2>&1 || true
     tr -d '\r' < "$LOGFILE_UEFI" > "${LOGFILE_UEFI}.tmp" && mv "${LOGFILE_UEFI}.tmp" "$LOGFILE_UEFI"
 
     grep -q "BdsDxe: starting Boot" "$LOGFILE_UEFI" || { echo "FAIL: OVMF UEFI firmware did not load bootloader"; cat "$LOGFILE_UEFI"; exit 1; }
@@ -51,7 +51,7 @@ echo "[TEST] Session 22 Part 2: Booting with >4GB RAM (-m 6144 and -m 8192)..."
     printf "cat /proc/meminfo\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 20s qemu-system-x86_64 -vga std -m 6144 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_RAM6G" 2>&1 || true
+) | timeout 20s qemu-system-x86_64 -vga std -m 6144 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_RAM6G" 2>&1 || true
 tr -d '\r' < "$LOGFILE_RAM6G" > "${LOGFILE_RAM6G}.tmp" && mv "${LOGFILE_RAM6G}.tmp" "$LOGFILE_RAM6G"
 
 grep -q "Total RAM: 6143 MB" "$LOGFILE_RAM6G" || { echo "FAIL: PMM did not detect 6GB RAM in -m 6144 boot"; cat "$LOGFILE_RAM6G"; exit 1; }
@@ -62,7 +62,7 @@ echo "[PASS] Session 22 Part 2a: -m 6144 (6GB RAM) detected and mapped!"
     printf "cat /proc/meminfo\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 20s qemu-system-x86_64 -vga std -m 8192 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_RAM8G" 2>&1 || true
+) | timeout 20s qemu-system-x86_64 -vga std -m 8192 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_RAM8G" 2>&1 || true
 tr -d '\r' < "$LOGFILE_RAM8G" > "${LOGFILE_RAM8G}.tmp" && mv "${LOGFILE_RAM8G}.tmp" "$LOGFILE_RAM8G"
 
 grep -q "Total RAM: 8191 MB" "$LOGFILE_RAM8G" || { echo "FAIL: PMM did not detect 8GB RAM in -m 8192 boot"; cat "$LOGFILE_RAM8G"; exit 1; }
@@ -77,7 +77,7 @@ echo "[TEST] Session 22 Part 3: CPU hardening suite (NX, SMEP, SMAP, ASLR)..."
     printf "hardentest\n"
     sleep 2
     printf "exit\n"
-) | timeout 25s qemu-system-x86_64 -cpu max -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_HARDEN" 2>&1 || true
+) | timeout 25s qemu-system-x86_64 -cpu max -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE_HARDEN" 2>&1 || true
 tr -d '\r' < "$LOGFILE_HARDEN" > "${LOGFILE_HARDEN}.tmp" && mv "${LOGFILE_HARDEN}.tmp" "$LOGFILE_HARDEN"
 
 grep -q "SMEP enabled (CR4.SMEP=1)" "$LOGFILE_HARDEN" || { echo "FAIL: kernel did not enable CR4.SMEP"; cat "$LOGFILE_HARDEN"; exit 1; }

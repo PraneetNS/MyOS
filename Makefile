@@ -19,7 +19,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        boot/syscall_entry.o \
        src/kernel.o src/console.o src/font.o src/gdt.o src/idt.o src/timer.o src/keyboard.o \
        src/pmm.o src/paging.o src/kheap.o src/kstack.o src/tss.o src/syscall.o src/futex.o \
-       src/ata.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
+       src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
        src/process.o src/scheduler.o src/kmutex.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/pty.o \
@@ -56,11 +56,11 @@ isodir/boot/grub/grub.cfg: boot/grub.cfg
 	mkdir -p isodir/boot/grub
 	cp boot/grub.cfg isodir/boot/grub/grub.cfg
 
-run: $(ISO)
-	qemu-system-x86_64 -vga std -m 256 -cdrom $(ISO) -serial stdio -display none -no-reboot
+run: $(ISO) disk.img
+	qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot
 
 test: $(ISO) disk.img
-	timeout 10s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot || true
+	timeout 10s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot || true
 
 disk.img:
 	bash tools/build_disk.sh

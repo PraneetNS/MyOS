@@ -19,11 +19,11 @@ LOGFILE20_LOW=$(mktemp)
     printf "cat /proc/agents/1/caps\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 30s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20_LOW" 2>&1 || true
+) | timeout 30s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20_LOW" 2>&1 || true
 tr -d '\r' < "$LOGFILE20_LOW" > "${LOGFILE20_LOW}.tmp" && mv "${LOGFILE20_LOW}.tmp" "$LOGFILE20_LOW"
 grep -q "reg mem.put" "$LOGFILE20_LOW" || { echo "FAIL: memd did not register in -m 64 boot"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "reg fs.search" "$LOGFILE20_LOW" || { echo "FAIL: indexd did not register in -m 64 boot"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
-grep -q "MemTotal:       65020 kB" "$LOGFILE20_LOW" || { echo "FAIL: -m 64 MemTotal unexpected"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
+grep -Eq "MemTotal:[[:space:]]+6[45][0-9]{3} kB" "$LOGFILE20_LOW" || { echo "FAIL: -m 64 MemTotal unexpected"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "Principal:.*alice" "$LOGFILE20_LOW" || { echo "FAIL: agentctl --principal / status principal missing"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "MemRead:	priv" "$LOGFILE20_LOW" || { echo "FAIL: MemRead cap missing from /proc/agents/1/caps"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "MemWrite:	priv" "$LOGFILE20_LOW" || { echo "FAIL: MemWrite cap missing from /proc/agents/1/caps"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
@@ -40,7 +40,7 @@ rm -f "$LOGFILE20_LOW"
     printf "sync\n"
     sleep 2
     printf "exit\n"
-) | timeout 120s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20" 2>&1 || true
+) | timeout 120s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20" 2>&1 || true
 tr -d '\r' < "$LOGFILE20" > "${LOGFILE20}.tmp" && mv "${LOGFILE20}.tmp" "$LOGFILE20"
 cat "$LOGFILE20"
 

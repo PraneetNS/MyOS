@@ -11,6 +11,7 @@
 #include "tss.h"
 #include "syscall.h"
 #include "ata.h"
+#include "blkdev.h"
 #include "fs.h"
 #include "process.h"
 #include "scheduler.h"
@@ -161,6 +162,7 @@ void kernel_reboot(uint32_t cmd) {
     /* 5. Perform requested power action */
     if (cmd == LINUX_REBOOT_CMD_POWER_OFF) {
         kprintf("[power] Powering off system...\n");
+        console_flush_deferred(1);
         outw(0x604, 0x2000);
         outw(0xB004, 0x2000);
         outw(0x4004, 0x3400);
@@ -262,8 +264,32 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     syscall_install();
     kprintf("[ok] Syscall interface installed (int 0x80)\n");
 
+    pci_init();
+    kprintf("[ok] PCI bus initialized\n");
+
+    int force_ata = check_boot_flag(mb_info_addr, "blk=ata");
+    blkdev_init(force_ata);
+
+    /* Optional cmdline override: bcache_kb=1024..4096 */
+    {
+        const char* cl = kernel_get_cmdline();
+        for (int i = 0; cl[i]; i++) {
+            if (cl[i] == 'b' && cl[i+1] == 'c' && cl[i+2] == 'a' && cl[i+3] == 'c' &&
+                cl[i+4] == 'h' && cl[i+5] == 'e' && cl[i+6] == '_' && cl[i+7] == 'k' &&
+                cl[i+8] == 'b' && cl[i+9] == '=') {
+                uint32_t val = 0;
+                int j = i + 10;
+                while (cl[j] >= '0' && cl[j] <= '9') {
+                    val = val * 10U + (uint32_t)(cl[j] - '0');
+                    j++;
+                }
+                if (val > 0) bcache_configure_kb(val);
+                break;
+            }
+        }
+    }
     bcache_init();
-    kprintf("[ok] Buffer cache initialized\n");
+    kprintf("[ok] Buffer cache initialized (%u KB)\n", bcache_size_kb());
 
     vfs_init();
     kprintf("[ok] VFS initialized\n");
@@ -302,14 +328,13 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     socket_init();
     kprintf("[ok] Socket (IPC) initialized\n");
 
+    kprintf("[ok] Epoll/eventfd/timerfd/signalfd/flock initialized\n");
+
     pty_init();
     kprintf("[ok] PTY layer initialized\n");
 
     agent_init();
     kprintf("[ok] Agent subsystem initialized\n");
-
-    pci_init();
-    kprintf("[ok] PCI bus initialized\n");
 
     pbuf_pool_init();
     netdev_init();

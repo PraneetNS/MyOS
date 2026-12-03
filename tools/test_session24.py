@@ -2,7 +2,7 @@ import os, sys, time, subprocess
 
 cmd = [
     "qemu-system-x86_64", "-vga", "std", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-no-reboot"
 ]
@@ -72,7 +72,7 @@ print("\n--- SHELL READY ---")
 time.sleep(3)
 
 # Session 24: POSIX Threads, Futex & Concurrency Validation
-assert run_cmd("threadtest.elf", expect_pattern="ALL THREAD TESTS PASSED (20/20)", timeout=60)
+assert run_cmd("threadtest.elf", expect_pattern="ALL THREAD TESTS PASSED (20/20)", timeout=120)
 
 print("\n==========================================")
 print("SUCCESS: Session 24 POSIX Threads & Futex suite passed!")

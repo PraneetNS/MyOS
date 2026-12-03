@@ -9,6 +9,7 @@ void scheduler_start(void);
 
 /* Called from the timer IRQ; no-op until scheduler_start() has run. */
 void scheduler_tick(void);
+void scheduler_request_preempt(void);
 
 /* Called from a process's sys_exit (or a fatal page fault): tears the
    current process down via process_destroy() and switches to whatever
@@ -33,6 +34,8 @@ void wake_waiters_for(int pid);
 void scheduler_wait_channel(void* channel);
 void scheduler_wake_channel(void* channel);
 void scheduler_wait_poll(void);
+void scheduler_wait_until(volatile int* flag, void* channel);
+int  scheduler_is_started(void);
 
 /* Yield CPU voluntarily to the next ready task */
 void scheduler_yield(void);

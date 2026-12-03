@@ -28,7 +28,7 @@ fi
 qemu-system-i386 \
     -m 128 \
     -kernel isodir/boot/myos.bin \
-    -drive file=disk.img,format=raw,index=0,media=disk \
+    -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
     -serial file:"$SERIAL_LOG" \

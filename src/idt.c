@@ -24,10 +24,12 @@ struct idt_ptr64 {
 } __attribute__((packed));
 
 #define IDT_ENTRIES 256
+#define MAX_IRQ_HANDLERS 4
 static struct idt_entry64 idt[IDT_ENTRIES];
 static struct idt_ptr64   idt_pointer;
 
-static isr_handler_t interrupt_handlers[IDT_ENTRIES];
+static isr_handler_t interrupt_handlers[IDT_ENTRIES][MAX_IRQ_HANDLERS];
+static int interrupt_handler_counts[IDT_ENTRIES];
 
 extern void idt_flush(uint64_t idt_ptr_addr);
 
@@ -68,7 +70,25 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
 }
 
 void register_interrupt_handler(uint8_t n, isr_handler_t handler) {
-    interrupt_handlers[n] = handler;
+    if (!handler) {
+        interrupt_handler_counts[n] = 0;
+        for (int i = 0; i < MAX_IRQ_HANDLERS; i++) interrupt_handlers[n][i] = 0;
+        return;
+    }
+    if (n >= 32 && n < 48) {
+        /* Support shared PCI IRQs (e.g., virtio-blk + virtio-net sharing an IRQ line) */
+        int cnt = interrupt_handler_counts[n];
+        for (int i = 0; i < cnt; i++) {
+            if (interrupt_handlers[n][i] == handler) return;
+        }
+        if (cnt < MAX_IRQ_HANDLERS) {
+            interrupt_handlers[n][cnt] = handler;
+            interrupt_handler_counts[n] = cnt + 1;
+            return;
+        }
+    }
+    interrupt_handlers[n][0] = handler;
+    interrupt_handler_counts[n] = 1;
 }
 
 static void pic_remap(void) {
@@ -85,8 +105,11 @@ void idt_install(void) {
     idt_pointer.limit = sizeof(idt) - 1;
     idt_pointer.base  = (uint64_t) &idt;
 
-    for (int i = 0; i < IDT_ENTRIES; i++)
-        interrupt_handlers[i] = 0;
+    for (int i = 0; i < IDT_ENTRIES; i++) {
+        interrupt_handler_counts[i] = 0;
+        for (int j = 0; j < MAX_IRQ_HANDLERS; j++)
+            interrupt_handlers[i][j] = 0;
+    }
 
     pic_remap();
 
@@ -153,8 +176,8 @@ void isr_handler(struct registers* regs) {
         return;
     }
 
-    if (interrupt_handlers[regs->int_no] != 0) {
-        interrupt_handlers[regs->int_no](regs);
+    if (interrupt_handler_counts[regs->int_no] > 0 && interrupt_handlers[regs->int_no][0] != 0) {
+        interrupt_handlers[regs->int_no][0](regs);
         if ((regs->cs & 0x3) == 3) {
             signal_handle_pending(regs);
         }
@@ -243,8 +266,11 @@ void irq_handler(struct registers* regs) {
         outb(0xA0, 0x20);
     outb(0x20, 0x20);
 
-    if (interrupt_handlers[regs->int_no] != 0)
-        interrupt_handlers[regs->int_no](regs);
+    int hcnt = interrupt_handler_counts[regs->int_no];
+    for (int i = 0; i < hcnt; i++) {
+        if (interrupt_handlers[regs->int_no][i] != 0)
+            interrupt_handlers[regs->int_no][i](regs);
+    }
 
     if (g_irq_nesting > 0) g_irq_nesting--;
 

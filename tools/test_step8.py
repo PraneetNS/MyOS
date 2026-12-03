@@ -17,7 +17,7 @@ for p in [SOCK_PATH, PPM_BOOT, PPM_STILL, PPM_RESTORED]:
 
 cmd = [
     "qemu-system-x86_64", "-vga", "std", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-monitor", f"unix:{SOCK_PATH},server,nowait",
     "-no-reboot"
@@ -159,7 +159,7 @@ except Exception as e:
 print("\n--- Running VGA text fallback boot test (-vga none) ---")
 fallback_cmd = [
     "qemu-system-x86_64", "-vga", "none", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-no-reboot"
 ]
