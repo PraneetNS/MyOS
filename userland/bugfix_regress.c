@@ -59,54 +59,54 @@ static void test_tmpfs_vnode_refcount_leak(void) {
 
 static void test_tmpfs_readdir_unlink_all(void) {
 
-    mkdir("/tmp/rmrf_cook", 0755);
+    mkdir("/dev/shm/rmrf_cook", 0755);
     for (int i = 0; i < 32; i++) {
         char p[64];
-        snprintf(p, sizeof(p), "/tmp/rmrf_cook/item_%02d", i);
+        snprintf(p, sizeof(p), "/dev/shm/rmrf_cook/item_%02d", i);
         int fd = open(p, O_CREAT | O_WRONLY, 0644);
         if (fd >= 0) close(fd);
     }
-    DIR* d = opendir("/tmp/rmrf_cook");
+    DIR* d = opendir("/dev/shm/rmrf_cook");
     int unlinked = 0;
     if (d) {
         struct dirent* de;
         while ((de = readdir(d)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            char p[128];
-            snprintf(p, sizeof(p), "/tmp/rmrf_cook/%s", de->d_name);
+            char p[300];
+            snprintf(p, sizeof(p), "/dev/shm/rmrf_cook/%s", de->d_name);
             if (unlink(p) == 0) unlinked++;
         }
         closedir(d);
     }
-    int r = rmdir("/tmp/rmrf_cook");
+    int r = rmdir("/dev/shm/rmrf_cook");
     CHECK(unlinked == 32 && r == 0, "tmpfs monotonic dirent cookies unlink all 32 entries during readdir");
 
 }
 
 static void test_tmpfs_hardlink_chmod_renameloop(void) {
 
-    int fd = open("/tmp/hl_src", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    int fd = open("/dev/shm/hl_src", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd >= 0) { write(fd, "HLINK", 5); close(fd); }
-    int lr = link("/tmp/hl_src", "/tmp/hl_dst");
+    int lr = link("/dev/shm/hl_src", "/dev/shm/hl_dst");
     struct stat st;
-    int s1 = stat("/tmp/hl_dst", &st);
-    int c1 = chmod("/tmp/hl_dst", 0751);
+    int s1 = stat("/dev/shm/hl_dst", &st);
+    int c1 = chmod("/dev/shm/hl_dst", 0751);
     struct stat st2;
-    stat("/tmp/hl_dst", &st2);
-    unlink("/tmp/hl_src");
+    stat("/dev/shm/hl_dst", &st2);
+    unlink("/dev/shm/hl_src");
     char buf[16] = {0};
-    int rfd = open("/tmp/hl_dst", O_RDONLY);
+    int rfd = open("/dev/shm/hl_dst", O_RDONLY);
     int nr = (rfd >= 0) ? (int)read(rfd, buf, 5) : -1;
     if (rfd >= 0) close(rfd);
-    unlink("/tmp/hl_dst");
+    unlink("/dev/shm/hl_dst");
     CHECK(lr == 0 && s1 == 0 && st.st_nlink == 2 && nr == 5 && memcmp(buf, "HLINK", 5) == 0, "tmpfs hard link preserves nlink and data");
     CHECK(c1 == 0 && (st2.st_mode & 0777) == 0751, "tmpfs chmod persists mode bits");
-    mkdir("/tmp/rloop", 0755);
-    mkdir("/tmp/rloop/sub", 0755);
-    int rr = rename("/tmp/rloop", "/tmp/rloop/sub/moved");
+    mkdir("/dev/shm/rloop", 0755);
+    mkdir("/dev/shm/rloop/sub", 0755);
+    int rr = rename("/dev/shm/rloop", "/dev/shm/rloop/sub/moved");
     CHECK(rr == -1 && errno == EINVAL, "tmpfs rename dir into descendant returns EINVAL");
-    rmdir("/tmp/rloop/sub");
-    rmdir("/tmp/rloop");
+    rmdir("/dev/shm/rloop/sub");
+    rmdir("/dev/shm/rloop");
 
 }
 
