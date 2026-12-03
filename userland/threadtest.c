@@ -802,10 +802,11 @@ static void test_agent_suspend_freezes_all_threads(void) {
     }
 
     usleep(30000);
-    int c1 = s_sub18_data->counter;
 
-    /* Suspend agent */
+    /* Suspend agent, wait one tick for any pre-suspend slice to yield, then verify counter freezes */
     syscall(SYS_AGENT_SUSPEND, ag_id);
+    usleep(20000);
+    int c1 = s_sub18_data->counter;
     usleep(40000);
     int c2 = s_sub18_data->counter;
 

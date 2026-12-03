@@ -171,7 +171,7 @@ class VMSession:
 
     def wait_boot_ready(self, timeout=60.0, wait_daemons=True):
         """Wait for initial shell prompt AND all init.conf daemons to finish registering."""
-        required = ["reg model.complete", "reg mem.put", "reg fs.search", "reg net.status"] if wait_daemons else []
+        required = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status"] if wait_daemons else []
         deadline = time.monotonic() + timeout
         while True:
             has_prompt = PROMPT_RE.search(self.accum) is not None
