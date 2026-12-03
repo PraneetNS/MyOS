@@ -274,6 +274,28 @@ static void test_ioctl_tiocgptn_zero_extend(void) {
 
 }
 
+static void test_udp_loopback_rapid_no_lost_wakeup(void) {
+
+    int s1 = socket(AF_INET, SOCK_DGRAM, 0);
+    int s2 = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a1 = {0}, a2 = {0};
+    a1.sin_family = AF_INET; a1.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a1.sin_port = htons(41234);
+    a2.sin_family = AF_INET; a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a2.sin_port = htons(41235);
+    int ok = (s1 >= 0 && s2 >= 0 && bind(s1, (struct sockaddr*)&a1, sizeof(a1)) == 0 && bind(s2, (struct sockaddr*)&a2, sizeof(a2)) == 0);
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    if (ok) setsockopt(s1, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    for (int i = 0; ok && i < 20; i++) {
+        char msg[16], rbuf[16];
+        snprintf(msg, sizeof(msg), "P%02d", i);
+        if (sendto(s2, msg, 3, 0, (struct sockaddr*)&a1, sizeof(a1)) != 3) ok = 0;
+        if (recvfrom(s1, rbuf, sizeof(rbuf), 0, NULL, NULL) != 3 || memcmp(rbuf, msg, 3) != 0) ok = 0;
+    }
+    if (s1 >= 0) close(s1);
+    if (s2 >= 0) close(s2);
+    CHECK(ok, "UDP loopback 20 rapid packets with ISR pbuf ring and zero lost wakeups");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -302,6 +324,8 @@ int main(void) {
     test_rt_sigqueueinfo_bounds();
 
     test_ioctl_tiocgptn_zero_extend();
+
+    test_udp_loopback_rapid_no_lost_wakeup();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

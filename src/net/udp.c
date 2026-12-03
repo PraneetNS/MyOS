@@ -6,21 +6,24 @@
 #include "errno.h"
 #include "console.h"
 #include "serial.h"
+#include "io.h"
 #include <string.h>
 
 #define UDP_MAX_SOCKETS 64
-
-typedef struct udp_pkt {
-    uint32_t src_ip;
-    uint16_t src_port;
-    uint16_t len;
-    struct udp_pkt* next;
-    uint8_t data[];
-} udp_pkt_t;
+#define UDP_RX_RING_CAP 32
 
 typedef struct {
-    udp_pkt_t* queue_head;
-    udp_pkt_t* queue_tail;
+    pbuf_t*  pbuf;
+    uint32_t src_ip;
+    uint16_t src_port;
+    uint16_t data_off;
+    uint16_t data_len;
+} udp_rx_slot_t;
+
+typedef struct {
+    udp_rx_slot_t ring[UDP_RX_RING_CAP];
+    int head;
+    int tail;
     int queue_count;
 } udp_sock_data_t;
 
@@ -92,17 +95,21 @@ static int udp_bind(socket_t* sock, const struct sockaddr* addr, uint32_t addrle
         return -ENOMEM;
     }
 
+    if (!sock->inet_data) {
+        udp_sock_data_t* d = (udp_sock_data_t*) kmalloc(sizeof(udp_sock_data_t));
+        if (!d) {
+            kmutex_unlock(&sock->lock);
+            return -ENOMEM;
+        }
+        memset(d, 0, sizeof(udp_sock_data_t));
+        sock->inet_data = d;
+    }
+
+    uint64_t irq_f = irq_save();
     sock->local_ip = sin->sin_addr.s_addr;
     sock->local_port = port;
     s_udp_sockets[slot] = sock;
-
-    if (!sock->inet_data) {
-        udp_sock_data_t* d = (udp_sock_data_t*) kmalloc(sizeof(udp_sock_data_t));
-        if (d) {
-            memset(d, 0, sizeof(udp_sock_data_t));
-            sock->inet_data = d;
-        }
-    }
+    irq_restore(irq_f);
 
     kmutex_unlock(&sock->lock);
     return 0;
@@ -185,7 +192,12 @@ static int udp_recvfrom(socket_t* sock, void* buf, uint32_t len, int flags, stru
     uint32_t start_time = timer_get_ticks();
     uint32_t timeout_ticks = sock->rcvtimeo_ms ? (sock->rcvtimeo_ms / 10 + 1) : 0;
 
-    while (!d->queue_head) {
+    while (1) {
+        uint64_t irq_f = irq_save();
+        int has_pkt = (d->queue_count > 0);
+        irq_restore(irq_f);
+        if (has_pkt) break;
+
         if (sock->shutdown_rd) {
             kmutex_unlock(&sock->lock);
             return 0;
@@ -200,28 +212,48 @@ static int udp_recvfrom(socket_t* sock, void* buf, uint32_t len, int flags, stru
         }
 
         kmutex_unlock(&sock->lock);
-        scheduler_wait_channel(&sock->rx_ring.read_wait);
+        uint64_t wait_f = irq_save();
+        if (d->queue_count == 0 && !sock->shutdown_rd) {
+            process_t* me = scheduler_current();
+            if (me) {
+                me->state = PROC_WAITING;
+                me->wait_channel = &sock->rx_ring.read_wait;
+                if (timeout_ticks > 0) {
+                    timer_sleep_enqueue(me, start_time + timeout_ticks);
+                }
+                scheduler_wait_or_idle(me);
+                if (timeout_ticks > 0) {
+                    timer_sleep_dequeue(me);
+                }
+                me->wait_channel = 0;
+            }
+        }
+        irq_restore(wait_f);
         kmutex_lock(&sock->lock);
     }
 
-    udp_pkt_t* pkt = d->queue_head;
-    d->queue_head = pkt->next;
-    if (!d->queue_head) d->queue_tail = NULL;
+    uint64_t irq_f = irq_save();
+    udp_rx_slot_t slot = d->ring[d->head];
+    d->ring[d->head].pbuf = NULL;
+    d->head = (d->head + 1) % UDP_RX_RING_CAP;
     d->queue_count--;
+    irq_restore(irq_f);
 
-    uint32_t to_copy = (pkt->len < len) ? pkt->len : len;
-    memcpy(buf, pkt->data, to_copy);
+    uint32_t to_copy = (slot.data_len < len) ? slot.data_len : len;
+    if (slot.pbuf && to_copy > 0) {
+        memcpy(buf, slot.pbuf->payload + slot.data_off, to_copy);
+    }
 
     if (src_addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
         struct sockaddr_in* sin = (struct sockaddr_in*) src_addr;
         sin->sin_family = AF_INET;
-        sin->sin_port = htons(pkt->src_port);
-        sin->sin_addr.s_addr = pkt->src_ip;
+        sin->sin_port = htons(slot.src_port);
+        sin->sin_addr.s_addr = slot.src_ip;
         memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
         *addrlen = sizeof(struct sockaddr_in);
     }
 
-    kfree(pkt);
+    if (slot.pbuf) pbuf_free(slot.pbuf);
     kmutex_unlock(&sock->lock);
     return (int)to_copy;
 }
@@ -250,7 +282,7 @@ static short udp_poll(socket_t* sock, short events, void** chan_out) {
     kmutex_lock(&sock->lock);
     udp_sock_data_t* d = (udp_sock_data_t*) sock->inet_data;
     if ((events & 1) /* POLLIN */) {
-        if ((d && d->queue_head) || sock->shutdown_rd) {
+        if ((d && d->queue_count > 0) || sock->shutdown_rd) {
             revents |= 1;
         } else if (chan_out) {
             *chan_out = &sock->rx_ring.read_wait;
@@ -267,23 +299,27 @@ static void udp_close(socket_t* sock) {
     if (!sock) return;
 
     kmutex_lock(&sock->lock);
+    uint64_t irq_f = irq_save();
     for (int i = 0; i < UDP_MAX_SOCKETS; i++) {
         if (s_udp_sockets[i] == sock) {
             s_udp_sockets[i] = NULL;
             break;
         }
     }
+    udp_sock_data_t* d = (udp_sock_data_t*) sock->inet_data;
+    sock->inet_data = NULL;
+    irq_restore(irq_f);
 
-    if (sock->inet_data) {
-        udp_sock_data_t* d = (udp_sock_data_t*) sock->inet_data;
-        udp_pkt_t* curr = d->queue_head;
-        while (curr) {
-            udp_pkt_t* next = curr->next;
-            kfree(curr);
-            curr = next;
+    if (d) {
+        while (d->queue_count > 0) {
+            if (d->ring[d->head].pbuf) {
+                pbuf_free(d->ring[d->head].pbuf);
+                d->ring[d->head].pbuf = NULL;
+            }
+            d->head = (d->head + 1) % UDP_RX_RING_CAP;
+            d->queue_count--;
         }
         kfree(d);
-        sock->inet_data = NULL;
     }
     kmutex_unlock(&sock->lock);
 }
@@ -377,9 +413,10 @@ void udp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
     }
 
     uint16_t data_len = ulen - sizeof(struct udp_hdr);
-    const uint8_t* data = pbuf->payload + pbuf->offset + sizeof(struct udp_hdr);
+    uint16_t data_off = (uint16_t)(pbuf->offset + sizeof(struct udp_hdr));
 
-    /* Find matching socket */
+    /* ISR-safe delivery: zero kmalloc, zero kmutex_lock; transfer pbuf ownership to socket ring */
+    uint64_t irq_f = irq_save();
     socket_t* target = NULL;
     for (int i = 0; i < UDP_MAX_SOCKETS; i++) {
         socket_t* s = s_udp_sockets[i];
@@ -389,37 +426,25 @@ void udp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
         }
     }
 
-    if (target) {
-        kmutex_lock(&target->lock);
-        if (!target->inet_data) {
-            udp_sock_data_t* d = (udp_sock_data_t*) kmalloc(sizeof(udp_sock_data_t));
-            if (d) {
-                memset(d, 0, sizeof(udp_sock_data_t));
-                target->inet_data = d;
-            }
-        }
+    int queued = 0;
+    if (target && target->inet_data) {
         udp_sock_data_t* d = (udp_sock_data_t*) target->inet_data;
-        if (d && d->queue_count < 64) {
-            udp_pkt_t* pkt = (udp_pkt_t*) kmalloc(sizeof(udp_pkt_t) + data_len);
-            if (pkt) {
-                pkt->src_ip = ip->src_ip;
-                pkt->src_port = src_port;
-                pkt->len = data_len;
-                pkt->next = NULL;
-                memcpy(pkt->data, data, data_len);
-
-                if (d->queue_tail) {
-                    d->queue_tail->next = pkt;
-                } else {
-                    d->queue_head = pkt;
-                }
-                d->queue_tail = pkt;
-                d->queue_count++;
-
-                scheduler_wake_channel(&target->rx_ring.read_wait);
-            }
+        if (d->queue_count < UDP_RX_RING_CAP) {
+            d->ring[d->tail].pbuf = pbuf;
+            d->ring[d->tail].src_ip = ip->src_ip;
+            d->ring[d->tail].src_port = src_port;
+            d->ring[d->tail].data_off = data_off;
+            d->ring[d->tail].data_len = data_len;
+            d->tail = (d->tail + 1) % UDP_RX_RING_CAP;
+            d->queue_count++;
+            queued = 1;
         }
-        kmutex_unlock(&target->lock);
+    }
+    irq_restore(irq_f);
+
+    if (queued) {
+        scheduler_wake_channel(&target->rx_ring.read_wait);
+        return;
     }
 
     pbuf_free(pbuf);
