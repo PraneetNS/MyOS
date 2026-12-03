@@ -92,6 +92,7 @@ assert run_cmd("epolltest.elf", expect_pattern="ALL EPOLL COVERAGE TESTS PASSED!
 assert run_cmd("limittest.elf", expect_pattern="ALL RESOURCE LIMIT TESTS PASSED!", timeout=30)
 assert run_cmd("leak_stageb.elf", expect_pattern="ALL STAGE B LIFETIME & LEAK TESTS PASSED!", timeout=90)
 assert run_cmd("bugfix_regress.elf", expect_pattern="ALL BUGFIX REGRESSION TESTS PASSED!", timeout=90)
+assert run_cmd("unint_test.elf", expect_pattern="ALL UNINTERRUPTIBLE WAIT TESTS PASSED!", timeout=90)
 
 print("\n==========================================")
 print("SUCCESS: Session 25 (virtio-blk + virtio-net + Stage B) PASSED!")

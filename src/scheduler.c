@@ -47,7 +47,8 @@ static process_t* pick_next_from(int idx) {
         if (candidate == 0) continue;
         process_t* p = process_table_entry(candidate);
         if (p && p->state == PROC_READY && !p->is_stopped) {
-            if (p->agent_id > 0 && !agent_is_runnable(p->agent_id)) {
+            if (p->agent_id > 0 && !agent_is_runnable(p->agent_id) &&
+                p->kmutex_held_count == 0 && !p->exiting && !p->term_sig) {
                 if (!(p->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM)))) {
                     continue;
                 }
@@ -160,7 +161,7 @@ void scheduler_tick(void) {
         }
     }
 
-    if (current && current->agent_id > 0 && !agent_is_runnable(current->agent_id)) {
+    if (current && current->agent_id > 0 && !agent_is_runnable(current->agent_id) && current->kmutex_held_count == 0) {
         if (!(current->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM)))) {
             int saved_irq = g_irq_nesting;
             g_irq_nesting = 0;
@@ -418,7 +419,7 @@ static process_t* pick_owner_if_runnable(process_t* me, int owner_id) {
         if (!p || p == me || p->state != PROC_READY || p->is_stopped) continue;
         int id = p->tid ? p->tid : p->pid;
         if (id != owner_id) continue;
-        if (p->agent_id > 0 && !agent_is_runnable(p->agent_id)) {
+        if (p->agent_id > 0 && !agent_is_runnable(p->agent_id) && p->kmutex_held_count == 0) {
             if (!(p->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM)))) {
                 return 0;
             }

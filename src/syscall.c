@@ -354,6 +354,31 @@ static int alloc_fd_slot_from(process_t* p, int min_fd) {
     return -EMFILE;
 }
 
+static int fd_install_from(process_t* p, int min_fd, open_file_t* of, uint8_t fd_flags) {
+    if (!p || !of || min_fd < 0) return -EINVAL;
+    uint64_t f = irq_save();
+    uint32_t lim = proc_rlim_nofile(p);
+    for (uint32_t i = (uint32_t)min_fd; i < lim; i++) {
+        if (!p->fds[i]) {
+            p->fds[i] = of;
+            p->fd_flags[i] = fd_flags;
+            irq_restore(f);
+            return (int)i;
+        }
+    }
+    irq_restore(f);
+    return -EMFILE;
+}
+
+static open_file_t* fd_get_ref(process_t* p, int fd) {
+    if (!p || fd < 0 || fd >= MAX_FDS) return 0;
+    uint64_t f = irq_save();
+    open_file_t* of = p->fds[fd];
+    if (of) open_file_ref(of);
+    irq_restore(f);
+    return of;
+}
+
 static int is_restricted_ld_env(const char* s) {
     if (!s) return 0;
     const char* p1 = "LD_PRELOAD=";
@@ -395,8 +420,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
     }
 
-    int slot = alloc_fd_slot_from(me, 0);
-    if (slot < 0) return slot;
+    /* Quick pre-check for RLIMIT_NOFILE before resolving; real slot is claimed atomically below */
+    if (alloc_fd_slot_from(me, 0) < 0) return -EMFILE;
 
     vnode_t* vn = 0;
     char resolved_canon[PATH_MAX];
@@ -507,8 +532,11 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
     while (psrc[pi] && pi < 255) { of->path[pi] = psrc[pi]; pi++; }
     of->path[pi] = '\0';
 
-    me->fds[slot] = of;
-    me->fd_flags[slot] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    int slot = fd_install_from(me, 0, of, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (slot < 0) {
+        open_file_unref(of);
+        return slot;
+    }
     return slot;
 }
 
@@ -735,12 +763,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (err != 0) { regs->eax = (uint32_t) err; break; }
 
             process_t* me = scheduler_current();
-            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+            open_file_t* of = fd_get_ref(me, fd);
+            if (!of) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
 
-            int n = vfs_write(me->fds[fd], buf, len);
+            int n = vfs_write(of, buf, len);
+            open_file_unref(of);
             regs->eax = (uint32_t) n;
             break;
         }
@@ -759,6 +789,36 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int status = (int) regs->ebx;
             process_t* me = scheduler_current();
             if (me->group) {
+                /* Wait for any sibling thread holding a kernel mutex or in an uninterruptible
+                 * DMA/kmutex wait to complete its bounded critical section and unlock cleanly
+                 * before zombifying the thread group (prevents permanent mutex deadlock). */
+                uint32_t drain_deadline = timer_get_ticks() + 500; /* up to 5s safety bound */
+                while ((int32_t)(drain_deadline - timer_get_ticks()) > 0) {
+                    int busy = 0;
+                    int any_ready = 0;
+                    for (int i = 0; i < MAX_PROCESSES; i++) {
+                        process_t* other = process_table_entry(i);
+                        if (other && other != me && other->group == me->group &&
+                            other->state != PROC_UNUSED && other->state != PROC_ZOMBIE) {
+                            if (other->kmutex_held_count > 0 || other->uninterruptible_wait) {
+                                other->sig_pending |= sigmask(SIGKILL);
+                                busy = 1;
+                                if (other->state == PROC_READY) any_ready = 1;
+                            }
+                        }
+                    }
+                    if (!busy) break;
+                    if (any_ready) {
+                        scheduler_yield();
+                    } else {
+                        /* Sibling is sleeping on a bounded hardware IRQ (e.g. virtio-blk); wait 1 tick */
+                        timer_sleep_enqueue(me, timer_get_ticks() + 1);
+                        me->state = PROC_WAITING;
+                        scheduler_wait_or_idle(me);
+                        timer_sleep_dequeue(me);
+                    }
+                }
+
                 for (int i = 0; i < MAX_PROCESSES; i++) {
                     process_t* other = process_table_entry(i);
                     if (other && other != me && other->group == me->group && other->state != PROC_UNUSED && other->state != PROC_ZOMBIE) {
@@ -834,12 +894,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (err != 0) { regs->eax = (uint32_t) err; break; }
 
             process_t* me = scheduler_current();
-            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+            open_file_t* of = fd_get_ref(me, fd);
+            if (!of) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
 
-            int n = vfs_read(me->fds[fd], buf, len);
+            int n = vfs_read(of, buf, len);
+            open_file_unref(of);
             regs->eax = (uint32_t) n;
             break;
         }
@@ -847,10 +909,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_CLOSE: {
             int fd = (int) regs->ebx;
             process_t* me = scheduler_current();
-            if (fd >= 0 && fd < MAX_FDS && me->fds[fd]) {
-                open_file_t* of = me->fds[fd];
+            open_file_t* of = 0;
+            if (fd >= 0 && fd < MAX_FDS) {
+                uint64_t f = irq_save();
+                of = me->fds[fd];
                 me->fds[fd] = 0;
                 me->fd_flags[fd] = 0;
+                irq_restore(f);
+            }
+            if (of) {
                 vfs_close(of);
                 regs->eax = 0;
             } else {
@@ -1642,7 +1709,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_SYNC:
-        case __NR_fdatasync: {
+        case __NR_fdatasync:
+        case 162: /* __NR_sync */ {
             regs->eax = (uint32_t) bcache_sync();
             break;
         }
@@ -5496,9 +5564,19 @@ void syscall_dispatch(struct registers* raw_regs) {
         raw_regs->rax = sa.eax;
     }
 
-    /* Check deliverable signals before returning to user mode */
+    /* Check deliverable signals & agent freeze state before returning to user mode */
     process_t* me = scheduler_current();
     if (me && !me->is_kernel_task && (raw_regs->cs & 3) == 3) {
+        if (signal_has_deliverable(me)) {
+            signal_handle_pending(raw_regs);
+        }
+        /* If suspended/killswitched while finishing an uninterruptible kmutex/IO wait, freeze immediately before ring 3 */
+        while (me->agent_id > 0 && !agent_is_runnable(me->agent_id)) {
+            if (me->sig_pending & (sigmask(SIGKILL) | sigmask(SIGTERM))) {
+                break;
+            }
+            scheduler_yield();
+        }
         if (signal_has_deliverable(me)) {
             signal_handle_pending(raw_regs);
         }

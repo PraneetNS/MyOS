@@ -211,10 +211,12 @@ void signal_handle_pending(struct registers* regs) {
             return;
         }
 
-        /* ACT_TERM */
+        /* ACT_TERM: mark exiting/term_sig BEFORE printing or notifying parent so a
+         * timer IRQ on a killed agent can never freeze this task mid-termination! */
+        me->term_sig = sig;
+        me->exiting = 1;
         serial_printf("[signal] PID %d (%s) terminated by signal %d (default action)\n",
                       me->pid, me->name, sig);
-        me->term_sig = sig;
         process_t* parent = process_find_by_pid(me->ppid);
         if (parent) {
             sig_send(parent, SIGCHLD);

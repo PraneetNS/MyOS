@@ -861,6 +861,7 @@ static int fat16_lookup(vnode_t* dir, const char* name, vnode_t** out) {
 
 static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t count) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
+    if (!fnode) return -EIO;
     if (offset >= node->size) return 0;
     if (offset + count > node->size) count = node->size - offset;
     if (count == 0) return 0;
@@ -938,6 +939,7 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
 
 static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
+    if (!fnode) return -EIO;
     if (count == 0) return 0;
 
     uint32_t spc = bpb.sectors_per_cluster;
