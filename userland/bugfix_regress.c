@@ -343,6 +343,139 @@ static void test_wait_until_atomic_ready(void) {
 
 }
 
+#include <poll.h>
+
+static void* pipe_poll_writer_fn(void* arg) {
+    int wfd = *(int*)arg;
+    for (int i = 0; i < 150; i++) {
+        char c = (char)('A' + (i % 26));
+        write(wfd, &c, 1);
+        if ((i & 7) == 0) usleep(100);
+    }
+    close(wfd);
+    return NULL;
+}
+
+static void test_pipe_poll_rapid_wakeups(void) {
+    int pfd[2];
+    int ok = (pipe(pfd) == 0);
+    int total = 0;
+    if (ok) {
+        pthread_t th;
+        pthread_create(&th, NULL, pipe_poll_writer_fn, &pfd[1]);
+        struct pollfd p;
+        p.fd = pfd[0];
+        p.events = POLLIN;
+        for (;;) {
+            p.revents = 0;
+            int r = poll(&p, 1, 2000);
+            if (r <= 0) { ok = 0; break; }
+            char buf[64];
+            ssize_t n = read(pfd[0], buf, sizeof(buf));
+            if (n == 0) break;
+            if (n < 0) { ok = 0; break; }
+            total += (int)n;
+        }
+        pthread_join(th, NULL);
+        close(pfd[0]);
+    }
+    CHECK(ok && total == 150, "atomic poll/pipe sleep closes lost-wakeup window across 150 events");
+}
+
+static void test_waitpid_rapid_fork_no_lost_wakeup(void) {
+    int ok = 1;
+    for (int i = 0; i < 16; i++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(i & 0x1f);
+        if (pid < 0) { ok = 0; break; }
+        int st = 0;
+        pid_t w = waitpid(pid, &st, 0);
+        if (w != pid || !WIFEXITED(st) || WEXITSTATUS(st) != (i & 0x1f)) {
+            ok = 0; break;
+        }
+    }
+    CHECK(ok, "rapid 16x fork/waitpid completes without lost wakeup");
+}
+
+static void* zombie_reap_worker(void* arg) {
+    int idx = *(int*)arg;
+    char buf[4096];
+    memset(buf, (char)idx, sizeof(buf));
+    int fd = open("/dev/null", O_WRONLY);
+    if (fd >= 0) {
+        write(fd, buf, 1);
+        close(fd);
+    }
+    return NULL;
+}
+
+static void test_pthread_zombie_reap_safe_context(void) {
+    int ids[12];
+    int ok = 1;
+    for (int r = 0; r < 3; r++) {
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            ids[i] = r * 4 + i;
+            if (pthread_create(&th[i], NULL, zombie_reap_worker, &ids[i]) != 0) ok = 0;
+        }
+        for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    }
+    CHECK(ok, "multithreaded create/exit reaps zombie threads safely outside timer IRQ0");
+}
+
+static void test_audit_log_saturation_read(void) {
+    /* Trigger enough audit entries to fill/near-fill /proc/agents/log 64KB text
+       buffer and verify reading /proc/agents/log to EOF never spins or hangs. */
+    struct {
+        uint32_t mask;
+        char principal[32];
+        uint32_t nf_r; char r[8][64];
+        uint32_t nf_w; char w[8][64];
+        uint32_t nf_x; char x[8][64];
+        uint32_t nc;   char c[8][64];
+        uint32_t nbc;  char bc[8][64];
+        uint32_t nbp;  char bp[8][64];
+        uint32_t nwo;  char wo[8][64];
+        uint32_t nwa;  char wa[8][64];
+        uint32_t nmr;  char mr[8][64];
+        uint32_t nmw;  char mw[8][64];
+        uint32_t nnh;  char nh[8][64];
+        uint32_t model_backends;
+    } caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.mask = 1 | 4; /* CAP_FS_READ | CAP_EXEC */
+    caps.nf_r = 1; strcpy(caps.r[0], "/bin");
+    caps.nf_x = 1; strcpy(caps.x[0], "/bin");
+    uint32_t budget[11];
+    memset(budget, 0, sizeof(budget));
+    budget[2] = 4;
+    long aid = syscall(1002, "audit_sat", &caps, budget);
+    int ok = (aid > 0);
+    if (aid > 0) {
+        pid_t p = fork();
+        if (p == 0) {
+            syscall(1003, aid);
+            for (int i = 0; i < 240; i++) {
+                open("/etc/passwd", O_RDONLY);
+            }
+            _exit(0);
+        }
+        if (p > 0) waitpid(p, NULL, 0);
+        syscall(1004, aid);
+    }
+    int fd = open("/proc/agents/log", O_RDONLY);
+    size_t total = 0;
+    if (fd >= 0) {
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) total += (size_t)n;
+        close(fd);
+    } else {
+        ok = 0;
+    }
+    CHECK(ok && total > 0, "/proc/agents/log bounded read terminates cleanly when saturated");
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -380,6 +513,10 @@ int main(void) {
 
     test_bcache_dirty_evict_readahead();
     test_wait_until_atomic_ready();
+    test_pipe_poll_rapid_wakeups();
+    test_waitpid_rapid_fork_no_lost_wakeup();
+    test_pthread_zombie_reap_safe_context();
+    test_audit_log_saturation_read();
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
     if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");
