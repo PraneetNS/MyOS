@@ -5,6 +5,21 @@
 #include "vmm.h"
 #include "paging.h"
 #include "errno.h"
+#include "agent.h"
+
+void vma_set_file_path(vma_t* vma, const char* path) {
+    if (!vma) return;
+    if (!path) {
+        vma->file_path[0] = '\0';
+        return;
+    }
+    int i = 0;
+    while (path[i] && i < 255) {
+        vma->file_path[i] = path[i];
+        i++;
+    }
+    vma->file_path[i] = '\0';
+}
 
 vma_t* vma_create(uint64_t start, uint64_t end, uint32_t prot, uint32_t flags,
                   struct vnode* file, uint64_t offset, uint64_t file_size) {
@@ -18,6 +33,7 @@ vma_t* vma_create(uint64_t start, uint64_t end, uint32_t prot, uint32_t flags,
     vma->file = file;
     vma->offset = offset;
     vma->file_size = file_size;
+    vma->file_path[0] = '\0';
     vma->next = NULL;
 
     if (vma->file) {
@@ -80,6 +96,7 @@ vma_t* vma_clone_list(vma_t* head) {
             vma_free_list(new_head);
             return NULL;
         }
+        vma_set_file_path(clone, head->file_path);
         *tail = clone;
         tail = &clone->next;
         head = head->next;
@@ -230,6 +247,7 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
             vma_t* right = vma_create(end, orig_end, vma->prot, vma->flags,
                                       vma->file, r_offset, r_fsize);
             if (!right) return -ENOMEM;
+            vma_set_file_path(right, vma->file_path);
             right->next = vma->next;
             vma->next = right;
             curr_ptr = &right->next;
@@ -244,17 +262,78 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
     return 0;
 }
 
+static void vma_sync_ptes(address_space_t* as, uint64_t start, uint64_t end, uint32_t vprot) {
+    if (!as || !as->pml4) return;
+    for (uint64_t va = start; va < end; va += 4096ULL) {
+        uint64_t pml4_idx = (va >> 39) & 0x1FFULL;
+        uint64_t pdpt_idx = (va >> 30) & 0x1FFULL;
+        uint64_t pd_idx   = (va >> 21) & 0x1FFULL;
+        uint64_t pt_idx   = (va >> 12) & 0x1FFULL;
+        if (pml4_idx >= 256) break;
+        if (!(as->pml4[pml4_idx] & PAGE_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*) P2V(as->pml4[pml4_idx] & ~0xFFFULL);
+        if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) continue;
+        uint64_t* pd = (uint64_t*) P2V(pdpt[pdpt_idx] & ~0xFFFULL);
+        if (!(pd[pd_idx] & PAGE_PRESENT)) continue;
+        uint64_t* pt = (uint64_t*) P2V(pd[pd_idx] & ~0xFFFULL);
+        uint64_t pte = pt[pt_idx];
+        if (!(pte & PAGE_PRESENT)) continue;
+
+        uint64_t frame_phys = pte & ~0xFFFULL & ~(1ULL << 63);
+        uint64_t cow_bit = pte & PTE_COW;
+        uint64_t new_flags = PAGE_PRESENT;
+        if (vprot != 0) {
+            new_flags |= PAGE_USER;
+            if ((vprot & VMA_PROT_WRITE) && !cow_bit) {
+                new_flags |= PAGE_WRITE;
+            }
+            if (!(vprot & VMA_PROT_EXEC)) {
+                new_flags |= PAGE_NX;
+            }
+        } else {
+            /* PROT_NONE: clear PAGE_USER so any Ring 3 access faults while preserving
+               PAGE_PRESENT so vmm_destroy_address_space / munmap still unrefs the frame */
+            new_flags |= PAGE_NX;
+        }
+        pt[pt_idx] = frame_phys | new_flags | cow_bit;
+        invlpg_page(va);
+    }
+}
+
 int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     if (!proc || len == 0) return -EINVAL;
     if (start & 0xFFFULL) return -EINVAL;
+    if (prot & ~(0x1 | 0x2 | 0x4)) return -EINVAL;
     len = (len + 4095) & ~4095ULL;
     uint64_t end = start + len;
     if (end < start || end > 0x0000800000000000ULL || start < 0x1000) return -EINVAL;
+
+    /* Strict W^X policy: disallow simultaneous PROT_WRITE and PROT_EXEC */
+    if ((prot & 0x2) && (prot & 0x4)) {
+        if (proc->agent_id > 0) {
+            agent_audit_log(proc->agent_id, AUDIT_EVENT_DENIED, "mprotect: W^X violation (PROT_WRITE|PROT_EXEC)");
+        }
+        return -EACCES;
+    }
+
+    if (proc->group && proc->group->vma_list) {
+        proc->vma_list = proc->group->vma_list;
+    }
 
     uint64_t check = start;
     while (check < end) {
         vma_t* v = vma_find(proc, check);
         if (!v) return -ENOMEM;
+        /* Inside an agent, adding PROT_EXEC to a file-backed VMA requires CAP_EXEC */
+        if ((prot & 0x4) && proc->agent_id > 0 && (v->flags & VMA_FLAG_FILE)) {
+            if (!v->file_path[0]) {
+                agent_audit_log(proc->agent_id, AUDIT_EVENT_DENIED, "mprotect_exec: untracked file");
+                return -EACCES;
+            }
+            if (agent_check_access(proc, CAP_EXEC, v->file_path, "mprotect_exec") < 0) {
+                return -EACCES;
+            }
+        }
         check = v->end;
     }
 
@@ -262,10 +341,6 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     if (prot & 0x1) vprot |= VMA_PROT_READ;
     if (prot & 0x2) vprot |= VMA_PROT_WRITE;
     if (prot & 0x4) vprot |= VMA_PROT_EXEC;
-
-    if (proc->group && proc->group->vma_list) {
-        proc->vma_list = proc->group->vma_list;
-    }
 
     vma_t** curr_ptr = &proc->vma_list;
     while (*curr_ptr) {
@@ -284,8 +359,9 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
         if (vma->start < start && vma->end <= end) {
             uint64_t mid = start;
             uint64_t shift = mid - vma->start;
+            uint64_t orig_fsize = vma->file_size;
             uint64_t r_offset = vma->offset + shift;
-            uint64_t r_fsize = (vma->file_size > shift) ? (vma->file_size - shift) : 0;
+            uint64_t r_fsize = (orig_fsize > shift) ? (orig_fsize - shift) : 0;
 
             uint64_t orig_end = vma->end;
             vma->end = mid;
@@ -293,6 +369,7 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
 
             vma_t* right = vma_create(mid, orig_end, vprot, vma->flags, vma->file, r_offset, r_fsize);
             if (!right) return -ENOMEM;
+            vma_set_file_path(right, vma->file_path);
             right->next = vma->next;
             vma->next = right;
             curr_ptr = &right->next;
@@ -302,15 +379,19 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
         if (vma->start >= start && vma->end > end) {
             uint64_t mid = end;
             uint64_t shift = mid - vma->start;
+            uint64_t orig_fsize = vma->file_size;
+            uint32_t orig_prot = vma->prot;
             uint64_t r_offset = vma->offset + shift;
-            uint64_t r_fsize = (vma->file_size > shift) ? (vma->file_size - shift) : 0;
+            uint64_t r_fsize = (orig_fsize > shift) ? (orig_fsize - shift) : 0;
 
             uint64_t orig_end = vma->end;
             vma->end = mid;
             vma->prot = vprot;
+            if (vma->file_size > shift) vma->file_size = shift;
 
-            vma_t* right = vma_create(mid, orig_end, vma->prot, vma->flags, vma->file, r_offset, r_fsize);
+            vma_t* right = vma_create(mid, orig_end, orig_prot, vma->flags, vma->file, r_offset, r_fsize);
             if (!right) return -ENOMEM;
+            vma_set_file_path(right, vma->file_path);
             right->next = vma->next;
             vma->next = right;
             curr_ptr = &right->next;
@@ -322,21 +403,34 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
             uint64_t mid2 = end;
 
             uint64_t orig_end = vma->end;
-            uint64_t orig_prot = vma->prot;
-            uint64_t orig_flags = vma->flags;
+            uint32_t orig_prot = vma->prot;
+            uint32_t orig_flags = vma->flags;
+            uint64_t orig_fsize = vma->file_size;
             struct vnode* f = vma->file;
 
             uint64_t shift1 = mid1 - vma->start;
             uint64_t shift2 = mid2 - vma->start;
 
+            uint64_t mid_fsize = 0;
+            if (orig_fsize > shift1) {
+                uint64_t avail = orig_fsize - shift1;
+                uint64_t span = shift2 - shift1;
+                mid_fsize = (avail < span) ? avail : span;
+            }
+            uint64_t right_fsize = (orig_fsize > shift2) ? (orig_fsize - shift2) : 0;
+
             vma->end = mid1;
             if (vma->file_size > shift1) vma->file_size = shift1;
 
-            vma_t* mid_vma = vma_create(mid1, mid2, vprot, orig_flags, f, vma->offset + shift1,
-                                        (vma->file_size > shift2 ? (shift2 - shift1) : 0));
-            vma_t* right_vma = vma_create(mid2, orig_end, orig_prot, orig_flags, f, vma->offset + shift2,
-                                         (vma->file_size > shift2 ? (vma->file_size - shift2) : 0));
-            if (!mid_vma || !right_vma) return -ENOMEM;
+            vma_t* mid_vma = vma_create(mid1, mid2, vprot, orig_flags, f, vma->offset + shift1, mid_fsize);
+            vma_t* right_vma = vma_create(mid2, orig_end, orig_prot, orig_flags, f, vma->offset + shift2, right_fsize);
+            if (!mid_vma || !right_vma) {
+                if (mid_vma) { if (mid_vma->file) vnode_unref(mid_vma->file); kfree(mid_vma); }
+                if (right_vma) { if (right_vma->file) vnode_unref(right_vma->file); kfree(right_vma); }
+                return -ENOMEM;
+            }
+            vma_set_file_path(mid_vma, vma->file_path);
+            vma_set_file_path(right_vma, vma->file_path);
 
             right_vma->next = vma->next;
             mid_vma->next = right_vma;
@@ -349,6 +443,9 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     if (proc->group) {
         proc->group->vma_list = proc->vma_list;
     }
+
+    /* Synchronize hardware page table entries & flush TLB */
+    vma_sync_ptes(&proc->as, start, end, vprot);
 
     return 0;
 }

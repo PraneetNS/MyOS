@@ -3,10 +3,12 @@ set -e
 export PATH="$HOME/.local/bin:$PATH"
 cd "$(dirname "$0")/.."
 
-IMAGE="disk.img"
+IMAGE_FINAL="disk.img"
+IMAGE="/tmp/myos_disk_build_$$.img"
+trap 'rm -f "$IMAGE"' EXIT
 DISK_SIZE_MB="${DISK_SIZE_MB:-128}"
 echo "Creating ${DISK_SIZE_MB}MB disk image..."
-rm -f "$IMAGE"
+rm -f "$IMAGE" "$IMAGE_FINAL"
 dd if=/dev/zero of="$IMAGE" bs=1M count="$DISK_SIZE_MB" status=none
 
 echo "Formatting disk image with FAT16..."
@@ -137,6 +139,46 @@ if [ -f "userland/busybox.elf" ]; then
     mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/sh"
 fi
 
+echo "Installing dynamic musl loader (/lib/ld-musl-x86_64.so.1), busybox_dyn, hello_dyn, and test .so libs..."
+mmd -i "$IMAGE" "::/lib" || true
+if [ -f "/usr/lib/x86_64-linux-musl/libc.so" ]; then
+    mcopy -o -i "$IMAGE" /usr/lib/x86_64-linux-musl/libc.so "::/lib/ld-musl-x86_64.so.1"
+    mcopy -o -i "$IMAGE" /usr/lib/x86_64-linux-musl/libc.so "::/lib/libc.so"
+fi
+if [ -f "/root/bb/busybox-dyn/busybox" ]; then
+    mcopy -o -i "$IMAGE" /root/bb/busybox-dyn/busybox "::/bin/busybox_dyn"
+fi
+if command -v musl-gcc >/dev/null 2>&1; then
+    cat << 'EOF' > /tmp/myos_hello_dyn.c
+#include <stdio.h>
+int main(void) {
+    printf("HELLO_DYN_OK\n");
+    return 0;
+}
+EOF
+    musl-gcc -O2 -fPIE -pie -Wl,-z,relro,-z,now /tmp/myos_hello_dyn.c -o /tmp/myos_hello_dyn
+    mcopy -o -i "$IMAGE" /tmp/myos_hello_dyn "::/bin/hello_dyn"
+
+    cat << 'EOF' > /tmp/myos_libhello.c
+int myos_dyn_add(int a, int b) { return a + b; }
+EOF
+    musl-gcc -O2 -shared -fPIC -Wl,-z,relro,-z,now /tmp/myos_libhello.c -o /tmp/myos_libhello.so
+    mcopy -o -i "$IMAGE" /tmp/myos_libhello.so "::/lib/libhello.so"
+
+    cat << 'EOF' > /tmp/myos_preload_marker.c
+#include <unistd.h>
+__attribute__((constructor))
+static void preload_ctor(void) {
+    const char msg[] = "PRELOAD_MARKER_TRIGGERED\n";
+    write(1, msg, sizeof(msg) - 1);
+}
+int preload_sym(void) { return 42; }
+EOF
+    musl-gcc -O2 -shared -fPIC -Wl,-z,relro,-z,now /tmp/myos_preload_marker.c -o /tmp/myos_preload_marker.so
+    mcopy -o -i "$IMAGE" /tmp/myos_preload_marker.so "::/lib/libpreload_marker.so"
+    rm -f /tmp/myos_hello_dyn.c /tmp/myos_hello_dyn /tmp/myos_libhello.c /tmp/myos_libhello.so /tmp/myos_preload_marker.c /tmp/myos_preload_marker.so
+fi
+
 if [ -f "tools/hello.c" ]; then
     mcopy -o -i "$IMAGE" tools/hello.c "::/hello.c"
     mcopy -o -i "$IMAGE" tools/hello.c "::/home/hello.c"
@@ -153,7 +195,7 @@ mmd -i "$IMAGE" "::/usr/include/sys" || true
 if [ -f "/root/tinycc/libtcc1.a" ]; then
     mcopy -o -i "$IMAGE" /root/tinycc/libtcc1.a "::/usr/lib/tcc/libtcc1.a"
     mcopy -o -i "$IMAGE" /root/tinycc/libtcc1.a "::/usr/lib/libtcc1.a"
-    mmd -i "$IMAGE" "::/lib" || true
+    mmd -D s -i "$IMAGE" "::/lib" || true
     mcopy -o -i "$IMAGE" /root/tinycc/libtcc1.a "::/lib/libtcc1.a"
 fi
 if [ -d "/root/tinycc/include" ]; then
@@ -248,5 +290,7 @@ mcopy -i "$IMAGE" /tmp/big.txt "::/big.txt"
 mcopy -i "$IMAGE" /tmp/big.txt "::/big"
 rm -f /tmp/big.txt
 
+cp "$IMAGE" "$IMAGE_FINAL"
+rm -f "$IMAGE"
 echo "Disk image built successfully:"
-mdir -i "$IMAGE" ::
+mdir -i "$IMAGE_FINAL" :: | tail -n 15

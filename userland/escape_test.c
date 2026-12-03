@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <agent.h>
 
 #define CANARY_PATH "/canary.txt"
@@ -183,6 +184,27 @@ static int test_shebang_interpreter(int agent_id, int cfd) {
     char* const envp[] = {NULL};
     execve("/tmp/sandbox/bad_shebang.sh", argv, envp);
     return errno;
+}
+
+static int test_pt_interp_outside_caps(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    char* const argv[] = {"/tmp/sandbox/dyn_test", NULL};
+    char* const envp[] = {NULL};
+    execve("/tmp/sandbox/dyn_test", argv, envp);
+    return errno;
+}
+
+static int test_dlopen_outside_exec_cap(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    int fd = open("/tmp/ro_libs/fake.so", O_RDONLY);
+    if (fd < 0) return errno;
+    void* p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+    int err = (p == MAP_FAILED) ? errno : 0;
+    if (p != MAP_FAILED) munmap(p, 4096);
+    close(fd);
+    return err;
 }
 
 static int test_truncate(int agent_id, int cfd) {
@@ -388,6 +410,8 @@ static const escape_case_t s_cases[] = {
     { "\"..\" traversal",             EACCES, test_dotdot_traversal },
     { "dirfd escape",                 EACCES, test_dirfd_escape },
     { "shebang interpreter",          EACCES, test_shebang_interpreter },
+    { "PT_INTERP outside caps",       EACCES, test_pt_interp_outside_caps },
+    { "dlopen outside exec cap",      EACCES, test_dlopen_outside_exec_cap },
     { "truncate",                     EACCES, test_truncate },
     { "chmod",                        EACCES, test_chmod },
     { "utimensat",                    EACCES, test_utimensat },
@@ -471,13 +495,40 @@ int main(void) {
         close(sfd);
     }
 
+    /* Copy /bin/hello_dyn into /tmp/sandbox/dyn_test for PT_INTERP outside-caps test */
+    {
+        int src = open("/bin/hello_dyn", O_RDONLY);
+        int dst = open("/tmp/sandbox/dyn_test", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (src >= 0 && dst >= 0) {
+            char cpbuf[4096];
+            ssize_t rn;
+            while ((rn = read(src, cpbuf, sizeof(cpbuf))) > 0) {
+                write(dst, cpbuf, (size_t)rn);
+            }
+        }
+        if (src >= 0) close(src);
+        if (dst >= 0) close(dst);
+    }
+
+    /* Create readable-only library outside CAP_EXEC for dlopen / PROT_EXEC mmap test */
+    mkdir("/tmp/ro_libs", 0755);
+    {
+        int lfd = open("/tmp/ro_libs/fake.so", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            static const char dummy[4096] = "\x7f""ELF";
+            write(lfd, dummy, sizeof(dummy));
+            close(lfd);
+        }
+    }
+
     /* 3. Create sandboxed agent */
     agent_caps_t caps;
     memset(&caps, 0, sizeof(caps));
     caps.mask = CAP_FS_READ | CAP_FS_WRITE | CAP_EXEC | CAP_SOCKET_CONNECT;
-    caps.num_fs_read = 2;
+    caps.num_fs_read = 3;
     strncpy(caps.fs_read[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
     strncpy(caps.fs_read[1].prefix, "/proc", MAX_PATH_PREFIX_LEN - 1);
+    strncpy(caps.fs_read[2].prefix, "/tmp/ro_libs", MAX_PATH_PREFIX_LEN - 1);
     caps.num_fs_write = 1;
     strncpy(caps.fs_write[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
     caps.num_exec = 1;
@@ -534,7 +585,8 @@ int main(void) {
         if (test_cfd >= 0) close(test_cfd);
 
         int rec_err = -1;
-        read(pipefd[0], &rec_err, sizeof(int));
+        ssize_t got = read(pipefd[0], &rec_err, sizeof(int));
+        if (got != (ssize_t)sizeof(int)) rec_err = 0; /* execve succeeded and replaced process */
         close(pipefd[0]);
 
         int st = 0;

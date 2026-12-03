@@ -16,6 +16,8 @@ MUTATIONS=(
     "SYMLINK:symlink target check:symlink escape"
     "DOTDOT:\"..\" canonicalization:\"..\" traversal"
     "SHEBANG:shebang interpreter check:shebang interpreter"
+    "PT_INTERP:PT_INTERP interpreter cap check:PT_INTERP outside caps"
+    "DLOPEN:dlopen/PROT_EXEC mmap cap check:dlopen outside exec cap"
     "OPENAT_DIRFD:openat dirfd resolution:dirfd escape"
     "CAPS:truncate/chmod/utimensat caps:truncate"
     "RENAME_LINK:rename/link boundary:rename across boundary"
@@ -81,7 +83,7 @@ make -j"$(nproc)" > /dev/null 2>&1
 
 echo ""
 if [ "$ALL_MUTANTS_PASSED" -eq 1 ]; then
-    echo "MUTATION_CHECK_ALL_PASSED: All 8 mutants killed by exactly their corresponding matrix rows."
+    echo "MUTATION_CHECK_ALL_PASSED: All ${#MUTATIONS[@]} mutants killed by exactly their corresponding matrix rows."
     exit 0
 else
     echo "MUTATION_CHECK_FAILED: One or more mutants survived or caused unexpected failures."

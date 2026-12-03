@@ -26,11 +26,13 @@ typedef struct vma {
     struct vnode* file;   /* Backing vnode (or NULL) */
     uint64_t offset;      /* Offset in file */
     uint64_t file_size;   /* Size of file data in segment */
+    char file_path[256];  /* Canonical backing path for sandbox CAP_EXEC checks */
     struct vma* next;
 } vma_t;
 
 vma_t* vma_create(uint64_t start, uint64_t end, uint32_t prot, uint32_t flags,
                   struct vnode* file, uint64_t offset, uint64_t file_size);
+void vma_set_file_path(vma_t* vma, const char* path);
 int vma_insert(vma_t** list_head, vma_t* vma);
 vma_t* vma_find(struct process* proc, uint64_t addr);
 vma_t* vma_clone_list(vma_t* head);

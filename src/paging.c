@@ -15,6 +15,7 @@
 #include "kmutex.h"
 #include "bcache.h"
 #include "io.h"
+#include "kheap.h"
 
 extern void paging_flush(uint64_t pml4_phys);
 extern void invlpg_page(uint64_t vaddr);
@@ -49,8 +50,6 @@ static void page_fault_handler(struct registers* regs) {
         }
         serial_printf("kernel stack overflow in pid %d (syscall %lu)\n",
                       proc->pid, (unsigned long)proc->current_syscall);
-        kprintf("kernel stack overflow in pid %d (syscall %lu)\n",
-                proc->pid, (unsigned long)proc->current_syscall);
         scheduler_exit_current(139);
         return;
     }
@@ -189,7 +188,7 @@ static void page_fault_handler(struct registers* regs) {
                 }
 
                 uint8_t* page_ptr = (uint8_t*) P2V(frame_phys);
-                for (int i = 0; i < 4096; i++) page_ptr[i] = 0;
+                memset(page_ptr, 0, 4096);
 
                 if ((vma->flags & VMA_FLAG_FILE) && vma->file) {
                     if (page_va < vma->start + vma->file_size) {
@@ -232,8 +231,6 @@ static void page_fault_handler(struct registers* regs) {
         test_smap_active = 0;
         serial_printf("[cpu-harden-test] SMAP fault intercepted: kernel touched user addr 0x%lx with AC=0 (err=0x%lx, rip=0x%lx)\n",
                       faulting_addr, regs->err_code, regs->rip);
-        kprintf("[cpu-harden-test] SMAP fault intercepted: kernel touched user addr 0x%lx with AC=0 (err=0x%lx, rip=0x%lx)\n",
-                faulting_addr, regs->err_code, regs->rip);
         regs->rip = test_smap_resume_rip;
         return;
     }
@@ -243,8 +240,6 @@ static void page_fault_handler(struct registers* regs) {
         test_smep_active = 0;
         serial_printf("[cpu-harden-test] SMEP fault intercepted: kernel executed user code at 0x%lx (err=0x%lx, rip=0x%lx)\n",
                       faulting_addr, regs->err_code, regs->rip);
-        kprintf("[cpu-harden-test] SMEP fault intercepted: kernel executed user code at 0x%lx (err=0x%lx, rip=0x%lx)\n",
-                faulting_addr, regs->err_code, regs->rip);
         regs->rip = test_smep_resume_rip;
         return;
     }
@@ -255,11 +250,11 @@ static void page_fault_handler(struct registers* regs) {
     }
 
     /* 3. Unhandled Fault -> terminate process or panic */
-    kprintf("\n*** PAGE FAULT at 0x%lx (err=0x%lx, %s, %s, rip=0x%lx) ***\n",
-            (unsigned long)faulting_addr, (unsigned long)regs->err_code,
-            (regs->err_code & 0x4) ? "user-mode" : "kernel-mode",
-            (regs->err_code & 0x2) ? "write" : "read",
-            (unsigned long)regs->rip);
+    serial_printf("\n*** PAGE FAULT at 0x%lx (err=0x%lx, %s, %s, rip=0x%lx) ***\n",
+                  (unsigned long)faulting_addr, (unsigned long)regs->err_code,
+                  (regs->err_code & 0x4) ? "user-mode" : "kernel-mode",
+                  (regs->err_code & 0x2) ? "write" : "read",
+                  (unsigned long)regs->rip);
 
     serial_printf("[pf-regs] rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx rsi=%016lx rdi=%016lx rbp=%016lx rsp=%016lx r8=%016lx r9=%016lx r10=%016lx r11=%016lx rip=%016lx cs=%016lx cr2=%016lx\n",
                   regs->rax, regs->rbx, regs->rcx, regs->rdx, regs->rsi, regs->rdi, regs->rbp, regs->rsp,
@@ -271,7 +266,6 @@ static void page_fault_handler(struct registers* regs) {
             serial_printf("[pf] PID %d (%s) page fault at 0x%lx (rip=0x%lx, err=0x%lx): outside any VMA\n",
                           proc->pid, proc->name, (unsigned long)faulting_addr, (unsigned long)regs->rip, (unsigned long)err);
             serial_printf("Process %d terminated (page fault at 0x%08x, outside any VMA).\n", proc->pid, (uint32_t)faulting_addr);
-            kprintf("Process %d terminated (page fault at 0x%08x, outside any VMA).\n", proc->pid, (uint32_t)faulting_addr);
         } else {
             serial_printf("[pf] PID %d (%s) page fault at 0x%lx: protection violation in VMA [0x%lx-0x%lx prot=0x%x]\n",
                           proc->pid, proc->name, (unsigned long)faulting_addr,

@@ -1,7 +1,7 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "paging.h"
-#include "vga.h"
+#include "serial.h"
 #include "vma.h"
 
 /* 4-Level Paging Helpers on x86-64:
@@ -17,7 +17,7 @@ address_space_t vmm_create_address_space(void) {
 
     uint64_t pml4_phys = pmm_alloc_frame();
     if (!pml4_phys) {
-        terminal_writestring("[vmm] out of physical memory for PML4 table\n");
+        serial_printf("[vmm] out of physical memory for PML4 table\n");
         return as;
     }
 
