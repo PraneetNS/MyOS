@@ -1,0 +1,53 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (cond) { printf("[PASS] %s\n", msg); g_pass++; } \
+    else { printf("[FAIL] %s (errno=%d)\n", msg, errno); g_fail++; } \
+} while (0)
+
+static long raw_sc3(long nr, long a1, long a2, long a3) {
+    long ret;
+    asm volatile ("syscall" : "=a"(ret) : "a"(nr), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void test_mkdir_root_and_mountpoint(void) {
+
+    int r1 = mkdir("/", 0755);
+    CHECK(r1 == -1 && errno == EEXIST, "mkdir('/') returns EEXIST");
+    int r2 = mkdir("/tmp", 0755);
+    CHECK(r2 == -1 && errno == EEXIST, "mkdir('/tmp') mount point returns EEXIST");
+
+}
+
+int main(void) {
+    printf("=== MyOS Bugfix Regression Suite ===\n");
+
+    test_mkdir_root_and_mountpoint();
+
+    printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
+
+    if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");
+
+    return g_fail ? 1 : 0;
+}

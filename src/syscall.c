@@ -1840,6 +1840,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, full_path, "mkdir");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
+            {
+                vnode_t* existing = 0;
+                if (vfs_resolve_path_ex(full_path, "/", &existing, 0, 0, 0) == 0 && existing) {
+                    vnode_unref(existing);
+                    regs->eax = (uint64_t) -EEXIST;
+                    break;
+                }
+            }
             vnode_t* parent = 0;
             char child[NAME_MAX + 1];
             char parent_canon[PATH_MAX];
