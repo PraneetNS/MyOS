@@ -28,6 +28,7 @@ typedef struct {
     char cmd[128];
     uint32_t tokens;
     char caps_str[256];
+    char profile[32];
 } preset_t;
 
 #define MAX_PRESETS 8
@@ -109,6 +110,8 @@ static void load_presets(void) {
                 p.tokens = (uint32_t)atoi(line + 7);
             } else if (strncmp(line, "caps=", 5) == 0) {
                 strncpy(p.caps_str, line + 5, sizeof(p.caps_str) - 1);
+            } else if (strncmp(line, "profile=", 8) == 0) {
+                strncpy(p.profile, line + 8, sizeof(p.profile) - 1);
             }
         }
         fclose(fp);
@@ -182,6 +185,10 @@ static void launch_preset_idx(int idx) {
     }
 
     if (p->principal[0]) strncpy(caps.principal, p->principal, sizeof(caps.principal) - 1);
+    if (strcmp(p->profile, "readonly-research") == 0) caps.syscall_profile = AGENT_SC_PROFILE_READONLY_RESEARCH;
+    else if (strcmp(p->profile, "no-network") == 0) caps.syscall_profile = AGENT_SC_PROFILE_NO_NETWORK;
+    else if (strcmp(p->profile, "no-exec") == 0) caps.syscall_profile = AGENT_SC_PROFILE_NO_EXEC;
+    else if (strcmp(p->profile, "strict") == 0) caps.syscall_profile = AGENT_SC_PROFILE_STRICT;
     int aid = agent_create(p->name, &caps, &budget);
     if (aid < 0) {
         printf("[agentpanel] agent_create failed: %d\n", aid);
@@ -405,9 +412,15 @@ static void refresh_agents_list(void) {
             if (info.state == AGENT_STATE_SUSPENDED) st = "SUSPENDED";
             else if (info.state == AGENT_STATE_KILLED) st = "KILLED";
 
+            const char* prof = "std";
+            if (info.caps.syscall_profile == AGENT_SC_PROFILE_READONLY_RESEARCH) prof = "ro";
+            else if (info.caps.syscall_profile == AGENT_SC_PROFILE_NO_NETWORK) prof = "nonet";
+            else if (info.caps.syscall_profile == AGENT_SC_PROFILE_NO_EXEC) prof = "noexec";
+            else if (info.caps.syscall_profile == AGENT_SC_PROFILE_STRICT) prof = "strict";
+
             char item[128];
-            snprintf(item, sizeof(item), "#%-2d %-15s [%s] Tokens:%u/%u Procs:%u",
-                     info.id, info.name, st,
+            snprintf(item, sizeof(item), "#%-2d %-14s [%s/%s] Tok:%u/%u P:%u",
+                     info.id, info.name, st, prof,
                      (unsigned int)info.usage.tokens_used,
                      (unsigned int)info.budget.max_tokens,
                      (unsigned int)info.usage.procs_count);

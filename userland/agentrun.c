@@ -251,6 +251,13 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--context-limit") == 0 && i + 1 < argc) {
             context_limit = atoi(argv[++i]);
             if (context_limit < 200) context_limit = 200;
+        } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+            const char* pname = argv[++i];
+            if (strcmp(pname, "readonly-research") == 0) caps.syscall_profile = AGENT_SC_PROFILE_READONLY_RESEARCH;
+            else if (strcmp(pname, "no-network") == 0) caps.syscall_profile = AGENT_SC_PROFILE_NO_NETWORK;
+            else if (strcmp(pname, "no-exec") == 0) caps.syscall_profile = AGENT_SC_PROFILE_NO_EXEC;
+            else if (strcmp(pname, "strict") == 0) caps.syscall_profile = AGENT_SC_PROFILE_STRICT;
+            else caps.syscall_profile = AGENT_SC_PROFILE_STANDARD;
         } else if (argv[i][0] != '-' && name == NULL) {
             name = argv[i];
         }

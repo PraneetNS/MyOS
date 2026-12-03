@@ -8,6 +8,27 @@
 #include <time.h>
 #include <agent.h>
 
+static int parse_sc_profile(const char* val, uint32_t* out) {
+    if (!val || !out) return -1;
+    if (strcmp(val, "standard") == 0) { *out = AGENT_SC_PROFILE_STANDARD; return 0; }
+    if (strcmp(val, "readonly-research") == 0) { *out = AGENT_SC_PROFILE_READONLY_RESEARCH; return 0; }
+    if (strcmp(val, "no-network") == 0) { *out = AGENT_SC_PROFILE_NO_NETWORK; return 0; }
+    if (strcmp(val, "no-exec") == 0) { *out = AGENT_SC_PROFILE_NO_EXEC; return 0; }
+    if (strcmp(val, "strict") == 0) { *out = AGENT_SC_PROFILE_STRICT; return 0; }
+    return -1;
+}
+
+static const char* sc_profile_name(uint32_t p) {
+    switch (p) {
+        case AGENT_SC_PROFILE_STANDARD:          return "standard";
+        case AGENT_SC_PROFILE_READONLY_RESEARCH: return "readonly-research";
+        case AGENT_SC_PROFILE_NO_NETWORK:        return "no-network";
+        case AGENT_SC_PROFILE_NO_EXEC:           return "no-exec";
+        case AGENT_SC_PROFILE_STRICT:            return "strict";
+        default:                                 return "unknown";
+    }
+}
+
 static void print_usage(const char* prog) {
     printf("Usage: %s <command> [args...]\n\n", prog);
     printf("Commands:\n");
@@ -29,6 +50,7 @@ static void print_usage(const char* prog) {
     printf("    --window-secret          Allow interacting with secret/password fields\n");
     printf("    --window-raw             Allow raw input injection and screenshots\n");
     printf("    --model-backend <list>   Allow model backends (local, host, local,host)\n");
+    printf("    --profile <name>         Syscall allowlist (standard, readonly-research, no-network, no-exec, strict)\n");
     printf("    --cpu <ticks>            Set maximum CPU ticks budget\n");
     printf("    --mem <pages>            Set maximum memory pages budget\n");
     printf("    --procs <count>          Set maximum active processes budget\n");
@@ -161,6 +183,11 @@ static int cmd_create(int argc, char** argv) {
             if (strstr(val, "local")) caps.model_backends |= MODEL_BACKEND_LOCAL;
             if (strstr(val, "host")) caps.model_backends |= MODEL_BACKEND_HOST;
             if (strcmp(val, "none") == 0) caps.model_backends = 0x80000000;
+        } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+            if (parse_sc_profile(argv[++i], &caps.syscall_profile) != 0) {
+                fprintf(stderr, "Unknown profile: %s\n", argv[i]);
+                return 1;
+            }
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
@@ -226,6 +253,7 @@ static int cmd_status(int argc, char** argv) {
     printf("CpuTicks:  %u\n", (unsigned int)info.usage.cpu_ticks);
     printf("MemPages:  %u\n", (unsigned int)info.usage.mem_pages);
     printf("Tokens:    %u\n", (unsigned int)info.usage.tokens_used);
+    printf("Profile:   %s\n", sc_profile_name(info.caps.syscall_profile));
     return 0;
 }
 
