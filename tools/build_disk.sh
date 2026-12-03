@@ -134,6 +134,7 @@ fi
 
 if [ -f "userland/busybox.elf" ]; then
     mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/ash"
+    mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/sh"
 fi
 
 if [ -f "tools/hello.c" ]; then

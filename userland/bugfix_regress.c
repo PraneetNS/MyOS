@@ -110,6 +110,28 @@ static void test_tmpfs_hardlink_chmod_renameloop(void) {
 
 }
 
+static void test_exec_large_argv_and_sh_c(void) {
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        char* av[44];
+        static char argbuf[300];
+        memset(argbuf, 'A', sizeof(argbuf) - 1);
+        argbuf[sizeof(argbuf) - 1] = '\0';
+        av[0] = "/bin/sh";
+        av[1] = "-c";
+        av[2] = "exit 0";
+        for (int i = 3; i < 43; i++) av[i] = argbuf;
+        av[43] = NULL;
+        execv("/bin/sh", av);
+        _exit(99);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "execve handles >12KB argv and POSIX /bin/sh -c");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -120,6 +142,8 @@ int main(void) {
     test_tmpfs_readdir_unlink_all();
 
     test_tmpfs_hardlink_chmod_renameloop();
+
+    test_exec_large_argv_and_sh_c();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

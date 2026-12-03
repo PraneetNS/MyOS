@@ -129,7 +129,7 @@ int validate_user_buffer(const void* ptr, uint64_t len, int write) {
     return 0;
 }
 
-int validate_user_string(const char* s) {
+int validate_user_string_max(const char* s, int max_len) {
     if (!s) return -EFAULT;
 
     process_t* me = scheduler_current();
@@ -162,7 +162,7 @@ int validate_user_string(const char* s) {
             char c = *(const char*) va;
             if (c == '\0') return 0;
             len++;
-            if (len > 1024) return -ENAMETOOLONG;
+            if (len > max_len) return -ENAMETOOLONG;
             va++;
             if (va >= 0x0000800000000000ULL) return -EFAULT;
         }
@@ -192,11 +192,15 @@ int validate_user_string(const char* s) {
             char c = *(const char*) va;
             if (c == '\0') return 0;
             len++;
-            if (len > 1024) return -ENAMETOOLONG;
+            if (len > max_len) return -ENAMETOOLONG;
             va++;
             if (va >= 0x0000800000000000ULL) return -EFAULT;
         }
     }
+}
+
+int validate_user_string(const char* s) {
+    return validate_user_string_max(s, 1024);
 }
 
 
@@ -921,12 +925,17 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
+            #define EXEC_MAX_ARGS   1024
+            #define EXEC_MAX_ENVS   128
+            #define EXEC_POOL_SIZE  98304
             typedef struct {
                 char kname[PATH_MAX];
                 char bin_path[PATH_MAX];
                 char resolved_canon[PATH_MAX];
-                char kargv_buf[32][NAME_MAX + 1];
-                char kenvp_buf[32][128];
+                const char* kargv[EXEC_MAX_ARGS + 1];
+                const char* kenvp[EXEC_MAX_ENVS + 1];
+                char pool[EXEC_POOL_SIZE];
+                uint32_t pool_pos;
             } exec_params_t;
 
             exec_params_t* ep = (exec_params_t*) kmalloc(sizeof(exec_params_t));
@@ -934,6 +943,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOMEM;
                 break;
             }
+            ep->pool_pos = 0;
 
             int ki = 0;
             while (name[ki] && ki < PATH_MAX - 1) {
@@ -973,49 +983,47 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
             /* Copy arguments from user space before tearing down address space */
             int argc = 0;
-            const char* kargv[33];
             if (uargv) {
                 int bad = 0;
-                while (argc < 32) {
+                while (argc < EXEC_MAX_ARGS) {
                     if (validate_user_buffer(&uargv[argc], sizeof(char*), 0) != 0) {
-                        bad = 1; break;
+                        bad = -EFAULT; break;
                     }
                     const char* uarg = uargv[argc];
                     if (!uarg) break;
-                    if (validate_user_string(uarg) != 0) {
-                        bad = 1; break;
+                    int verr = validate_user_string_max(uarg, 32768);
+                    if (verr != 0) {
+                        bad = verr; break;
                     }
-                    int j = 0;
-                    while (uarg[j] && j < NAME_MAX) {
-                        ep->kargv_buf[argc][j] = uarg[j];
+                    char* dst = ep->pool + ep->pool_pos;
+                    uint32_t avail = (ep->pool_pos < EXEC_POOL_SIZE) ? (EXEC_POOL_SIZE - ep->pool_pos) : 0;
+                    if (avail < 2) { bad = -E2BIG; break; }
+                    uint32_t j = 0;
+                    while (uarg[j] && j + 1 < avail) {
+                        dst[j] = uarg[j];
                         j++;
                     }
-                    ep->kargv_buf[argc][j] = '\0';
-                    kargv[argc] = ep->kargv_buf[argc];
+                    if (uarg[j] != '\0') { bad = -E2BIG; break; }
+                    dst[j] = '\0';
+                    ep->kargv[argc] = dst;
+                    ep->pool_pos += j + 1;
                     argc++;
                 }
                 if (bad) {
                     vnode_unref(vn);
                     kfree(ep);
-                    regs->eax = (uint32_t) -EFAULT;
+                    regs->eax = (uint32_t) bad;
                     break;
                 }
             }
             if (argc == 0) {
-                int j = 0;
-                while (ep->kname[j] && j < NAME_MAX) {
-                    ep->kargv_buf[0][j] = ep->kname[j];
-                    j++;
-                }
-                ep->kargv_buf[0][j] = '\0';
-                kargv[0] = ep->kargv_buf[0];
+                ep->kargv[0] = ep->kname;
                 argc = 1;
             }
-            kargv[argc] = 0;
+            ep->kargv[argc] = 0;
 
             /* Copy environment variables from user space if provided, or default */
             int envc = 0;
-            const char* kenvp[33];
             static const char* const default_env[5] = {
                 "HOME=/",
                 "PWD=/",
@@ -1026,37 +1034,43 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
             if (uenvp) {
                 int bad = 0;
-                while (envc < 32) {
+                while (envc < EXEC_MAX_ENVS) {
                     if (validate_user_buffer(&uenvp[envc], sizeof(char*), 0) != 0) {
-                        bad = 1; break;
+                        bad = -EFAULT; break;
                     }
                     const char* uenv = uenvp[envc];
                     if (!uenv) break;
-                    if (validate_user_string(uenv) != 0) {
-                        bad = 1; break;
+                    int verr = validate_user_string_max(uenv, 32768);
+                    if (verr != 0) {
+                        bad = verr; break;
                     }
-                    int j = 0;
-                    while (uenv[j] && j < 127) {
-                        ep->kenvp_buf[envc][j] = uenv[j];
+                    char* dst = ep->pool + ep->pool_pos;
+                    uint32_t avail = (ep->pool_pos < EXEC_POOL_SIZE) ? (EXEC_POOL_SIZE - ep->pool_pos) : 0;
+                    if (avail < 2) { bad = -E2BIG; break; }
+                    uint32_t j = 0;
+                    while (uenv[j] && j + 1 < avail) {
+                        dst[j] = uenv[j];
                         j++;
                     }
-                    ep->kenvp_buf[envc][j] = '\0';
-                    kenvp[envc] = ep->kenvp_buf[envc];
+                    if (uenv[j] != '\0') { bad = -E2BIG; break; }
+                    dst[j] = '\0';
+                    ep->kenvp[envc] = dst;
+                    ep->pool_pos += j + 1;
                     envc++;
                 }
                 if (bad) {
                     vnode_unref(vn);
                     kfree(ep);
-                    regs->eax = (uint32_t) -EFAULT;
+                    regs->eax = (uint32_t) bad;
                     break;
                 }
-                kenvp[envc] = 0;
+                ep->kenvp[envc] = 0;
             } else {
                 for (int i = 0; default_env[i]; i++) {
-                    kenvp[i] = default_env[i];
+                    ep->kenvp[i] = default_env[i];
                     envc++;
                 }
-                kenvp[envc] = 0;
+                ep->kenvp[envc] = 0;
             }
 
             if (vn->size == 0) {
@@ -1124,20 +1138,20 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     }
                 }
 #endif
-                if (argc < 31) {
+                if (argc < EXEC_MAX_ARGS - 1) {
                     for (int a = argc; a >= 1; a--) {
-                        for (int c = 0; c <= NAME_MAX; c++) ep->kargv_buf[a][c] = ep->kargv_buf[a - 1][c];
-                        kargv[a] = ep->kargv_buf[a];
+                        ep->kargv[a] = ep->kargv[a - 1];
                     }
+                    ep->kargv[1] = ep->kname;
+                    char* dst = ep->pool + ep->pool_pos;
+                    uint32_t avail = (ep->pool_pos < EXEC_POOL_SIZE) ? (EXEC_POOL_SIZE - ep->pool_pos) : 0;
                     int c = 0;
-                    while (ep->kname[c] && c < NAME_MAX) { ep->kargv_buf[1][c] = ep->kname[c]; c++; }
-                    ep->kargv_buf[1][c] = '\0';
-                    c = 0;
-                    while (interp[c] && c < NAME_MAX) { ep->kargv_buf[0][c] = interp[c]; c++; }
-                    ep->kargv_buf[0][c] = '\0';
-                    kargv[0] = ep->kargv_buf[0];
+                    while (interp[c] && (uint32_t)(c + 1) < avail) { dst[c] = interp[c]; c++; }
+                    dst[c] = '\0';
+                    ep->pool_pos += (uint32_t)(c + 1);
+                    ep->kargv[0] = dst;
                     argc++;
-                    kargv[argc] = 0;
+                    ep->kargv[argc] = 0;
                 }
                 alloc_size = ((vn->size + 511) / 512) * 512;
                 buf = (uint8_t*) kmalloc(alloc_size);
@@ -1183,7 +1197,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
             uint64_t t2 = rdtsc_cycles();
-            if (elf_load_into(buf, (uint32_t) n, vn, me, &new_as, argc, kargv, envc, kenvp, &entry, &stack_top, &new_vmas) != 0) {
+            if (elf_load_into(buf, (uint32_t) n, vn, me, &new_as, argc, ep->kargv, envc, ep->kenvp, &entry, &stack_top, &new_vmas) != 0) {
                 vnode_unref(vn);
                 kfree(buf);
                 vmm_destroy_address_space(&new_as);
