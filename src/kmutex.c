@@ -103,6 +103,23 @@ static void kmutex_record_release_duration(kmutex_t* m, int owner_id) {
     }
 }
 
+static void kmutex_remove_waiter_locked(kmutex_t* m, process_t* target) {
+    if (!m || !target || m->wait_count == 0) return;
+    process_t* tmp[KMUTEX_MAX_WAITERS];
+    int kept = 0;
+    for (int i = 0; i < m->wait_count; i++) {
+        int pos = (m->wait_head + i) % KMUTEX_MAX_WAITERS;
+        if (m->waiters[pos] != target) {
+            tmp[kept++] = m->waiters[pos];
+        }
+    }
+    m->wait_head = 0;
+    m->wait_tail = kept % KMUTEX_MAX_WAITERS;
+    m->wait_count = kept;
+    for (int i = 0; i < kept; i++) m->waiters[i] = tmp[i];
+    for (int i = kept; i < KMUTEX_MAX_WAITERS; i++) m->waiters[i] = 0;
+}
+
 void kmutex_lock(kmutex_t* m) {
     if (!m) return;
 
@@ -113,6 +130,7 @@ void kmutex_lock(kmutex_t* m) {
         uint64_t flags = irq_save();
 
         if (!m->locked) {
+            kmutex_remove_waiter_locked(m, me);
             m->locked = 1;
             m->depth = 1;
             m->owner_pid = my_id;
@@ -125,6 +143,7 @@ void kmutex_lock(kmutex_t* m) {
 
         /* Re-entrant acquisition by same thread (e.g., demand-paging fault during tmpfs_read/write) */
         if (m->owner_pid == my_id && me != 0) {
+            kmutex_remove_waiter_locked(m, me);
             m->depth++;
             irq_restore(flags);
             return;
@@ -168,10 +187,12 @@ void kmutex_lock(kmutex_t* m) {
 
         /* Check direct handoff BEFORE restoring interrupts so another thread cannot race */
         if (m->locked && m->owner_pid == my_id && me != 0) {
+            kmutex_remove_waiter_locked(m, me);
             irq_restore(flags);
             return;
         }
 
+        kmutex_remove_waiter_locked(m, me);
         irq_restore(flags);
     }
 }
@@ -229,8 +250,8 @@ void kmutex_unlock(kmutex_t* m) {
         m->wait_head = (m->wait_head + 1) % KMUTEX_MAX_WAITERS;
         m->wait_count--;
 
-        if (waiter && waiter != me && waiter->state != PROC_UNUSED && waiter->state != PROC_ZOMBIE) {
-            /* Direct handoff: transfer lock ownership to waiter and wake it up */
+        if (waiter && waiter != me && waiter->state == PROC_WAITING && waiter->wait_channel == m) {
+            /* Direct handoff: transfer lock ownership ONLY to a waiter still sleeping on this mutex */
             m->locked = 1;
             m->depth = 1;
             m->owner_pid = kmutex_self_id(waiter);

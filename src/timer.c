@@ -99,7 +99,7 @@ static void timer_callback(struct registers* regs) {
         sleep_queue_head = p->sleep_next;
         p->sleep_next = 0;
         p->sleep_deadline = 0;
-        if (p->state == PROC_WAITING && !p->is_stopped) {
+        if (p->state == PROC_WAITING && !p->is_stopped && !p->uninterruptible_wait) {
             p->state = PROC_READY;
             p->wait_channel = 0;
             p->num_poll_channels = 0;

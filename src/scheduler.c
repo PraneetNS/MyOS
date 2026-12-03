@@ -140,10 +140,7 @@ void scheduler_tick(void) {
 
     agent_killswitch_check_deferred();
 
-    while (serial_received()) {
-        char c = serial_read();
-        tty_input_char(global_tty, c);
-    }
+    serial_drain_to_tty();
 
     if (current && current->is_kernel_task) {
         process_t* next = pick_next_from(0);
@@ -394,10 +391,7 @@ void scheduler_exit_current(int exit_status) {
     asm volatile ("cli");
     process_t* next = pick_next_from(idx);
     while (!next) {
-        while (serial_received()) {
-            char c = serial_read();
-            tty_input_char(global_tty, c);
-        }
+        serial_drain_to_tty();
         next = pick_next_from(idx);
         if (next) break;
         asm volatile ("sti; hlt; cli");
@@ -444,10 +438,7 @@ void scheduler_wait_or_idle_for_owner(process_t* me, int owner_id) {
         irq_restore(f);
     } else {
         while (me->state == PROC_WAITING) {
-            while (serial_received()) {
-                char c = serial_read();
-                tty_input_char(global_tty, c);
-            }
+            serial_drain_to_tty();
             if (me->state != PROC_WAITING) break;
             asm volatile ("sti; hlt; cli");
         }
@@ -541,12 +532,14 @@ void scheduler_wake_channel(void* channel) {
             p->num_poll_channels = 0;
             continue;
         }
-        for (int c = 0; c < p->num_poll_channels; c++) {
-            if (p->poll_channels[c] == channel) {
-                p->state = PROC_READY;
-                p->wait_channel = 0;
-                p->num_poll_channels = 0;
-                break;
+        if (!p->uninterruptible_wait && p->wait_channel == 0) {
+            for (int c = 0; c < p->num_poll_channels; c++) {
+                if (p->poll_channels[c] == channel) {
+                    p->state = PROC_READY;
+                    p->wait_channel = 0;
+                    p->num_poll_channels = 0;
+                    break;
+                }
             }
         }
     }
