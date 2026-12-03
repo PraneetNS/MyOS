@@ -11,6 +11,12 @@ CFLAGS  = -m64 -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
 ifneq ($(MYOS_MUTATE),)
     CFLAGS += -DMYOS_MUTATE_$(MYOS_MUTATE)=1
 endif
+ifeq ($(MYOS_STRESS),1)
+    CFLAGS += -DMYOS_STRESS=1
+endif
+ifeq ($(KHEAP_DEBUG),1)
+    CFLAGS += -DKHEAP_DEBUG=1
+endif
 ASFLAGS = --64
 LDFLAGS = -m elf_x86_64 -T boot/linker.ld -nostdlib -z max-page-size=0x1000
 
@@ -20,7 +26,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/kernel.o src/console.o src/font.o src/gdt.o src/idt.o src/timer.o src/keyboard.o \
        src/pmm.o src/paging.o src/kheap.o src/kstack.o src/tss.o src/syscall.o src/futex.o \
        src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
-       src/process.o src/scheduler.o src/kmutex.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
+       src/process.o src/scheduler.o src/kmutex.o src/stress.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
        src/sha256.o src/agent.o src/pci.o src/random.o \

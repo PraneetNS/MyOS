@@ -35,6 +35,7 @@
 #include "io.h"
 #include "signal.h"
 #include "agent.h"
+#include "stress.h"
 #include "pci.h"
 #include "random.h"
 #include "netdev.h"
@@ -303,6 +304,29 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
         fs_init();
         vfs_mount_type("/dev/root", "/", "myfs", myfs_get_root_vnode());
     }
+
+#ifdef MYOS_STRESS
+    {
+        uint64_t seed = 0x51a7e5eed1ULL;
+        const char* cl = kernel_get_cmdline();
+        for (int i = 0; cl[i]; i++) {
+            if (cl[i] == 's' && cl[i+1] == 't' && cl[i+2] == 'r' && cl[i+3] == 'e' &&
+                cl[i+4] == 's' && cl[i+5] == 's' && cl[i+6] == '_' && cl[i+7] == 's' &&
+                cl[i+8] == 'e' && cl[i+9] == 'e' && cl[i+10] == 'd' && cl[i+11] == '=') {
+                uint64_t v = 0;
+                int j = i + 12;
+                while (cl[j] >= '0' && cl[j] <= '9') {
+                    v = v * 10ULL + (uint64_t)(cl[j] - '0');
+                    j++;
+                }
+                if (v > 0) seed = v;
+                break;
+            }
+        }
+        stress_init(seed);
+        stress_load_seed_file();
+    }
+#endif
 
     tty_init();
     kprintf("[ok] TTY layer initialized\n");

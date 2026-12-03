@@ -23,6 +23,7 @@
 #include "kstack.h"
 #include "kheap.h"
 #include "kmutex.h"
+#include "stress.h"
 
 static vnode_t proc_root_vnode;
 static vnode_t proc_meminfo_vnode;
@@ -33,6 +34,7 @@ static vnode_t proc_mounts_vnode;
 static vnode_t proc_global_cmdline_vnode;
 static vnode_t proc_pci_vnode;
 static vnode_t proc_kmutex_vnode;
+static vnode_t proc_stress_vnode;
 static vnode_t proc_net_dir_vnode;
 static vnode_t proc_net_unix_vnode;
 static vnode_t proc_net_dev_vnode;
@@ -410,6 +412,18 @@ static int proc_kmutex_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 
 static const struct fs_ops kmutex_proc_ops = {
     .read = proc_kmutex_read,
+    .stat = procfs_file_stat
+};
+
+static int proc_stress_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    static char text[1024];
+    int pos = stress_format_stats(text, sizeof(text));
+    return procfs_read_helper(text, pos, offset, buf, count);
+}
+
+static const struct fs_ops stress_proc_ops = {
+    .read = proc_stress_read,
     .stat = procfs_file_stat
 };
 
@@ -1573,6 +1587,11 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_kmutex_vnode);
         return 0;
     }
+    if (streq(name, "stress")) {
+        *out = &proc_stress_vnode;
+        vnode_ref(&proc_stress_vnode);
+        return 0;
+    }
     if (streq(name, "sys")) {
         *out = &proc_sys_dir_vnode;
         vnode_ref(&proc_sys_dir_vnode);
@@ -1719,6 +1738,13 @@ void procfs_init(void) {
     proc_kmutex_vnode.ops = &kmutex_proc_ops;
     proc_kmutex_vnode.refcount = 1000;
     proc_kmutex_vnode.parent = &proc_root_vnode;
+
+    proc_stress_vnode.type = VNODE_FILE;
+    proc_stress_vnode.size = 0;
+    proc_stress_vnode.fs_data = 0;
+    proc_stress_vnode.ops = &stress_proc_ops;
+    proc_stress_vnode.refcount = 1000;
+    proc_stress_vnode.parent = &proc_root_vnode;
     proc_meminfo_vnode.fs_data = 0;
     proc_meminfo_vnode.ops = &meminfo_ops;
     proc_meminfo_vnode.refcount = 1000;
