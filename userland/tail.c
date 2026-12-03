@@ -46,17 +46,23 @@ int main(int argc, char** argv) {
 
     int total_lines = 0;
     int cur_len = 0;
-    char c;
+    static char rbuf[4096];
+    int rn;
 
-    while (read(fd, &c, 1) == 1) {
-        int slot = total_lines % MAX_TAIL_LINES;
-        if (cur_len < LINE_CAPACITY - 1) {
-            lines[slot][cur_len++] = c;
-        }
-        if (c == '\n') {
-            lines[slot][cur_len] = '\0';
-            total_lines++;
-            cur_len = 0;
+    /* Chunked reads: 1-byte read() calls made `cat /proc/agents/log | tail`
+       issue ~60k syscalls and time out under MYOS_STRESS. */
+    while ((rn = read(fd, rbuf, sizeof(rbuf))) > 0) {
+        for (int k = 0; k < rn; k++) {
+            char c = rbuf[k];
+            int slot = total_lines % MAX_TAIL_LINES;
+            if (cur_len < LINE_CAPACITY - 1) {
+                lines[slot][cur_len++] = c;
+            }
+            if (c == '\n') {
+                lines[slot][cur_len] = '\0';
+                total_lines++;
+                cur_len = 0;
+            }
         }
     }
 
