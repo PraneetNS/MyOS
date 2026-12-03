@@ -26,6 +26,7 @@ typedef struct kmutex {
     uint32_t contentions;
     uint32_t long_hold_warnings;
     int      allow_long_hold;
+    void*    last_lock_ra;
 } kmutex_t;
 
 void kmutex_init(kmutex_t* m, const char* name);
@@ -40,8 +41,9 @@ int kmutex_owner(const kmutex_t* m);
 void kmutex_begin_long_op(kmutex_t* m);
 void kmutex_end_long_op(kmutex_t* m);
 
-/* Debug / sanity assertions: panic if current process holds any mutex */
+/* Debug / sanity assertions: panic if current or target process holds any mutex */
 void kmutex_assert_none_held(void);
+void kmutex_assert_none_held_by(process_t* p);
 int  kmutex_any_held_by_current(void);
 
 /* Format mutex statistics for /proc/kmutex */

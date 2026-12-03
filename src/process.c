@@ -26,6 +26,7 @@ int respawn_shell_needed = 0;
 void kernel_idle_task(void) {
     for (;;) {
         agent_killswitch_check_deferred();
+        scheduler_reap_zombie_threads();
         console_flush_deferred(0);
         serial_drain_to_tty();
         if (respawn_shell_needed) {
@@ -417,7 +418,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
 
 void process_destroy(process_t* p) {
     if (p->state == PROC_UNUSED) return;
-    kmutex_assert_none_held();
+    kmutex_assert_none_held_by(p);
     if (p->agent_id > 0) {
         if (p->group && p->group->num_threads > 1 && p->tid != p->pid) {
             agent_thread_exited(p->agent_id);

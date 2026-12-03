@@ -4,6 +4,7 @@
 #include "scheduler.h"
 #include "timer.h"
 #include "io.h"
+#include "stress.h"
 #include <string.h>
 
 #define MAX_REGISTERED_MUTEXES 128
@@ -122,6 +123,7 @@ static void kmutex_remove_waiter_locked(kmutex_t* m, process_t* target) {
 
 void kmutex_lock(kmutex_t* m) {
     if (!m) return;
+    MIGHT_SLEEP("kmutex_lock");
 
     process_t* me = scheduler_current();
     int my_id = kmutex_self_id(me);
@@ -136,8 +138,10 @@ void kmutex_lock(kmutex_t* m) {
             m->owner_pid = my_id;
             m->lock_tick = timer_get_ticks();
             m->acquisitions++;
+            m->last_lock_ra = __builtin_return_address(0);
             if (me) me->kmutex_held_count++;
             irq_restore(flags);
+            STRESS_LOCKDEP_ACQ(m->name);
             return;
         }
 
@@ -177,6 +181,8 @@ void kmutex_lock(kmutex_t* m) {
             me->uninterruptible_wait = 1;
         }
 
+        STRESS_CHECK_SLEEP_COND(!m->locked, "kmutex_lock");
+
         /* Directed yield to the lock owner if runnable, preventing lock-convoy stalls behind spinners */
         scheduler_wait_or_idle_for_owner(me, m->owner_pid);
 
@@ -189,11 +195,13 @@ void kmutex_lock(kmutex_t* m) {
         if (m->locked && m->owner_pid == my_id && me != 0) {
             kmutex_remove_waiter_locked(m, me);
             irq_restore(flags);
+            STRESS_LOCKDEP_ACQ(m->name);
             return;
         }
 
         kmutex_remove_waiter_locked(m, me);
         irq_restore(flags);
+        STRESS_PREEMPT("kmutex_retry", 8);
     }
 }
 
@@ -212,6 +220,7 @@ int kmutex_trylock(kmutex_t* m) {
     m->acquisitions++;
     if (me) me->kmutex_held_count++;
     irq_restore(flags);
+    STRESS_LOCKDEP_ACQ(m->name);
     return 1;
 }
 
@@ -243,6 +252,7 @@ void kmutex_unlock(kmutex_t* m) {
 
     kmutex_record_release_duration(m, my_id);
     if (me && me->kmutex_held_count > 0) me->kmutex_held_count--;
+    STRESS_LOCKDEP_REL(m->name);
 
     /* Wake next valid waiter in FIFO order */
     while (m->wait_count > 0) {
@@ -262,6 +272,7 @@ void kmutex_unlock(kmutex_t* m) {
             waiter->wait_channel = 0;
             waiter->uninterruptible_wait = 0;
             irq_restore(flags);
+            STRESS_PREEMPT("after_kmutex_unlock_handoff", 8);
             return;
         }
     }
@@ -271,6 +282,7 @@ void kmutex_unlock(kmutex_t* m) {
     m->depth = 0;
     m->owner_pid = 0;
     irq_restore(flags);
+    STRESS_PREEMPT("after_kmutex_unlock", 8);
 }
 
 int kmutex_is_locked(const kmutex_t* m) {
@@ -281,21 +293,27 @@ int kmutex_owner(const kmutex_t* m) {
     return m ? m->owner_pid : 0;
 }
 
-void kmutex_assert_none_held(void) {
-    process_t* me = scheduler_current();
-    if (!me || me->is_kernel_task) return;
-    int my_pid = kmutex_self_id(me);
+void kmutex_assert_none_held_by(process_t* target) {
+    if (!target || target->is_kernel_task) return;
+    int target_id = kmutex_self_id(target);
 
     uint64_t flags = irq_save();
     for (int i = 0; i < registered_count; i++) {
         kmutex_t* m = registered_mutexes[i];
-        if (m && m->locked && m->owner_pid == my_pid) {
+        if (m && m->locked && m->owner_pid == target_id) {
             irq_restore(flags);
+            serial_printf("\n*** [kmutex] assert_none_held_by(ra=%p): pid=%d tid=%d syscall=%lu held_cnt=%d m->depth=%d lock_ra=%p ***\n",
+                          __builtin_return_address(0), target->pid, target->tid, (unsigned long)target->current_syscall,
+                          target->kmutex_held_count, m->depth, m->last_lock_ra);
             terminal_writestring("\n*** KERNEL PANIC [kmutex]: mutex held across syscall return or at exit! ***\n");
             kmutex_panic("mutex held at syscall return or process exit", m);
         }
     }
     irq_restore(flags);
+}
+
+void kmutex_assert_none_held(void) {
+    kmutex_assert_none_held_by(scheduler_current());
 }
 
 int kmutex_any_held_by_current(void) {
