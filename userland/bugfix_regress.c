@@ -40,10 +40,29 @@ static void test_mkdir_root_and_mountpoint(void) {
 
 }
 
+static void test_tmpfs_vnode_refcount_leak(void) {
+
+    mkdir("/tmp/refleak", 0755);
+    int ok = 1;
+    for (int i = 0; i < 60; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/tmp/refleak/f%d", i);
+        int fd = open(p, O_CREAT | O_RDWR, 0644);
+        if (fd < 0) { ok = 0; break; }
+        close(fd);
+        if (unlink(p) != 0) { ok = 0; break; }
+    }
+    if (rmdir("/tmp/refleak") != 0) ok = 0;
+    CHECK(ok, "tmpfs create/unlink/rmdir 60 cycles without parent vnode leak");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
     test_mkdir_root_and_mountpoint();
+
+    test_tmpfs_vnode_refcount_leak();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
