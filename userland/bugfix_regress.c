@@ -256,6 +256,14 @@ static void test_waitpid_posix_signal_status(void) {
 
 }
 
+static void test_rt_sigqueueinfo_bounds(void) {
+
+    long r_bad = raw_sc3(SYS_rt_sigqueueinfo, getpid(), 99, 0);
+    long r_zero = raw_sc3(SYS_rt_sigqueueinfo, getpid(), 0, 0);
+    CHECK(r_bad == -EINVAL && r_zero == 0, "rt_sigqueueinfo validates signal bounds and sig==0");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -280,6 +288,8 @@ int main(void) {
     test_futex_no_lost_wakeup();
 
     test_waitpid_posix_signal_status();
+
+    test_rt_sigqueueinfo_bounds();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

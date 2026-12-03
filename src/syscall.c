@@ -2540,8 +2540,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case __NR_rt_sigqueueinfo: {
             int pid = (int) regs->ebx;
             int sig = (int) regs->ecx;
+            if (sig < 0 || sig >= NSIG) { regs->eax = (uint64_t) -EINVAL; break; }
+            process_t* me = scheduler_current();
             process_t* target = process_find_by_pid(pid);
-            if (!target) { regs->eax = (uint64_t) -ESRCH; break; }
+            if (!target || target->state == PROC_UNUSED || target->state == PROC_ZOMBIE) {
+                regs->eax = (uint64_t) -ESRCH;
+                break;
+            }
+            if (me && me->agent_id > 0 && target->agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "rt_sigqueueinfo outside sandbox");
+                regs->eax = (uint64_t) -ESRCH;
+                break;
+            }
+            if (sig == 0) { regs->eax = 0; break; }
             regs->eax = (uint64_t) sig_send(target, sig);
             break;
         }
