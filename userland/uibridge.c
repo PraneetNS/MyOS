@@ -707,7 +707,7 @@ static int handle_ui_focus_window(const char* skill, const char* args_json,
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
 
-    printf("uibridge: starting UI Bridge Daemon...\n");
+    printf("uibridge: starting UI Bridge Daemon (socket %s)...\n", WIN_SOCK_PATH);
     fflush(stdout);
 
     /* Try connecting to Window Manager display server */
