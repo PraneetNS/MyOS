@@ -132,6 +132,24 @@ static void test_exec_large_argv_and_sh_c(void) {
 
 }
 
+static void test_kmutex_reentrant_demand_fault(void) {
+
+    int sfd = open("/tmp/reent_src", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    char pg[4096];
+    memset(pg, 'Z', sizeof(pg));
+    if (sfd >= 0) { write(sfd, pg, sizeof(pg)); }
+    void* m = (sfd >= 0) ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, sfd, 0) : MAP_FAILED;
+    int dfd = open("/tmp/reent_dst", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ssize_t nw = (dfd >= 0 && m != MAP_FAILED) ? write(dfd, m, 4096) : -1;
+    if (m != MAP_FAILED) munmap(m, 4096);
+    if (sfd >= 0) close(sfd);
+    if (dfd >= 0) close(dfd);
+    unlink("/tmp/reent_src");
+    unlink("/tmp/reent_dst");
+    CHECK(nw == 4096, "re-entrant kmutex handles demand-paged mmap write into tmpfs");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -144,6 +162,8 @@ int main(void) {
     test_tmpfs_hardlink_chmod_renameloop();
 
     test_exec_large_argv_and_sh_c();
+
+    test_kmutex_reentrant_demand_fault();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

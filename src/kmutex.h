@@ -8,6 +8,7 @@
 
 typedef struct kmutex {
     int locked;
+    int depth;
     int owner_pid;
     int wait_head;
     int wait_tail;
