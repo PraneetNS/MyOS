@@ -31,7 +31,7 @@ DEFINE_CLASS_HANDLER(sc_handle_myos_priv)
 #define PROF_EVENT_IO  (P_STD | P_RO | P_NONET | P_NOEX)
 #define PROF_PROC_OPS  (P_STD | P_RO | P_NONET | P_NOEX)
 #define PROF_PROC_EXEC (P_STD | P_RO | P_NONET)
-#define PROF_NET_OPS   (P_STD | P_NOEX)
+#define PROF_NET_INET  (P_STD | P_RO | P_NONET | P_NOEX) /* AF_INET gated per-family in syscall_dispatch for P_RO/P_NONET; P_STR denies all */
 #define PROF_HOST_ONLY SC_PROF_DENIED_ALL
 
 static const syscall_policy_entry_t s_syscall_table[] = {
@@ -169,22 +169,22 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { __NR_futex,       "futex",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
 
     /* === NET: Sockets & networking === */
-    { SYS_SOCKET,       "socket",      sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_OPS },
-    { SYS_BIND,         "bind",        sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_OPS },
-    { SYS_LISTEN,       "listen",      sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_ACCEPT,       "accept",      sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { __NR_accept4,     "accept4",     sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_CONNECT,      "connect",     sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_OPS },
-    { SYS_SHUTDOWN,     "shutdown",    sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_GETSOCKNAME,  "getsockname", sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_GETPEERNAME,  "getpeername", sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
+    { SYS_SOCKET,       "socket",      sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_INET },
+    { SYS_BIND,         "bind",        sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_INET },
+    { SYS_LISTEN,       "listen",      sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_ACCEPT,       "accept",      sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { __NR_accept4,     "accept4",     sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_CONNECT,      "connect",     sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_INET },
+    { SYS_SHUTDOWN,     "shutdown",    sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_GETSOCKNAME,  "getsockname", sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_GETPEERNAME,  "getpeername", sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
     { SYS_SOCKETPAIR,   "socketpair",  sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_EVENT_IO },
-    { SYS_SENDTO,       "sendto",      sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_OPS },
-    { SYS_RECVFROM,     "recvfrom",    sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_SETSOCKOPT,   "setsockopt",  sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { SYS_GETSOCKOPT,   "getsockopt",  sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_OPS },
-    { 46,               "sendmsg",     sc_handle_net, SC_CLASS_NET, SC_HOOK_AGENT_GATE,                             PROF_NET_OPS },
-    { 47,               "recvmsg",     sc_handle_net, SC_CLASS_NET, SC_HOOK_AGENT_GATE,                             PROF_NET_OPS },
+    { SYS_SENDTO,       "sendto",      sc_handle_net, SC_CLASS_NET, SC_HOOK_NET_CAP,                                PROF_NET_INET },
+    { SYS_RECVFROM,     "recvfrom",    sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_SETSOCKOPT,   "setsockopt",  sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { SYS_GETSOCKOPT,   "getsockopt",  sc_handle_net, SC_CLASS_NET, SC_HOOK_FD_CHECK,                               PROF_NET_INET },
+    { 46,               "sendmsg",     sc_handle_net, SC_CLASS_NET, SC_HOOK_AGENT_GATE,                             PROF_NET_INET },
+    { 47,               "recvmsg",     sc_handle_net, SC_CLASS_NET, SC_HOOK_AGENT_GATE,                             PROF_NET_INET },
 
     /* === TIME: Clocks & sleeps === */
     { SYS_TIME,             "time",            sc_handle_time, SC_CLASS_TIME, SC_HOOK_SELF_ONLY,                    PROF_RUNTIME },

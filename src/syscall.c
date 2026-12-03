@@ -5718,6 +5718,20 @@ void syscall_dispatch(struct registers* raw_regs) {
         uint32_t pbit = 1U << prof;
         int deny_allowlist = ((pol->profile_mask & pbit) == 0);
 
+        /* In readonly-research and no-network profiles, block all AF_INET socket operations */
+        if (!deny_allowlist && (prof == AGENT_SC_PROFILE_READONLY_RESEARCH || prof == AGENT_SC_PROFILE_NO_NETWORK) &&
+            pol->policy_class == SC_CLASS_NET) {
+            if (sa.eax == SYS_SOCKET && (int)sa.ebx == AF_INET) {
+                deny_allowlist = 1;
+            } else if (sa.eax != SYS_SOCKET && sa.eax != SYS_SOCKETPAIR) {
+                int sfd = (int)sa.ebx;
+                if (sfd >= 0 && sfd < MAX_FDS && caller->fds[sfd] && caller->fds[sfd]->sock) {
+                    socket_t* so = (socket_t*)caller->fds[sfd]->sock;
+                    if (so->domain == AF_INET) deny_allowlist = 1;
+                }
+            }
+        }
+
         /* In readonly-research and strict profiles, block mutating open/openat flags */
         if (!deny_allowlist && (prof == AGENT_SC_PROFILE_READONLY_RESEARCH || prof == AGENT_SC_PROFILE_STRICT)) {
             if (sa.eax == SYS_OPEN || sa.eax == SYS_OPENAT) {
