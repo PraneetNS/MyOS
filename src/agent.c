@@ -845,7 +845,8 @@ int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
     int pos = 0;
 
     uint32_t start_idx = (s_audit_head + MAX_AUDIT_ENTRIES - s_audit_count) % MAX_AUDIT_ENTRIES;
-    for (uint32_t k = 0; k < s_audit_count; k++) {
+    uint32_t first_k = (s_audit_count > 260U) ? (s_audit_count - 260U) : 0U;
+    for (uint32_t k = first_k; k < s_audit_count; k++) {
         uint32_t idx = (start_idx + k) % MAX_AUDIT_ENTRIES;
         audit_entry_t* e = &s_audit_entries[idx];
 
