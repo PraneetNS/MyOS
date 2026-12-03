@@ -16,7 +16,11 @@ typedef enum {
     OPEN_FILE_VNODE,
     OPEN_FILE_CONSOLE,
     OPEN_FILE_PIPE,
-    OPEN_FILE_SOCKET
+    OPEN_FILE_SOCKET,
+    OPEN_FILE_EPOLL,
+    OPEN_FILE_EVENTFD,
+    OPEN_FILE_TIMERFD,
+    OPEN_FILE_SIGNALFD
 } open_file_type_t;
 
 /* Open flags */
@@ -169,13 +173,16 @@ typedef struct open_file {
     vnode_t* vnode;
     void* pipe;               /* pipe_t* when type == OPEN_FILE_PIPE */
     void* sock;               /* socket_t* when type == OPEN_FILE_SOCKET */
+    void* priv;               /* epoll/eventfd/timerfd/signalfd object pointer */
     uint32_t offset;
     int flags;
     int refcount;
-    char path[256];           /* Canonical path for dirfd / procfs */
+    int owner_agent_id;       /* Agent charged for this open_file (0 if unconfined) */
+    char path[256];           /* Canonical path for dirfd / procfs / mmap CAP_EXEC */
 } open_file_t;
 
 int vfs_get_active_open_files(void);
+int vfs_get_active_vnodes(void);
 
 void vfs_init(void);
 int vfs_mount(const char* path, vnode_t* root_vnode);

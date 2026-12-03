@@ -8,7 +8,7 @@
 
 #define MAX_PROCESSES 128
 #define PROC_KERNEL_STACK_SIZE 65536
-#define MAX_FDS 32               /* 32 fds per process; 0=stdin, 1=stdout, 2=stderr reserved */
+#define MAX_FDS 128              /* 128 fds per process; 0=stdin, 1=stdout, 2=stderr reserved */
 
 /* Canonical 64-bit Address Layout:
    ELF text starts at 0x0000000000400000 (4MB)
@@ -103,6 +103,9 @@ typedef struct thread_group {
     int agent_id;
     uint32_t cpu_ticks_total;           /* Aggregated CPU ticks */
     uint32_t umask_val;
+    uint32_t rlim_nofile_cur;           /* Soft RLIMIT_NOFILE */
+    uint32_t rlim_nofile_max;           /* Hard RLIMIT_NOFILE */
+    int signalfd_wait;                  /* Wait channel for signalfd waiters in this group */
     char name[32];
     char exe_path[256];
     void* ctty;
@@ -138,6 +141,8 @@ typedef struct process {
 
     sigset_t sig_pending;       /* Per-thread pending signals mask */
     sigset_t sig_blocked;       /* Per-thread blocked signals mask */
+    sigset_t saved_sigmask;     /* Saved sigmask for epoll_pwait/ppoll/pselect6 */
+    int      has_saved_sigmask; /* 1 if saved_sigmask must be restored on syscall exit */
     stack_t  sigaltstack;       /* Per-thread alternate signal stack */
     struct sigaction* sig_actions; /* Points to group->sig_actions */
     uint32_t alarm_ticks;       /* Remaining ticks until SIGALRM */
@@ -174,9 +179,10 @@ typedef struct process {
     /* FPU / SSE state area (512 bytes + 64 bytes alignment pad) */
     uint8_t fpu_buffer[512 + 64];
 
-#define MAX_POLL_CHANNELS 64
+#define MAX_POLL_CHANNELS 128
     void* poll_channels[MAX_POLL_CHANNELS];
     int   num_poll_channels;
+    open_file_t* active_wait_of; /* open_file held across blocking epoll_wait (cleaned on force-exit) */
     int   current_op_flags;     /* Per-process active VFS operation flags */
     void* ctty;                 /* Controlling terminal (tty_t*) */
     int   agent_id;             /* Bound agent ID (0 if unconfined) */

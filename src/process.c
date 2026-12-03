@@ -19,12 +19,14 @@
 #include "kstack.h"
 #include "uaccess.h"
 #include "futex.h"
+#include "console.h"
 
 int respawn_shell_needed = 0;
 
 void kernel_idle_task(void) {
     for (;;) {
         agent_killswitch_check_deferred();
+        console_flush_deferred(0);
         while (serial_received()) {
             char c = serial_read();
             keyboard_handle_char(c);
@@ -36,10 +38,10 @@ void kernel_idle_task(void) {
             if (old_sh) {
                 process_destroy(old_sh);
             }
-            kprintf("[init] shell exited, respawning sh.elf...\n");
+            serial_printf("[init] shell exited, respawning sh.elf...\n");
             process_t* sh = process_spawn_by_name("sh.elf", 0);
             if (sh) {
-                kprintf("[init] respawned sh.elf (PID %d)\n", sh->pid);
+                serial_printf("[init] respawned sh.elf (PID %d)\n", sh->pid);
             }
         }
         scheduler_yield();
@@ -289,12 +291,14 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
         if (table[i].state == PROC_UNUSED) { slot = i; break; }
     }
     if (slot < 0) {
-        kprintf("[proc] no free process slots (max %d)\n", MAX_PROCESSES);
+        serial_printf("[proc] no free process slots (max %d)\n", MAX_PROCESSES);
         return 0;
     }
 
     process_t* p = &table[slot];
     p->in_interrupt = 0;
+    p->active_wait_of = NULL;
+    p->num_poll_channels = 0;
     p->as = vmm_create_address_space();
     if (!p->as.pml4) return 0;
 
@@ -348,6 +352,9 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     tg->heap_mapped_up_to = tg->heap_end;
     tg->ppid = parent_pid;
     tg->agent_id = (parent_pid > 0 && process_find_by_pid(parent_pid)) ? process_find_by_pid(parent_pid)->agent_id : 0;
+    tg->rlim_nofile_cur = MAX_FDS;
+    tg->rlim_nofile_max = MAX_FDS;
+    tg->signalfd_wait = 0;
 
     p->group = tg;
     p->pid = tg->tgid;
@@ -388,6 +395,8 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->heap_end = tg->heap_end;
     p->heap_mapped_up_to = tg->heap_mapped_up_to;
     p->current_op_flags = 0;
+    p->active_wait_of = NULL;
+    p->num_poll_channels = 0;
     p->agent_id = tg->agent_id;
     if (p->agent_id > 0) {
         agent_t* ag = agent_get_by_id(p->agent_id);
@@ -420,8 +429,15 @@ void process_destroy(process_t* p) {
         p->agent_id = 0;
     }
     timer_sleep_dequeue(p);
+    futex_remove_waiters_for_task(p);
+    if (p->active_wait_of) {
+        open_file_t* wof = p->active_wait_of;
+        p->active_wait_of = NULL;
+        open_file_unref(wof);
+    }
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->num_poll_channels = 0;
 
     if (p->group) {
         if (p->tid == p->pid) {
@@ -473,13 +489,15 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
         if (table[i].state == PROC_UNUSED) { slot = i; break; }
     }
     if (slot < 0) {
-        terminal_writestring("[proc] fork: no free process slots\n");
+        serial_printf("[proc] fork: no free process slots\n");
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
         return 0;
     }
 
     process_t* p = &table[slot];
     p->in_interrupt = 0;
+    p->active_wait_of = NULL;
+    p->num_poll_channels = 0;
     p->as = vmm_create_address_space();
     if (!p->as.pml4) {
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
@@ -487,7 +505,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     }
 
     if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
-        terminal_writestring("[proc] fork: failed to clone address space (out of memory?)\n");
+        serial_printf("[proc] fork: failed to clone address space (out of memory?)\n");
         vmm_destroy_address_space(&p->as);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
         return 0;
@@ -530,6 +548,9 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     tg->pgid = parent->pgid;
     tg->sid = parent->sid;
     tg->agent_id = parent->agent_id;
+    tg->rlim_nofile_cur = (parent->group && parent->group->rlim_nofile_cur > 0) ? parent->group->rlim_nofile_cur : MAX_FDS;
+    tg->rlim_nofile_max = (parent->group && parent->group->rlim_nofile_max > 0) ? parent->group->rlim_nofile_max : MAX_FDS;
+    tg->signalfd_wait = 0;
 
     p->group = tg;
     p->pid = tg->tgid;
@@ -566,6 +587,8 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     p->heap_end = parent->heap_end;
     p->heap_mapped_up_to = parent->heap_mapped_up_to;
     p->current_op_flags = 0;
+    p->active_wait_of = NULL;
+    p->num_poll_channels = 0;
     p->agent_id = parent->agent_id;
     p->ctty = parent->ctty;
 
@@ -662,6 +685,8 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
 
     process_t* p = &table[slot];
     p->in_interrupt = 0;
+    p->active_wait_of = NULL;
+    p->num_poll_channels = 0;
 
     if (clone_flags & CLONE_THREAD) {
         p->group = parent->group;
@@ -695,6 +720,9 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         tg->pgid = parent->pgid;
         tg->sid = parent->sid;
         tg->agent_id = parent->agent_id;
+        tg->rlim_nofile_cur = (parent->group && parent->group->rlim_nofile_cur > 0) ? parent->group->rlim_nofile_cur : MAX_FDS;
+        tg->rlim_nofile_max = (parent->group && parent->group->rlim_nofile_max > 0) ? parent->group->rlim_nofile_max : MAX_FDS;
+        tg->signalfd_wait = 0;
         p->pid = tg->tgid;
         p->tid = tg->tgid;
         p->ppid = tg->ppid;

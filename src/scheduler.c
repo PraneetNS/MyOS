@@ -12,6 +12,7 @@
 #include "signal.h"
 #include "agent.h"
 #include "futex.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "vma.h"
 #include "io.h"
@@ -241,7 +242,7 @@ void scheduler_exit_current(int exit_status) {
                           "[EXEC_BREAKDOWN] Process: %s (PID %d)\n"
                           "  Binary size       : %lu bytes\n"
                           "  1. Path lookup    : %lu cycles\n"
-                          "  2. File read      : %lu cycles (ATA PIO / bcache: %lu hits, %lu misses)\n"
+                          "  2. File read      : %lu cycles (%s / bcache: %lu hits, %lu misses)\n"
                           "  3. ELF mapping    : %lu cycles\n"
                           "  4. Page faults    : %lu faults, %lu cycles (bcache: %lu hits, %lu misses)\n"
                           "  Total Execve Cost : %lu cycles\n"
@@ -249,6 +250,7 @@ void scheduler_exit_current(int exit_status) {
                           p->name, p->pid, (unsigned long)p->exec_read_bytes,
                           (unsigned long)p->exec_lookup_cycles,
                           (unsigned long)p->exec_read_cycles,
+                          blkdev_name(),
                           (unsigned long)p->exec_bcache_hits,
                           (unsigned long)p->exec_bcache_misses,
                           (unsigned long)p->exec_map_cycles,
@@ -267,11 +269,20 @@ void scheduler_exit_current(int exit_status) {
             }
         }
 
-        /* If there are any other threads in this group, mark them zombie */
+        /* If there are any other threads in this group, mark them zombie and clean wait state */
         if (p->group) {
             for (int i = 0; i < MAX_PROCESSES; i++) {
                 process_t* other = process_table_entry(i);
                 if (other && other != p && other->group == p->group && other->state != PROC_UNUSED) {
+                    timer_sleep_dequeue(other);
+                    futex_remove_waiters_for_task(other);
+                    if (other->active_wait_of) {
+                        open_file_t* wof = other->active_wait_of;
+                        other->active_wait_of = NULL;
+                        open_file_unref(wof);
+                    }
+                    other->num_poll_channels = 0;
+                    other->wait_channel = 0;
                     other->exit_code = exit_status;
                     other->state = PROC_ZOMBIE;
                     if (other->agent_id > 0) {

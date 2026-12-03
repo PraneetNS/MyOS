@@ -30,6 +30,7 @@
 #include "fb.h"
 #include "tmpfs.h"
 #include "socket.h"
+#include "epoll.h"
 #include "pty.h"
 #include "io.h"
 #include "signal.h"
@@ -328,6 +329,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     socket_init();
     kprintf("[ok] Socket (IPC) initialized\n");
 
+    epoll_subsystem_init();
     kprintf("[ok] Epoll/eventfd/timerfd/signalfd/flock initialized\n");
 
     pty_init();

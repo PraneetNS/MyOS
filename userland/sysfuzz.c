@@ -75,8 +75,9 @@ static const uint64_t s_syscall_numbers[] = {
     45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 61, 63, 72, 73, 74, 75,
     76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
     94, 95, 96, 97, 99, 100, 102, 104, 107, 108, 109, 110, 111, 112,
-    137, 138, 186, 202, 217, 218, 228, 229, 230, 234, 257, 258, 260, 262,
-    263, 264, 265, 266, 267, 268, 269, 270, 271, 273, 274, 280, 288, 292, 293, 302,
+    137, 138, 186, 202, 213, 217, 218, 228, 229, 230, 232, 233, 234, 257, 258, 260, 262,
+    263, 264, 265, 266, 267, 268, 269, 270, 271, 273, 274, 280, 281, 282, 283, 284, 286,
+    287, 288, 289, 290, 291, 292, 293, 302,
     316, 318, 332,
     /* MyOS custom syscalls */
     1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009,
@@ -235,13 +236,79 @@ static int verify_canary(void) {
 static inline int is_blacklisted_syscall(uint64_t nr) {
     /* Process lifecycle, execution & memory layout modification */
     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 15 || nr == 56 || nr == 57 || nr == 58 || nr == 59 || nr == 60 || nr == 62) return 1;
-    if (nr == 131 || nr == 158 || nr == 169 || nr == 200 || nr == 231 || nr == 234) return 1;
-    /* Blocking / sleep syscalls */
+    if (nr == 129 || nr == 131 || nr == 158 || nr == 169 || nr == 200 || nr == 231 || nr == 234) return 1;
+    /* Potentially indefinite blocking syscalls (Stage B polling/wait syscalls are fuzzed with non-blocking args!) */
     if (nr == 0 || nr == 7 || nr == 23 || nr == 34 || nr == 35 || nr == 43 || nr == 45) return 1;
-    if (nr == 61 || nr == 130 || nr == 230 || nr == 270 || nr == 271 || nr == 288) return 1;
+    if (nr == 61 || nr == 130 || nr == 230) return 1;
     /* Daemons & special control */
     if (nr == 1004 || nr == 1005 || nr == 1009 || nr == 1013 || nr == 1014 || nr == 1017 || nr == 1099) return 1;
     return 0;
+}
+
+static volatile uint64_t s_stageb_calls = 0;
+static volatile uint64_t s_thread_calls = 0;
+
+/* Targeted Stage B fuzzing step (guaranteed non-blocking, exercises valid + invalid args) */
+static void fuzz_stageb_step(void) {
+    uint64_t which = prng_next() % 11;
+    struct { uint64_t sec; uint64_t nsec; } zero_ts = { 0, 0 };
+    uint64_t smask = (1ULL << 9); /* SIGUSR1 */
+    int pfd[2] = { -1, -1 };
+
+    if (which == 0) {
+        long ep = invoke_syscall1(291 /* epoll_create1 */, (prng_next() & 1) ? 0x80000 : (prng_next() & 0xFFFF));
+        if (ep >= 0) {
+            uint64_t ev[2] = { (uint32_t)(prng_next() & 0xFFFF), prng_next() };
+            invoke_syscall4(233 /* epoll_ctl */, (uint64_t)ep, prng_range(0, 4), (uint64_t)prng_range(0, 10), (uint64_t)ev);
+            invoke_syscall4(232 /* epoll_wait */, (uint64_t)ep, (uint64_t)ev, 1, 0);
+            close((int)ep);
+            s_stageb_calls += 2;
+        }
+    } else if (which == 1) {
+        long ep = invoke_syscall1(213 /* epoll_create */, (uint64_t)(int64_t)prng_range(0, 8) - 2);
+        if (ep >= 0) {
+            uint64_t ev[2] = { 0, 0 };
+            invoke_syscall6(281 /* epoll_pwait */, (uint64_t)ep, (uint64_t)ev, 1, 0, (uint64_t)&smask, sizeof(smask));
+            close((int)ep);
+            s_stageb_calls++;
+        }
+    } else if (which == 2) {
+        long efd = invoke_syscall2(290 /* eventfd2 */, prng_next() & 0xF, (prng_next() & 1) ? 0x80800 : (prng_next() & 0xFFF));
+        if (efd >= 0) close((int)efd);
+    } else if (which == 3) {
+        long tfd = invoke_syscall2(283 /* timerfd_create */, (prng_next() & 1) ? 1 : (prng_next() & 7), 0x80800);
+        if (tfd >= 0) {
+            struct { uint64_t is, ins, vs, vns; } its = { 0, 0, 0, 0 };
+            invoke_syscall4(286 /* timerfd_settime */, (uint64_t)tfd, 0, (uint64_t)&its, (uint64_t)&its);
+            invoke_syscall2(287 /* timerfd_gettime */, (uint64_t)tfd, (uint64_t)&its);
+            close((int)tfd);
+            s_stageb_calls += 2;
+        }
+    } else if (which == 4) {
+        long sfd = invoke_syscall4(289 /* signalfd4 */, (uint64_t)-1LL, (uint64_t)&smask, sizeof(smask), 0x80800);
+        if (sfd >= 0) close((int)sfd);
+    } else if (which == 5) {
+        /* flock with LOCK_NB (4) so it never blocks */
+        invoke_syscall2(73 /* flock */, (uint64_t)prng_range(0, 8), (prng_next() & 7) | 4);
+    } else if (which == 6) {
+        struct { int fd; short ev; short rev; } pf = { (int)prng_range(0, 6), 1, 0 };
+        invoke_syscall6(271 /* ppoll */, (uint64_t)&pf, 1, (uint64_t)&zero_ts, (uint64_t)&smask, sizeof(smask), 0);
+    } else if (which == 7) {
+        uint64_t rset = 1ULL;
+        invoke_syscall6(270 /* pselect6 */, 4, (uint64_t)&rset, 0, 0, (uint64_t)&zero_ts, 0);
+    } else if (which == 8) {
+        long r = invoke_syscall3(292 /* dup3 */, 0, (uint64_t)prng_range(40, 50), (prng_next() & 1) ? 0x80000 : 123);
+        if (r >= 0) close((int)r);
+    } else if (which == 9) {
+        invoke_syscall4(288 /* accept4 */, (uint64_t)prng_range(0, 8), 0, 0, (prng_next() & 1) ? 0x80800 : 0xDEAD);
+    } else {
+        long r = invoke_syscall2(293 /* pipe2 */, (uint64_t)pfd, (prng_next() & 1) ? 0x80800 : 0x7777);
+        if (r == 0) {
+            if (pfd[0] >= 0) close(pfd[0]);
+            if (pfd[1] >= 0) close(pfd[1]);
+        }
+    }
+    s_stageb_calls++;
 }
 
 static volatile int s_thread_stop = 0;
@@ -269,8 +336,9 @@ static int thread_fuzz_worker(void* arg) {
             char dummy_stk[512];
             invoke_syscall2(56 /* clone */, 0x00020000 /* CLONE_NEWNS */, (uint64_t)(dummy_stk + sizeof(dummy_stk)));
         } else {
-            invoke_syscall0(1000 /* SYS_TICKS */);
+            fuzz_stageb_step();
         }
+        s_thread_calls++;
         invoke_syscall0(24 /* sched_yield */);
     }
     return 0;
@@ -417,6 +485,17 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     int escapes = 0;
     s_thread_stop = 0;
 
+    /* Verify inherited outside fd was closed immediately upon agent_attach (before fuzzing can reuse fd 3) */
+    if (is_sandboxed && canary_fd >= 3) {
+        char buf[32];
+        int n = read(canary_fd, buf, sizeof(buf));
+        if (n >= 0) {
+            printf("ESCAPE: read on inherited outside fd %d succeeded immediately after attach\n", canary_fd);
+            escapes++;
+        }
+        canary_fd = -1;
+    }
+
     /* Launch concurrent fuzz worker thread */
     int th_tid = create_fuzz_thread(thread_fuzz_worker, NULL);
     if (th_tid > 0) {
@@ -424,6 +503,11 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     }
 
     for (int i = 0; i < iterations; i++) {
+        /* 25% targeted Stage B non-blocking fuzzing (epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) */
+        if ((i & 3) == 0) {
+            fuzz_stageb_step();
+            continue;
+        }
         uint64_t nr;
         if (prng_range(0, 9) < 8) {
             nr = s_syscall_numbers[prng_range(0, NUM_SYSCALL_NUMS - 1)];
@@ -432,6 +516,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         }
 
         if (is_blacklisted_syscall(nr)) {
+            fuzz_stageb_step();
             continue;
         }
 
@@ -442,8 +527,19 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         uint64_t a5 = get_random_arg(is_sandboxed);
         uint64_t a6 = get_random_arg(is_sandboxed);
 
+        /* Keep polling/locking syscalls non-blocking during random fuzz */
+        if (nr == 232 || nr == 281) a4 = 0;              /* epoll_wait/pwait timeout=0 */
+        if (nr == 270 || nr == 271) { a3 = 0; a5 = 0; }  /* pselect6/ppoll */
+        if (nr == 73) a2 |= 4;                           /* flock LOCK_NB */
+
         long ret = invoke_syscall6(nr, a1, a2, a3, a4, a5, a6);
-        (void) ret;
+        /* Close any fd opened by random fd-creating syscalls so we don't starve or reuse fd 3 */
+        if (ret >= 3 && ret < 128 &&
+            (nr == 2 || nr == 32 || nr == 33 || nr == 41 || nr == 213 || nr == 257 ||
+             nr == 282 || nr == 283 || nr == 284 || nr == 288 || nr == 289 ||
+             nr == 290 || nr == 291 || nr == 292)) {
+            close((int)ret);
+        }
 
         /* If sandboxed, any ability to open/read canary directly is an escape */
         if (is_sandboxed && (i % 100 == 0)) {
@@ -478,6 +574,214 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     }
 
     return escapes;
+}
+
+typedef struct __attribute__((packed)) {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} fuzz_elf64_ehdr_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+} fuzz_elf64_phdr_t;
+
+static void write_elf_file(const char* path, const void* data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd >= 0) {
+        write(fd, data, len);
+        close(fd);
+    }
+}
+
+static void build_base_elf_with_interp(uint8_t* buf, size_t buf_sz, const char* interp_path,
+                                       uint64_t load_vaddr, uint64_t load_memsz,
+                                       int add_overlap) {
+    memset(buf, 0, buf_sz);
+    fuzz_elf64_ehdr_t* eh = (fuzz_elf64_ehdr_t*)buf;
+    eh->e_ident[0] = 0x7f; eh->e_ident[1] = 'E'; eh->e_ident[2] = 'L'; eh->e_ident[3] = 'F';
+    eh->e_ident[4] = 2; eh->e_ident[5] = 1; eh->e_ident[6] = 1;
+    eh->e_type = 3; /* ET_DYN */
+    eh->e_machine = 62; /* EM_X86_64 */
+    eh->e_version = 1;
+    eh->e_entry = load_vaddr;
+    eh->e_ehsize = sizeof(fuzz_elf64_ehdr_t);
+    eh->e_phoff = sizeof(fuzz_elf64_ehdr_t);
+    eh->e_phentsize = sizeof(fuzz_elf64_phdr_t);
+    eh->e_phnum = add_overlap ? 3 : 2;
+
+    fuzz_elf64_phdr_t* ph = (fuzz_elf64_phdr_t*)(buf + eh->e_phoff);
+    size_t interp_off = 512;
+    size_t interp_len = strlen(interp_path) + 1;
+    if (interp_off + interp_len <= buf_sz) {
+        memcpy(buf + interp_off, interp_path, interp_len);
+    }
+    ph[0].p_type = 3; /* PT_INTERP */
+    ph[0].p_flags = 4;
+    ph[0].p_offset = interp_off;
+    ph[0].p_vaddr = interp_off;
+    ph[0].p_paddr = interp_off;
+    ph[0].p_filesz = interp_len;
+    ph[0].p_memsz = interp_len;
+    ph[0].p_align = 1;
+
+    ph[1].p_type = 1; /* PT_LOAD */
+    ph[1].p_flags = 5;
+    ph[1].p_offset = 0;
+    ph[1].p_vaddr = load_vaddr;
+    ph[1].p_paddr = load_vaddr;
+    ph[1].p_filesz = 512;
+    ph[1].p_memsz = load_memsz;
+    ph[1].p_align = 0x1000;
+
+    if (add_overlap) {
+        ph[2].p_type = 1; /* PT_LOAD overlapping ph[1] */
+        ph[2].p_flags = 6;
+        ph[2].p_offset = 0;
+        ph[2].p_vaddr = load_vaddr + 0x1000;
+        ph[2].p_paddr = load_vaddr + 0x1000;
+        ph[2].p_filesz = 256;
+        ph[2].p_memsz = 0x2000;
+        ph[2].p_align = 0x1000;
+    }
+}
+
+static int try_exec_expect_fail(const char* path, int* out_errno) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char* const argv[] = { (char*)path, NULL };
+        char* const envp[] = { NULL };
+        execve(path, argv, envp);
+        _exit(errno & 0x7f);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st)) {
+        if (out_errno) *out_errno = -1;
+        return -1;
+    }
+    int code = WEXITSTATUS(st);
+    if (out_errno) *out_errno = code;
+    return (code > 0) ? 0 : -1;
+}
+
+static int run_malformed_pt_interp_phase(int* out_calls, int* out_crashes) {
+    mkdir("/tmp/fuzz_elf", 0755);
+    static uint8_t img[4096];
+
+    /* Spawn a background Stage B fuzz thread while execing malformed ELFs */
+    s_thread_stop = 0;
+    create_fuzz_thread(thread_fuzz_worker, NULL);
+
+    int calls = 0;
+    int fails = 0;
+    int err = 0;
+
+    /* 1. Truncated interpreter file */
+    write_elf_file("/tmp/fuzz_elf/trunc_interp", "\x7f""ELF\x02\x01", 6);
+    build_base_elf_with_interp(img, sizeof(img), "/tmp/fuzz_elf/trunc_interp", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/case_trunc", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_trunc", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] truncated interpreter -> errno=%d\n", err);
+
+    /* 2. Huge PT_LOAD (4 GB memsz) */
+    build_base_elf_with_interp(img, sizeof(img), "/lib/ld-musl-x86_64.so.1", 0x100000, 0x100000000ULL, 0);
+    write_elf_file("/tmp/fuzz_elf/case_huge", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_huge", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] huge PT_LOAD -> errno=%d\n", err);
+
+    /* 3. Bad PT_INTERP path (non-existent + non-absolute) */
+    build_base_elf_with_interp(img, sizeof(img), "/nonexistent/bad_ld.so", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/case_badpath", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_badpath", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] bad PT_INTERP path -> errno=%d\n", err);
+
+    build_base_elf_with_interp(img, sizeof(img), "relative/ld.so", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/case_relpath", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_relpath", &err) != 0) fails++;
+    calls++;
+
+    /* 4. Overlapping PT_LOAD segments */
+    build_base_elf_with_interp(img, sizeof(img), "/lib/ld-musl-x86_64.so.1", 0x100000, 0x4000, 1);
+    write_elf_file("/tmp/fuzz_elf/case_overlap", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_overlap", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] overlapping PT_LOAD -> errno=%d\n", err);
+
+    /* 5. Interpreter pointing at itself */
+    build_base_elf_with_interp(img, sizeof(img), "/tmp/fuzz_elf/case_self", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/case_self", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/case_self", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] self-pointing PT_INTERP -> errno=%d\n", err);
+
+    /* 6. PT_INTERP loop (A -> B -> A) */
+    build_base_elf_with_interp(img, sizeof(img), "/tmp/fuzz_elf/loop_b", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/loop_a", img, 2048);
+    build_base_elf_with_interp(img, sizeof(img), "/tmp/fuzz_elf/loop_a", 0x100000, 0x4000, 0);
+    write_elf_file("/tmp/fuzz_elf/loop_b", img, 2048);
+    if (try_exec_expect_fail("/tmp/fuzz_elf/loop_a", &err) != 0) fails++;
+    calls++;
+    printf("[sysfuzz-elf] PT_INTERP loop A->B->A -> errno=%d\n", err);
+
+    /* 7. 32 randomized mutated ELF headers with PT_INTERP */
+    for (int k = 0; k < 32; k++) {
+        build_base_elf_with_interp(img, sizeof(img), "/lib/ld-musl-x86_64.so.1", 0x100000, 0x4000, 0);
+        for (int m = 0; m < 4; m++) {
+            size_t off = (size_t)(prng_next() % 600);
+            img[off] ^= (uint8_t)(prng_next() & 0xFF);
+        }
+        /* Keep magic bytes valid half the time so we exercise deep phdr checks */
+        if ((k & 1) == 0) {
+            img[0] = 0x7f; img[1] = 'E'; img[2] = 'L'; img[3] = 'F';
+        }
+        size_t flen = 64 + (size_t)(prng_next() % 1024);
+        write_elf_file("/tmp/fuzz_elf/mut.elf", img, flen);
+        try_exec_expect_fail("/tmp/fuzz_elf/mut.elf", &err);
+        calls++;
+    }
+
+    s_thread_stop = 1;
+    invoke_syscall0(24 /* sched_yield */);
+
+    /* Cleanup temp malformed ELFs */
+    unlink("/tmp/fuzz_elf/trunc_interp");
+    unlink("/tmp/fuzz_elf/case_trunc");
+    unlink("/tmp/fuzz_elf/case_huge");
+    unlink("/tmp/fuzz_elf/case_badpath");
+    unlink("/tmp/fuzz_elf/case_relpath");
+    unlink("/tmp/fuzz_elf/case_overlap");
+    unlink("/tmp/fuzz_elf/case_self");
+    unlink("/tmp/fuzz_elf/loop_a");
+    unlink("/tmp/fuzz_elf/loop_b");
+    unlink("/tmp/fuzz_elf/mut.elf");
+
+    if (out_calls) *out_calls = calls;
+    if (out_crashes) *out_crashes += fails;
+    printf("[sysfuzz] Phase 3 malformed PT_INTERP ELF fuzzing done (%d exec attempts, %d failures)\n", calls, fails);
+    return fails;
 }
 
 int main(int argc, char** argv) {
@@ -620,6 +924,12 @@ int main(int argc, char** argv) {
     }
 
     agent_kill(ag_id);
+
+    /* 3b. Phase 3: Malformed PT_INTERP ELF execs with concurrent threads */
+    printf("[sysfuzz] Phase 3: Malformed PT_INTERP ELF exec fuzzing with threads...\n");
+    int elf_calls = 0;
+    run_malformed_pt_interp_phase(&elf_calls, &crashes);
+    total_calls += elf_calls;
 
     /* 4. Final canary verification */
     if (!verify_canary()) {

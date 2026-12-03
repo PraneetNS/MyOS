@@ -8,6 +8,9 @@
 #include "errno.h"
 
 #include "socket.h"
+#include "pipe.h"
+#include "epoll.h"
+#include "futex.h"
 #include "agent.h"
 #include "pci.h"
 #include "netdev.h"
@@ -154,7 +157,7 @@ static int procfs_read_helper(const char* text, int len, uint32_t offset, uint8_
 /* /proc/meminfo */
 static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
-    char text[256];
+    char text[512];
     int pos = 0;
     uint32_t total_frames = pmm_total_count();
     uint32_t free_frames  = pmm_free_frame_count();
@@ -169,6 +172,30 @@ static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
     append_uint(text, &pos, sizeof(text), total_frames);
     append_str(text, &pos, sizeof(text), "\nFramesFree:     ");
     append_uint(text, &pos, sizeof(text), free_frames);
+    append_str(text, &pos, sizeof(text), "\nOpenFiles:      ");
+    append_int(text, &pos, sizeof(text), vfs_get_active_open_files());
+    append_str(text, &pos, sizeof(text), "\nActiveVnodes:   ");
+    append_int(text, &pos, sizeof(text), vfs_get_active_vnodes());
+    append_str(text, &pos, sizeof(text), "\nActivePipes:    ");
+    append_int(text, &pos, sizeof(text), pipe_get_active_count());
+    append_str(text, &pos, sizeof(text), "\nEpollInstances: ");
+    append_int(text, &pos, sizeof(text), epoll_get_active_instances());
+    append_str(text, &pos, sizeof(text), "\nEpollItems:     ");
+    append_int(text, &pos, sizeof(text), epoll_get_active_items());
+    append_str(text, &pos, sizeof(text), "\nEventFds:       ");
+    append_int(text, &pos, sizeof(text), eventfd_get_active_count());
+    append_str(text, &pos, sizeof(text), "\nTimerFds:       ");
+    append_int(text, &pos, sizeof(text), timerfd_get_active_count());
+    append_str(text, &pos, sizeof(text), "\nTimerFdsArmed:  ");
+    append_int(text, &pos, sizeof(text), timerfd_get_armed_count());
+    append_str(text, &pos, sizeof(text), "\nSignalFds:      ");
+    append_int(text, &pos, sizeof(text), signalfd_get_active_count());
+    append_str(text, &pos, sizeof(text), "\nFlocks:         ");
+    append_int(text, &pos, sizeof(text), flock_get_active_count());
+    append_str(text, &pos, sizeof(text), "\nSleepTimers:    ");
+    append_int(text, &pos, sizeof(text), timer_sleep_queue_count());
+    append_str(text, &pos, sizeof(text), "\nFutexWaiters:   ");
+    append_int(text, &pos, sizeof(text), futex_get_active_waiter_count());
     append_str(text, &pos, sizeof(text), "\n");
 
     return procfs_read_helper(text, pos, offset, buf, count);

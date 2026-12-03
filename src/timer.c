@@ -5,32 +5,14 @@
 #include "process.h"
 #include "signal.h"
 #include "agent.h"
+#include "epoll.h"
 #include "console.h"
 
 static volatile uint32_t tick_count = 0;
 static volatile uint32_t idle_tick_count = 0;
 static process_t* sleep_queue_head = 0;
 
-void timer_sleep_enqueue(process_t* p, uint32_t deadline) {
-    if (!p) return;
-    p->sleep_deadline = deadline;
-    p->sleep_next = 0;
-
-    if (!sleep_queue_head || deadline < sleep_queue_head->sleep_deadline) {
-        p->sleep_next = sleep_queue_head;
-        sleep_queue_head = p;
-        return;
-    }
-
-    process_t* cur = sleep_queue_head;
-    while (cur->sleep_next && cur->sleep_next->sleep_deadline <= deadline) {
-        cur = cur->sleep_next;
-    }
-    p->sleep_next = cur->sleep_next;
-    cur->sleep_next = p;
-}
-
-void timer_sleep_dequeue(process_t* p) {
+static void timer_sleep_dequeue_unlocked(process_t* p) {
     if (!p || !sleep_queue_head) return;
 
     if (sleep_queue_head == p) {
@@ -51,6 +33,48 @@ void timer_sleep_dequeue(process_t* p) {
     }
 }
 
+void timer_sleep_enqueue(process_t* p, uint32_t deadline) {
+    if (!p) return;
+    uint64_t f = irq_save();
+    timer_sleep_dequeue_unlocked(p);
+    p->sleep_deadline = deadline;
+    p->sleep_next = 0;
+
+    if (!sleep_queue_head || (int32_t)(deadline - sleep_queue_head->sleep_deadline) < 0) {
+        p->sleep_next = sleep_queue_head;
+        sleep_queue_head = p;
+        irq_restore(f);
+        return;
+    }
+
+    process_t* cur = sleep_queue_head;
+    while (cur->sleep_next && (int32_t)(cur->sleep_next->sleep_deadline - deadline) <= 0) {
+        cur = cur->sleep_next;
+    }
+    p->sleep_next = cur->sleep_next;
+    cur->sleep_next = p;
+    irq_restore(f);
+}
+
+void timer_sleep_dequeue(process_t* p) {
+    if (!p) return;
+    uint64_t f = irq_save();
+    timer_sleep_dequeue_unlocked(p);
+    irq_restore(f);
+}
+
+int timer_sleep_queue_count(void) {
+    uint64_t f = irq_save();
+    int count = 0;
+    process_t* cur = sleep_queue_head;
+    while (cur && count < MAX_PROCESSES + 4) {
+        count++;
+        cur = cur->sleep_next;
+    }
+    irq_restore(f);
+    return count;
+}
+
 static void timer_callback(struct registers* regs) {
     (void) regs;
     tick_count++;
@@ -69,7 +93,8 @@ static void timer_callback(struct registers* regs) {
     }
 
     /* Process sorted sleep timer queue: wake tasks whose deadline has passed */
-    while (sleep_queue_head && tick_count >= sleep_queue_head->sleep_deadline) {
+    int woke_any = 0;
+    while (sleep_queue_head && (int32_t)(tick_count - sleep_queue_head->sleep_deadline) >= 0) {
         process_t* p = sleep_queue_head;
         sleep_queue_head = p->sleep_next;
         p->sleep_next = 0;
@@ -78,7 +103,15 @@ static void timer_callback(struct registers* regs) {
             p->state = PROC_READY;
             p->wait_channel = 0;
             p->num_poll_channels = 0;
+            woke_any = 1;
         }
+    }
+
+    /* Process armed timerfds */
+    timerfd_tick(tick_count);
+
+    if (woke_any) {
+        scheduler_request_preempt();
     }
 
     /* Process alarms */
@@ -91,7 +124,6 @@ static void timer_callback(struct registers* regs) {
         }
     }
 
-    console_flush_deferred(0);
     scheduler_tick(); /* no-op until scheduler_start() has been called */
 }
 

@@ -12,6 +12,7 @@
 #include "serial.h"
 #include "keyboard.h"
 #include "bcache.h"
+#include "blkdev.h"
 #include "io.h"
 #include "vfs.h"
 #include "errno.h"
@@ -33,6 +34,7 @@
 #include "random.h"
 #include "agent.h"
 #include "futex.h"
+#include "epoll.h"
 
 #include "../libmyos/include/myos_syscalls.h"
 
@@ -336,6 +338,22 @@ static int resolve_dirfd_base(process_t* me, int dirfd, const char* path, const 
     return 0;
 }
 
+static uint32_t proc_rlim_nofile(process_t* p) {
+    if (!p || !p->group || p->group->rlim_nofile_cur == 0) return MAX_FDS;
+    uint32_t lim = p->group->rlim_nofile_cur;
+    if (lim > MAX_FDS) lim = MAX_FDS;
+    return lim;
+}
+
+static int alloc_fd_slot_from(process_t* p, int min_fd) {
+    if (!p || min_fd < 0) return -EINVAL;
+    uint32_t lim = proc_rlim_nofile(p);
+    for (uint32_t i = (uint32_t)min_fd; i < lim; i++) {
+        if (!p->fds[i]) return (int)i;
+    }
+    return -EMFILE;
+}
+
 static int is_restricted_ld_env(const char* s) {
     if (!s) return 0;
     const char* p1 = "LD_PRELOAD=";
@@ -377,11 +395,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
     }
 
-    int slot = -1;
-    for (int i = 0; i < MAX_FDS; i++) {
-        if (!me->fds[i]) { slot = i; break; }
-    }
-    if (slot < 0) return -EMFILE;
+    int slot = alloc_fd_slot_from(me, 0);
+    if (slot < 0) return slot;
 
     vnode_t* vn = 0;
     char resolved_canon[PATH_MAX];
@@ -471,12 +486,19 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         vn = master_vn;
     }
 
+    if (me->agent_id > 0) {
+        int berr = agent_charge_open_fd(me->agent_id);
+        if (berr < 0) { vnode_unref(vn); return berr; }
+    }
+
     open_file_type_t of_type = (vn->type == VNODE_CONSOLE) ? OPEN_FILE_CONSOLE : OPEN_FILE_VNODE;
     open_file_t* of = open_file_alloc(of_type, vn, flags);
     vnode_unref(vn);
     if (!of) {
+        if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
         return -ENFILE;
     }
+    of->owner_agent_id = me->agent_id;
     if (flags & O_APPEND) {
         of->offset = vn->size;
     }
@@ -727,7 +749,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int status = (int) regs->ebx;
             process_t* me = scheduler_current();
             if (!me->group || me->group->num_threads <= 1 || me->tid == me->pid) {
-                kprintf("[ok] process exited (pid %d, status %d)\n", me->pid, status);
+                serial_printf("[ok] process exited (pid %d, status %d)\n", me->pid, status);
             }
             scheduler_exit_current(status); /* never returns */
             break;
@@ -740,7 +762,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 for (int i = 0; i < MAX_PROCESSES; i++) {
                     process_t* other = process_table_entry(i);
                     if (other && other != me && other->group == me->group && other->state != PROC_UNUSED && other->state != PROC_ZOMBIE) {
+                        timer_sleep_dequeue(other);
                         futex_handle_thread_exit(other);
+                        if (other->active_wait_of) {
+                            open_file_t* wof = other->active_wait_of;
+                            other->active_wait_of = NULL;
+                            open_file_unref(wof);
+                        }
+                        other->num_poll_channels = 0;
+                        other->wait_channel = 0;
                         if (other->clear_child_tid) {
                             int zero = 0;
                             if (copy_to_user(other->clear_child_tid, &zero, sizeof(int)) == 0) {
@@ -758,7 +788,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
                 me->group->num_threads = 1;
             }
-            kprintf("[ok] process exited (pid %d, status %d)\n", me->pid, status);
+            serial_printf("[ok] process exited (pid %d, status %d)\n", me->pid, status);
             scheduler_exit_current(status); /* never returns */
             break;
         }
@@ -861,6 +891,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_PIPE2: {
             int* user_fds = (int*) regs->ebx;
             int pipe_flags = (regs->eax == SYS_PIPE2) ? (int) regs->ecx : 0;
+            if (regs->eax == SYS_PIPE2 && (pipe_flags & ~(O_CLOEXEC | O_NONBLOCK | O_NONBLOCK_LINUX))) {
+                regs->eax = (uint32_t) -EINVAL;
+                break;
+            }
             int err = validate_user_buffer(user_fds, sizeof(int) * 2, 1);
             if (err != 0) {
                 regs->eax = (uint32_t) err;
@@ -868,22 +902,24 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             process_t* me = scheduler_current();
-            int fd0 = -1, fd1 = -1;
-            for (int i = 0; i < MAX_FDS; i++) {
-                if (!me->fds[i]) {
-                    if (fd0 < 0) fd0 = i;
-                    else if (fd1 < 0) { fd1 = i; break; }
-                }
-            }
-
+            int fd0 = alloc_fd_slot_from(me, 0);
+            int fd1 = (fd0 >= 0) ? alloc_fd_slot_from(me, fd0 + 1) : -1;
             if (fd0 < 0 || fd1 < 0) {
                 regs->eax = (uint32_t) -EMFILE;
                 break;
             }
 
+            if (me->agent_id > 0) {
+                int b0 = agent_charge_open_fd(me->agent_id);
+                if (b0 < 0) { regs->eax = (uint32_t) b0; break; }
+                int b1 = agent_charge_open_fd(me->agent_id);
+                if (b1 < 0) { agent_uncharge_open_fd(me->agent_id); regs->eax = (uint32_t) b1; break; }
+            }
+
             pipe_t* p = 0;
             err = pipe_create(&p);
             if (err != 0) {
+                if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) err;
                 break;
             }
@@ -894,6 +930,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (!of_read) {
                 pipe_close_end(p, O_RDONLY);
                 pipe_close_end(p, O_WRONLY);
+                if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) -ENFILE;
                 break;
             }
@@ -904,12 +941,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 open_file_unref(of_read);
                 pipe_close_end(p, O_RDONLY);
                 pipe_close_end(p, O_WRONLY);
+                if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) -ENFILE;
                 break;
             }
 
             of_read->pipe = p;
             of_write->pipe = p;
+            of_read->owner_agent_id = me->agent_id;
+            of_write->owner_agent_id = me->agent_id;
 
             uint8_t cloexec = (pipe_flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
             me->fds[fd0] = of_read;
@@ -993,7 +1033,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            /* Copy arguments from user space before tearing down address space */
+            /* Copy arguments from user space into flat string pool before tearing down address space */
             int argc = 0;
             if (uargv) {
                 int bad = 0;
@@ -1024,12 +1064,20 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 if (bad) {
                     vnode_unref(vn);
                     kfree(ep);
-                    regs->eax = (uint32_t) bad;
+                    regs->eax = (uint64_t) bad;
                     break;
                 }
             }
             if (argc == 0) {
-                ep->kargv[0] = ep->kname;
+                char* dst = ep->pool + ep->pool_pos;
+                uint32_t j = 0;
+                while (ep->kname[j] && ep->pool_pos + j + 1 < EXEC_POOL_SIZE) {
+                    dst[j] = ep->kname[j];
+                    j++;
+                }
+                dst[j] = '\0';
+                ep->kargv[0] = dst;
+                ep->pool_pos += j + 1;
                 argc = 1;
             }
             ep->kargv[argc] = 0;
@@ -1079,7 +1127,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 if (bad) {
                     vnode_unref(vn);
                     kfree(ep);
-                    regs->eax = (uint32_t) bad;
+                    regs->eax = (uint64_t) bad;
                     break;
                 }
                 ep->kenvp[envc] = 0;
@@ -1098,7 +1146,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
-            uint32_t alloc_size = ((vn->size + 511) / 512) * 512;
+            /* Read only ELF headers/phdrs/PT_INTERP (16KB window; segments are demand-paged!) */
+            uint32_t hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+            uint32_t alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
             uint8_t* buf = (uint8_t*) kmalloc(alloc_size);
             if (!buf) {
                 vnode_unref(vn);
@@ -1111,7 +1161,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             bcache_get_stats(&bc_hits_before, &bc_miss_before);
             uint64_t t_read_start = rdtsc_cycles();
 
-            int n = vn->ops->read(vn, 0, buf, vn->size);
+            int n = vn->ops->read(vn, 0, buf, hdr_read_sz);
 
             uint64_t t_read_cycles = rdtsc_cycles() - t_read_start;
             uint64_t bc_hits_after = 0, bc_miss_after = 0;
@@ -1161,17 +1211,20 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                         ep->kargv[a] = ep->kargv[a - 1];
                     }
                     ep->kargv[1] = ep->kname;
-                    char* dst = ep->pool + ep->pool_pos;
-                    uint32_t avail = (ep->pool_pos < EXEC_POOL_SIZE) ? (EXEC_POOL_SIZE - ep->pool_pos) : 0;
-                    int c = 0;
-                    while (interp[c] && (uint32_t)(c + 1) < avail) { dst[c] = interp[c]; c++; }
-                    dst[c] = '\0';
-                    ep->pool_pos += (uint32_t)(c + 1);
-                    ep->kargv[0] = dst;
+                    char* idst = ep->pool + ep->pool_pos;
+                    uint32_t ilen = 0;
+                    while (interp[ilen] && ep->pool_pos + ilen + 1 < EXEC_POOL_SIZE) {
+                        idst[ilen] = interp[ilen];
+                        ilen++;
+                    }
+                    idst[ilen] = '\0';
+                    ep->pool_pos += ilen + 1;
+                    ep->kargv[0] = idst;
                     argc++;
                     ep->kargv[argc] = 0;
                 }
-                alloc_size = ((vn->size + 511) / 512) * 512;
+                hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+                alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
                 buf = (uint8_t*) kmalloc(alloc_size);
                 if (!buf) {
                     vnode_unref(vn);
@@ -1179,7 +1232,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOMEM;
                     break;
                 }
-                n = vn->ops->read(vn, 0, buf, vn->size);
+                n = vn->ops->read(vn, 0, buf, hdr_read_sz);
                 if (n <= 0) {
                     vnode_unref(vn);
                     kfree(buf);
@@ -1189,11 +1242,120 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
+            /* Inspect ELF64 header/segments and check for PT_INTERP dynamic linker */
+            char interp_path[256];
+            interp_path[0] = '\0';
+            int inspect_res = elf_inspect_image(buf, (uint64_t)n, (uint64_t)vn->size, 1, interp_path, sizeof(interp_path));
+            if (inspect_res < 0) {
+                vnode_unref(vn);
+                kfree(buf);
+                kfree(ep);
+                regs->eax = (uint32_t) -ENOEXEC;
+                break;
+            }
+
+            vnode_t* interp_vn = NULL;
+            uint8_t* interp_buf = NULL;
+            uint32_t interp_size = 0;
+            char interp_canon[PATH_MAX];
+            interp_canon[0] = '\0';
+
+            if (inspect_res == 1) {
+                if (vfs_resolve_path_ex(interp_path, "/", &interp_vn, 1, interp_canon, sizeof(interp_canon)) != 0 || !interp_vn) {
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOENT;
+                    break;
+                }
+                if (interp_vn == vn) {
+                    /* Interpreter pointing at itself -> reject */
+                    vnode_unref(interp_vn);
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOEXEC;
+                    break;
+                }
+#ifndef MYOS_MUTATE_PT_INTERP
+                if (me->agent_id > 0) {
+                    const char* ip_check = interp_canon[0] ? interp_canon : interp_path;
+                    int aerr = agent_check_access(me, CAP_EXEC, ip_check, "exec_pt_interp");
+                    if (aerr < 0) {
+                        vnode_unref(interp_vn);
+                        vnode_unref(vn);
+                        kfree(buf);
+                        kfree(ep);
+                        regs->eax = (uint32_t) aerr;
+                        break;
+                    }
+                    aerr = agent_check_access(me, CAP_FS_READ, ip_check, "read_pt_interp");
+                    if (aerr < 0) {
+                        vnode_unref(interp_vn);
+                        vnode_unref(vn);
+                        kfree(buf);
+                        kfree(ep);
+                        regs->eax = (uint32_t) aerr;
+                        break;
+                    }
+                }
+#endif
+                if (interp_vn->size == 0 || !interp_vn->ops || !interp_vn->ops->read) {
+                    vnode_unref(interp_vn);
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOEXEC;
+                    break;
+                }
+                uint32_t ihdr_sz = (interp_vn->size > 16384U) ? 16384U : interp_vn->size;
+                uint32_t ialloc = ((ihdr_sz + 511U) / 512U) * 512U;
+                interp_buf = (uint8_t*) kmalloc(ialloc);
+                if (!interp_buf) {
+                    vnode_unref(interp_vn);
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOMEM;
+                    break;
+                }
+                uint64_t ibh0 = 0, ibm0 = 0, ibh1 = 0, ibm1 = 0;
+                bcache_get_stats(&ibh0, &ibm0);
+                uint64_t tir0 = rdtsc_cycles();
+                int in_n = interp_vn->ops->read(interp_vn, 0, interp_buf, ihdr_sz);
+                t_read_cycles += (rdtsc_cycles() - tir0);
+                bcache_get_stats(&ibh1, &ibm1);
+                bc_hits += (ibh1 - ibh0);
+                bc_misses += (ibm1 - ibm0);
+                if (in_n <= 0) {
+                    kfree(interp_buf);
+                    vnode_unref(interp_vn);
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -EIO;
+                    break;
+                }
+                interp_size = (uint32_t) in_n;
+                /* Interpreter must itself be a valid static/PIE ELF64 with NO PT_INTERP */
+                if (elf_inspect_image(interp_buf, interp_size, (uint64_t)interp_vn->size, 0, NULL, 0) != 0) {
+                    kfree(interp_buf);
+                    vnode_unref(interp_vn);
+                    vnode_unref(vn);
+                    kfree(buf);
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOEXEC;
+                    break;
+                }
+            }
+
             uint64_t t_map_start = rdtsc_cycles();
             uint64_t t0 = t_map_start;
             address_space_t new_as = vmm_create_address_space();
             uint64_t t_pml4 = rdtsc_cycles() - t0;
             if (!new_as.pml4) {
+                if (interp_buf) kfree(interp_buf);
+                if (interp_vn) vnode_unref(interp_vn);
                 vnode_unref(vn);
                 kfree(buf);
                 kfree(ep);
@@ -1215,7 +1377,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
             uint64_t t2 = rdtsc_cycles();
-            if (elf_load_into(buf, (uint32_t) n, vn, me, &new_as, argc, ep->kargv, envc, ep->kenvp, &entry, &stack_top, &new_vmas) != 0) {
+            const char* main_canon_path = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
+            const char* ip_final = interp_canon[0] ? interp_canon : interp_path;
+            uint32_t main_full_size = vn->size;
+            if (elf_load_into_ex(buf, (uint32_t) n, (uint64_t)vn->size, vn, main_canon_path,
+                                 interp_buf, interp_size, interp_vn ? (uint64_t)interp_vn->size : 0,
+                                 interp_vn, interp_vn ? ip_final : NULL,
+                                 me, &new_as, argc, ep->kargv, envc, ep->kenvp, &entry, &stack_top, &new_vmas) != 0) {
+                if (interp_buf) kfree(interp_buf);
+                if (interp_vn) vnode_unref(interp_vn);
                 vnode_unref(vn);
                 kfree(buf);
                 vmm_destroy_address_space(&new_as);
@@ -1227,12 +1397,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             uint64_t t_map_cycles = rdtsc_cycles() - t_map_start;
             serial_printf("[ELF_PROFILE] %s: pml4=%lu, aslr=%lu, elf_load=%lu (total=%lu)\n",
                           ep->kname, (unsigned long)t_pml4, (unsigned long)t_aslr, (unsigned long)t_elf, (unsigned long)t_map_cycles);
+            if (interp_buf) kfree(interp_buf);
+            if (interp_vn) vnode_unref(interp_vn);
             vnode_unref(vn);
             kfree(buf);
 
             me->exec_lookup_cycles = t_lookup_cycles;
             me->exec_read_cycles   = t_read_cycles;
-            me->exec_read_bytes    = (uint64_t)n;
+            me->exec_read_bytes    = (uint64_t)main_full_size;
             me->exec_bcache_hits   = bc_hits;
             me->exec_bcache_misses = bc_misses;
             me->exec_map_cycles    = t_map_cycles;
@@ -1304,20 +1476,6 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int exi = 0;
             while (ex_src[exi] && exi < 255) { me->exe_path[exi] = ex_src[exi]; exi++; }
             me->exe_path[exi] = '\0';
-
-            int is_musl = 0;
-            for (int k = 0; ep->kname[k]; k++) {
-                if (ep->kname[k] == 'm' && ep->kname[k+1] == 'u' && ep->kname[k+2] == 's' && ep->kname[k+3] == 'l') {
-                    is_musl = 1;
-                    break;
-                }
-            }
-            if (is_musl) {
-                uint64_t target = 0xffff800000395af0ULL;
-                asm volatile ("mov %0, %%dr0" : : "r"(target));
-                asm volatile ("mov %0, %%dr7" : : "r"(0x000D0001ULL));
-                serial_printf("[watchpoint] armed DR0 on %p for musltest\n", (void*)target);
-            }
 
             const char* base = ep->kname;
             for (int k = 0; ep->kname[k]; k++) {
@@ -2159,9 +2317,11 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
-            if ((regs->eax == 90 || regs->eax == 268) && tmpfs_is_tmpfs_vnode(vn)) {
-                uint32_t mode_arg = (regs->eax == 90) ? (uint32_t) regs->ecx : (uint32_t) regs->edx;
-                tmpfs_chmod_vnode(vn, mode_arg);
+            if (regs->eax == SYS_CHMOD || regs->eax == SYS_FCHMODAT) {
+                uint32_t mode = (uint32_t) (regs->eax == SYS_FCHMODAT ? regs->edx : regs->ecx);
+                if (tmpfs_is_tmpfs_vnode(vn)) {
+                    tmpfs_chmod_vnode(vn, mode);
+                }
             }
             vnode_unref(vn);
             regs->eax = 0;
@@ -2176,12 +2336,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
+            open_file_t* of = me->fds[fd];
             if (me->agent_id > 0) {
-                open_file_t* of = me->fds[fd];
                 if (of->type == OPEN_FILE_VNODE && of->path[0]) {
                     int aerr = agent_check_access(me, CAP_FS_WRITE, of->path, "fchmod_fchown");
                     if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
                 }
+            }
+            if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && tmpfs_is_tmpfs_vnode(of->vnode)) {
+                tmpfs_chmod_vnode(of->vnode, (uint32_t) regs->ecx);
             }
             regs->eax = 0;
             break;
@@ -2287,15 +2450,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
-            int new_fd = -1;
-            for (int i = 0; i < MAX_FDS; i++) {
-                if (!me->fds[i]) {
-                    new_fd = i;
-                    break;
-                }
-            }
+            int new_fd = alloc_fd_slot_from(me, 0);
             if (new_fd < 0) {
-                regs->eax = (uint32_t) -EMFILE;
+                regs->eax = (uint32_t) new_fd;
                 break;
             }
             me->fds[new_fd] = me->fds[fd];
@@ -2310,12 +2467,17 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int oldfd = (int) regs->ebx;
             int newfd = (int) regs->ecx;
             int dflags = (regs->eax == SYS_DUP3) ? (int) regs->edx : 0;
+            if (regs->eax == SYS_DUP3 && (dflags & ~O_CLOEXEC)) {
+                regs->eax = (uint32_t) -EINVAL;
+                break;
+            }
             process_t* me = scheduler_current();
             if (oldfd < 0 || oldfd >= MAX_FDS || !me->fds[oldfd]) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
-            if (newfd < 0 || newfd >= MAX_FDS) {
+            uint32_t rlim = proc_rlim_nofile(me);
+            if (newfd < 0 || (uint32_t)newfd >= rlim) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
@@ -2357,19 +2519,13 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 me->fds[fd]->flags = (me->fds[fd]->flags & ~allowed) | (arg & allowed);
                 regs->eax = 0;
             } else if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
-                if (arg < 0 || arg >= MAX_FDS) {
+                if (arg < 0 || (uint32_t)arg >= proc_rlim_nofile(me)) {
                     regs->eax = (uint32_t) -EINVAL;
                     break;
                 }
-                int new_fd = -1;
-                for (int i = arg; i < MAX_FDS; i++) {
-                    if (!me->fds[i]) {
-                        new_fd = i;
-                        break;
-                    }
-                }
+                int new_fd = alloc_fd_slot_from(me, arg);
                 if (new_fd < 0) {
-                    regs->eax = (uint32_t) -EMFILE;
+                    regs->eax = (uint32_t) new_fd;
                 } else {
                     me->fds[new_fd] = me->fds[fd];
                     me->fd_flags[new_fd] = (cmd == F_DUPFD_CLOEXEC) ? FD_CLOEXEC : 0;
@@ -2788,7 +2944,13 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int resource;
             const struct linux_rlimit64* new_rlim = NULL;
             struct linux_rlimit64* old_rlim = NULL;
+            process_t* me = scheduler_current();
             if (regs->eax == SYS_PRLIMIT64) {
+                int pid = (int) regs->ebx;
+                if (pid != 0 && me && pid != me->pid) {
+                    regs->eax = (uint64_t) -EPERM;
+                    break;
+                }
                 resource = (int) regs->ecx;
                 new_rlim = (const struct linux_rlimit64*) regs->edx;
                 old_rlim = (struct linux_rlimit64*) regs->esi;
@@ -2799,9 +2961,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 resource = (int) regs->ebx;
                 new_rlim = (const struct linux_rlimit64*) regs->ecx;
             }
+            struct linux_rlimit64 kn;
             if (new_rlim) {
                 int err = validate_user_buffer(new_rlim, sizeof(struct linux_rlimit64), 0);
                 if (err != 0) { regs->eax = (uint64_t) err; break; }
+                copy_from_user(&kn, new_rlim, sizeof(kn));
+                if (kn.rlim_cur > kn.rlim_max) {
+                    regs->eax = (uint64_t) -EINVAL;
+                    break;
+                }
             }
             if (old_rlim) {
                 int err = validate_user_buffer(old_rlim, sizeof(struct linux_rlimit64), 1);
@@ -2811,13 +2979,24 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     kr.rlim_cur = USER_STACK_MAX_GROWTH;
                     kr.rlim_max = USER_STACK_MAX_GROWTH;
                 } else if (resource == 7) { /* RLIMIT_NOFILE */
-                    kr.rlim_cur = MAX_FDS;
-                    kr.rlim_max = MAX_FDS;
+                    kr.rlim_cur = (me && me->group && me->group->rlim_nofile_cur) ? me->group->rlim_nofile_cur : MAX_FDS;
+                    kr.rlim_max = (me && me->group && me->group->rlim_nofile_max) ? me->group->rlim_nofile_max : MAX_FDS;
                 } else {
                     kr.rlim_cur = ~0ULL;
                     kr.rlim_max = ~0ULL;
                 }
                 copy_to_user(old_rlim, &kr, sizeof(kr));
+            }
+            if (new_rlim && resource == 7 && me && me->group) {
+                uint64_t cur_max = me->group->rlim_nofile_max ? me->group->rlim_nofile_max : MAX_FDS;
+                if (kn.rlim_max > cur_max || kn.rlim_max > MAX_FDS) {
+                    if (me->agent_id > 0 || kn.rlim_max > MAX_FDS) {
+                        regs->eax = (uint64_t) -EPERM;
+                        break;
+                    }
+                }
+                me->group->rlim_nofile_cur = (uint32_t) kn.rlim_cur;
+                me->group->rlim_nofile_max = (uint32_t) kn.rlim_max;
             }
             regs->eax = 0;
             break;
@@ -3001,6 +3180,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
         case __NR_ppoll: {
             const struct timespec* uts = (const struct timespec*) regs->edx;
+            const sigset_t* usigmask = (const sigset_t*) regs->esi;
+            size_t sigsetsize = (size_t) regs->edi;
             int timeout = -1;
             if (uts) {
                 int err = validate_user_buffer(uts, sizeof(struct timespec), 0);
@@ -3013,7 +3194,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
                 timeout = (int)(kts.tv_sec * 1000LL + (kts.tv_nsec + 999999LL) / 1000000LL);
             }
-            /* Delegate to poll by rewriting args */
+            if (usigmask) {
+                if (sigsetsize != sizeof(sigset_t)) { regs->eax = (uint64_t) -EINVAL; break; }
+                int err = validate_user_buffer(usigmask, sizeof(sigset_t), 0);
+                if (err != 0) { regs->eax = (uint64_t) err; break; }
+                sigset_t kset = 0;
+                copy_from_user(&kset, usigmask, sizeof(sigset_t));
+                process_t* me = scheduler_current();
+                if (me) {
+                    me->saved_sigmask = me->sig_blocked;
+                    me->has_saved_sigmask = 1;
+                    me->sig_blocked = kset & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+                }
+            }
             regs->edx = (uint64_t)(int64_t)timeout;
             goto do_poll_common;
         }
@@ -3033,32 +3226,54 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     struct timeval ktv;
                     if (validate_user_buffer(utimeout, sizeof(ktv), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
                     copy_from_user(&ktv, utimeout, sizeof(ktv));
-                    timeout_ms = (int)(ktv.tv_sec * 1000LL + (ktv.tv_usec + 999LL) / 1000LL);
+                    timeout_ms = (int)((int64_t)ktv.tv_sec * 1000LL + ((int64_t)ktv.tv_usec + 999LL) / 1000LL);
                 } else {
                     struct timespec kts;
                     if (validate_user_buffer(utimeout, sizeof(kts), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
                     copy_from_user(&kts, utimeout, sizeof(kts));
+                    if (kts.tv_sec < 0 || kts.tv_nsec < 0 || kts.tv_nsec >= 1000000000L) {
+                        regs->eax = (uint64_t) -EINVAL;
+                        break;
+                    }
                     timeout_ms = (int)(kts.tv_sec * 1000LL + (kts.tv_nsec + 999999LL) / 1000000LL);
                 }
                 if (timeout_ms < 0) timeout_ms = 0;
             }
-            uint64_t rmask = 0, wmask = 0, emask = 0;
+            if (regs->eax == __NR_pselect6 && regs->ebp) {
+                struct pselect_sigarg { const sigset_t* ss; size_t ss_len; } psa;
+                if (validate_user_buffer((void*)regs->ebp, sizeof(psa), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
+                copy_from_user(&psa, (void*)regs->ebp, sizeof(psa));
+                if (psa.ss) {
+                    if (psa.ss_len != sizeof(sigset_t)) { regs->eax = (uint64_t) -EINVAL; break; }
+                    if (validate_user_buffer(psa.ss, sizeof(sigset_t), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
+                    sigset_t kset = 0;
+                    copy_from_user(&kset, psa.ss, sizeof(sigset_t));
+                    process_t* me_ps = scheduler_current();
+                    if (me_ps) {
+                        me_ps->saved_sigmask = me_ps->sig_blocked;
+                        me_ps->has_saved_sigmask = 1;
+                        me_ps->sig_blocked = kset & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+                    }
+                }
+            }
+            size_t mask_bytes = (nfds > 64) ? (2 * sizeof(uint64_t)) : sizeof(uint64_t);
+            uint64_t rmask[2] = {0, 0}, wmask[2] = {0, 0}, emask[2] = {0, 0};
             if (readfds) {
-                if (validate_user_buffer(readfds, sizeof(uint64_t), 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
-                copy_from_user(&rmask, readfds, sizeof(uint64_t));
+                if (validate_user_buffer(readfds, mask_bytes, 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
+                copy_from_user(rmask, readfds, mask_bytes);
             }
             if (writefds) {
-                if (validate_user_buffer(writefds, sizeof(uint64_t), 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
-                copy_from_user(&wmask, writefds, sizeof(uint64_t));
+                if (validate_user_buffer(writefds, mask_bytes, 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
+                copy_from_user(wmask, writefds, mask_bytes);
             }
             if (exceptfds) {
-                if (validate_user_buffer(exceptfds, sizeof(uint64_t), 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
-                copy_from_user(&emask, exceptfds, sizeof(uint64_t));
+                if (validate_user_buffer(exceptfds, mask_bytes, 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
+                copy_from_user(emask, exceptfds, mask_bytes);
             }
             process_t* me = scheduler_current();
             uint32_t start_ticks = timer_get_ticks();
             uint32_t deadline = (timeout_ms > 0) ? (start_ticks + (uint32_t)((timeout_ms + 9) / 10)) : 0;
-            uint64_t out_r = 0, out_w = 0, out_e = 0;
+            uint64_t out_r[2] = {0, 0}, out_w[2] = {0, 0}, out_e[2] = {0, 0};
             int total_ready = 0;
             for (;;) {
                 if (signal_has_deliverable(me)) {
@@ -3066,13 +3281,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
                 me->num_poll_channels = 0;
-                out_r = 0; out_w = 0; out_e = 0;
+                out_r[0] = out_r[1] = 0; out_w[0] = out_w[1] = 0; out_e[0] = out_e[1] = 0;
                 total_ready = 0;
                 for (int fd = 0; fd < nfds; fd++) {
+                    int w = fd >> 6;
+                    uint64_t b = 1ULL << (fd & 63);
                     short ev = 0;
-                    if (rmask & (1ULL << fd)) ev |= POLLIN;
-                    if (wmask & (1ULL << fd)) ev |= POLLOUT;
-                    if (emask & (1ULL << fd)) ev |= POLLERR;
+                    if (rmask[w] & b) ev |= POLLIN;
+                    if (wmask[w] & b) ev |= POLLOUT;
+                    if (emask[w] & b) ev |= POLLERR;
                     if (!ev) continue;
                     if (!me->fds[fd]) {
                         total_ready = -EBADF;
@@ -3080,16 +3297,16 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     }
                     void* chan = NULL;
                     short rev = vfs_poll(me->fds[fd], ev, &chan);
-                    if ((rmask & (1ULL << fd)) && (rev & (POLLIN | POLLHUP | POLLERR))) {
-                        out_r |= (1ULL << fd);
+                    if ((rmask[w] & b) && (rev & (POLLIN | POLLHUP | POLLERR))) {
+                        out_r[w] |= b;
                         total_ready++;
                     }
-                    if ((wmask & (1ULL << fd)) && (rev & (POLLOUT | POLLERR))) {
-                        out_w |= (1ULL << fd);
+                    if ((wmask[w] & b) && (rev & (POLLOUT | POLLERR))) {
+                        out_w[w] |= b;
                         total_ready++;
                     }
-                    if ((emask & (1ULL << fd)) && (rev & POLLERR)) {
-                        out_e |= (1ULL << fd);
+                    if ((emask[w] & b) && (rev & POLLERR)) {
+                        out_e[w] |= b;
                         total_ready++;
                     }
                     if (rev == 0 && chan && me->num_poll_channels < MAX_POLL_CHANNELS) {
@@ -3108,9 +3325,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
             me->num_poll_channels = 0;
             if (total_ready >= 0) {
-                if (readfds) copy_to_user(readfds, &out_r, sizeof(uint64_t));
-                if (writefds) copy_to_user(writefds, &out_w, sizeof(uint64_t));
-                if (exceptfds) copy_to_user(exceptfds, &out_e, sizeof(uint64_t));
+                if (readfds) copy_to_user(readfds, out_r, mask_bytes);
+                if (writefds) copy_to_user(writefds, out_w, mask_bytes);
+                if (exceptfds) copy_to_user(exceptfds, out_e, mask_bytes);
             }
             regs->eax = (uint64_t) total_ready;
             break;
@@ -3140,9 +3357,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
+            /* Strict W^X policy: disallow simultaneous PROT_WRITE and PROT_EXEC */
+            if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) {
+                if (me && me->agent_id > 0) {
+                    agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "mmap: W^X violation (PROT_WRITE|PROT_EXEC)");
+                }
+                regs->eax = (uint64_t) -EACCES;
+                break;
+            }
+
             len = (len + 4095ULL) & ~4095ULL;
 
             struct vnode* file = NULL;
+            const char* file_path = NULL;
             uint64_t file_size = 0;
             int is_device = 0;
 
@@ -3164,12 +3391,30 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
                 file = of->vnode;
+                file_path = of->path;
                 if (file->ops && file->ops->mmap) {
                     is_device = 1;
                 } else if (of->type != OPEN_FILE_VNODE) {
                     regs->eax = (uint64_t) -EACCES;
                     break;
                 }
+
+                /* Sandbox check: PROT_EXEC file mmap inside an agent requires CAP_EXEC on canonical path
+                   (also covers dlopen loading a .so and inherited-fd PROT_EXEC attempts) */
+#ifndef MYOS_MUTATE_DLOPEN
+                if ((prot & PROT_EXEC) && me && me->agent_id > 0) {
+                    if (!of->path[0]) {
+                        agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "mmap_exec: untracked fd");
+                        regs->eax = (uint64_t) -EACCES;
+                        break;
+                    }
+                    int aerr = agent_check_access(me, CAP_EXEC, of->path, "mmap_exec");
+                    if (aerr < 0) {
+                        regs->eax = (uint64_t) aerr;
+                        break;
+                    }
+                }
+#endif
 
                 if (is_shared && !is_device) {
                     if (!tmpfs_is_tmpfs_vnode(file)) {
@@ -3230,6 +3475,9 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (!new_vma) {
                 regs->eax = (uint64_t) -ENOMEM;
                 break;
+            }
+            if (file_path && file_path[0]) {
+                vma_set_file_path(new_vma, file_path);
             }
 
             if (vma_insert(&me->vma_list, new_vma) != 0) {
@@ -3847,30 +4095,34 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            int slot = -1;
-            for (int i = 0; i < MAX_FDS; i++) {
-                if (!me->fds[i]) { slot = i; break; }
-            }
+            int slot = alloc_fd_slot_from(me, 0);
             if (slot < 0) {
-                regs->eax = (uint32_t) -EMFILE;
+                regs->eax = (uint32_t) slot;
                 break;
+            }
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) { regs->eax = (uint32_t) berr; break; }
             }
 
             socket_t* s = socket_alloc(domain, type, protocol);
             if (!s) {
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
                 regs->eax = (uint32_t) -ENOMEM;
                 break;
             }
 
             int of_flags = O_RDWR;
-            if (flags & SOCK_NONBLOCK) of_flags |= O_NONBLOCK;
+            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) of_flags |= O_NONBLOCK;
             open_file_t* of = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             if (!of) {
                 socket_unref(s);
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
                 regs->eax = (uint32_t) -ENFILE;
                 break;
             }
             of->sock = s;
+            of->owner_agent_id = me->agent_id;
 
             me->fds[slot] = of;
             me->fd_flags[slot] = (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
@@ -3962,6 +4214,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             struct sockaddr* uaddr = (struct sockaddr*) regs->ecx;
             uint32_t* uaddrlen = (uint32_t*) regs->edx;
             int flags = (regs->eax == __NR_accept4) ? (int) regs->esi : 0;
+            if (regs->eax == __NR_accept4 && (flags & ~(SOCK_NONBLOCK | O_NONBLOCK_LINUX | SOCK_CLOEXEC))) {
+                regs->eax = (uint32_t) -EINVAL;
+                break;
+            }
 
             if (uaddrlen) {
                 int err = validate_user_buffer(uaddrlen, sizeof(uint32_t), 1);
@@ -3986,13 +4242,13 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (of->flags & (O_NONBLOCK | O_NONBLOCK_LINUX)) {
                 flags |= SOCK_NONBLOCK;
             }
-
-            int slot = -1;
-            for (int i = 0; i < MAX_FDS; i++) {
-                if (!me->fds[i]) { slot = i; break; }
+            if (flags & O_NONBLOCK_LINUX) {
+                flags |= SOCK_NONBLOCK;
             }
+
+            int slot = alloc_fd_slot_from(me, 0);
             if (slot < 0) {
-                regs->eax = (uint32_t) -EMFILE;
+                regs->eax = (uint32_t) slot;
                 break;
             }
 
@@ -4003,15 +4259,27 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) {
+                    socket_close(new_sock);
+                    socket_unref(new_sock);
+                    regs->eax = (uint32_t) berr;
+                    break;
+                }
+            }
+
             int of_flags = O_RDWR;
-            if (flags & SOCK_NONBLOCK) of_flags |= O_NONBLOCK;
+            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) of_flags |= O_NONBLOCK;
             open_file_t* new_of = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             if (!new_of) {
                 socket_unref(new_sock);
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
                 regs->eax = (uint32_t) -ENFILE;
                 break;
             }
             new_of->sock = new_sock;
+            new_of->owner_agent_id = me->agent_id;
 
             me->fds[slot] = new_of;
             me->fd_flags[slot] = (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
@@ -4194,28 +4462,30 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             process_t* me = scheduler_current();
-            int fd0 = -1, fd1 = -1;
-            for (int i = 0; i < MAX_FDS; i++) {
-                if (!me->fds[i]) {
-                    if (fd0 < 0) fd0 = i;
-                    else if (fd1 < 0) { fd1 = i; break; }
-                }
-            }
+            int fd0 = alloc_fd_slot_from(me, 0);
+            int fd1 = (fd0 >= 0) ? alloc_fd_slot_from(me, fd0 + 1) : -1;
             if (fd0 < 0 || fd1 < 0) {
                 regs->eax = (uint32_t) -EMFILE;
                 break;
+            }
+            if (me->agent_id > 0) {
+                int b0 = agent_charge_open_fd(me->agent_id);
+                if (b0 < 0) { regs->eax = (uint32_t) b0; break; }
+                int b1 = agent_charge_open_fd(me->agent_id);
+                if (b1 < 0) { agent_uncharge_open_fd(me->agent_id); regs->eax = (uint32_t) b1; break; }
             }
 
             socket_t* s0 = NULL;
             socket_t* s1 = NULL;
             err = socket_pair(domain, type, protocol, &s0, &s1);
             if (err != 0 || !s0 || !s1) {
+                if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) err;
                 break;
             }
 
             int of_flags = O_RDWR;
-            if (flags & SOCK_NONBLOCK) of_flags |= O_NONBLOCK;
+            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) of_flags |= O_NONBLOCK;
             open_file_t* of0 = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             open_file_t* of1 = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             if (!of0 || !of1) {
@@ -4223,11 +4493,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 if (of1) open_file_unref(of1);
                 socket_unref(s0);
                 socket_unref(s1);
+                if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) -ENFILE;
                 break;
             }
             of0->sock = s0;
             of1->sock = s1;
+            of0->owner_agent_id = me->agent_id;
+            of1->owner_agent_id = me->agent_id;
 
             me->fds[fd0] = of0;
             me->fd_flags[fd0] = (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
@@ -4443,6 +4716,260 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             break;
         }
 
+        case __NR_flock: {
+            int fd = (int) regs->ebx;
+            int op = (int) regs->ecx;
+            process_t* me = scheduler_current();
+            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+                regs->eax = (uint64_t) -EBADF;
+                break;
+            }
+            int ret = flock_op(me->fds[fd], op);
+            regs->eax = (uint64_t) ret;
+            break;
+        }
+
+        case __NR_epoll_create:
+        case __NR_epoll_create1: {
+            int flags = 0;
+            if (regs->eax == __NR_epoll_create) {
+                int size = (int) regs->ebx;
+                if (size <= 0) { regs->eax = (uint64_t) -EINVAL; break; }
+            } else {
+                flags = (int) regs->ebx;
+                if (flags & ~EPOLL_CLOEXEC) { regs->eax = (uint64_t) -EINVAL; break; }
+            }
+            process_t* me = scheduler_current();
+            int slot = alloc_fd_slot_from(me, 0);
+            if (slot < 0) { regs->eax = (uint64_t) slot; break; }
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) { regs->eax = (uint64_t) berr; break; }
+            }
+            open_file_t* ep_of = NULL;
+            int r = epoll_create_open_file(flags, &ep_of);
+            if (r < 0 || !ep_of) {
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
+                regs->eax = (uint64_t) (r < 0 ? r : -ENOMEM);
+                break;
+            }
+            ep_of->owner_agent_id = me->agent_id;
+            me->fds[slot] = ep_of;
+            me->fd_flags[slot] = (flags & EPOLL_CLOEXEC) ? FD_CLOEXEC : 0;
+            regs->eax = (uint64_t) slot;
+            break;
+        }
+
+        case __NR_epoll_ctl: {
+            int epfd = (int) regs->ebx;
+            int op   = (int) regs->ecx;
+            int fd   = (int) regs->edx;
+            const struct epoll_event* uev = (const struct epoll_event*) regs->esi;
+            process_t* me = scheduler_current();
+            if (epfd < 0 || epfd >= MAX_FDS || !me->fds[epfd]) {
+                regs->eax = (uint64_t) -EBADF;
+                break;
+            }
+            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+                regs->eax = (uint64_t) -EBADF;
+                break;
+            }
+            struct epoll_event kev;
+            memset(&kev, 0, sizeof(kev));
+            if (op != EPOLL_CTL_DEL) {
+                if (!uev || validate_user_buffer(uev, sizeof(struct epoll_event), 0) != 0) {
+                    regs->eax = (uint64_t) -EFAULT;
+                    break;
+                }
+                copy_from_user(&kev, uev, sizeof(kev));
+            }
+            int r = epoll_ctl_op(me->fds[epfd], op, fd, me->fds[fd], op != EPOLL_CTL_DEL ? &kev : NULL);
+            regs->eax = (uint64_t) r;
+            break;
+        }
+
+        case __NR_epoll_wait:
+        case __NR_epoll_pwait: {
+            int epfd = (int) regs->ebx;
+            struct epoll_event* uevents = (struct epoll_event*) regs->ecx;
+            int maxevents = (int) regs->edx;
+            int timeout_ms = (int) regs->esi;
+            process_t* me = scheduler_current();
+            if (epfd < 0 || epfd >= MAX_FDS || !me->fds[epfd]) {
+                regs->eax = (uint64_t) -EBADF;
+                break;
+            }
+            if (maxevents <= 0 || maxevents > 256) {
+                regs->eax = (uint64_t) -EINVAL;
+                break;
+            }
+            if (!uevents || validate_user_buffer(uevents, (uint64_t)maxevents * sizeof(struct epoll_event), 1) != 0) {
+                regs->eax = (uint64_t) -EFAULT;
+                break;
+            }
+            if (regs->eax == __NR_epoll_pwait && regs->edi) {
+                const sigset_t* usigmask = (const sigset_t*) regs->edi;
+                size_t sigsetsize = (size_t) regs->ebp;
+                if (sigsetsize != sizeof(sigset_t)) {
+                    regs->eax = (uint64_t) -EINVAL;
+                    break;
+                }
+                if (validate_user_buffer(usigmask, sizeof(sigset_t), 0) != 0) {
+                    regs->eax = (uint64_t) -EFAULT;
+                    break;
+                }
+                sigset_t kset = 0;
+                copy_from_user(&kset, usigmask, sizeof(sigset_t));
+                me->saved_sigmask = me->sig_blocked;
+                me->has_saved_sigmask = 1;
+                me->sig_blocked = kset & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+            }
+            struct epoll_event* kevents = (struct epoll_event*) kmalloc((size_t)maxevents * sizeof(struct epoll_event));
+            if (!kevents) {
+                regs->eax = (uint64_t) -ENOMEM;
+                break;
+            }
+            int n = epoll_wait_op(me->fds[epfd], kevents, maxevents, timeout_ms);
+            if (n > 0) {
+                if (copy_to_user(uevents, kevents, (size_t)n * sizeof(struct epoll_event)) != 0) {
+                    kfree(kevents);
+                    regs->eax = (uint64_t) -EFAULT;
+                    break;
+                }
+            }
+            kfree(kevents);
+            regs->eax = (uint64_t) n;
+            break;
+        }
+
+        case __NR_eventfd:
+        case __NR_eventfd2: {
+            uint32_t initval = (uint32_t) regs->ebx;
+            int flags = (regs->eax == __NR_eventfd2) ? (int) regs->ecx : 0;
+            process_t* me = scheduler_current();
+            int slot = alloc_fd_slot_from(me, 0);
+            if (slot < 0) { regs->eax = (uint64_t) slot; break; }
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) { regs->eax = (uint64_t) berr; break; }
+            }
+            open_file_t* of = NULL;
+            int r = eventfd_create_open_file(initval, flags, &of);
+            if (r < 0 || !of) {
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
+                regs->eax = (uint64_t) (r < 0 ? r : -ENOMEM);
+                break;
+            }
+            of->owner_agent_id = me->agent_id;
+            me->fds[slot] = of;
+            me->fd_flags[slot] = (flags & EFD_CLOEXEC) ? FD_CLOEXEC : 0;
+            regs->eax = (uint64_t) slot;
+            break;
+        }
+
+        case __NR_timerfd_create: {
+            int clockid = (int) regs->ebx;
+            int flags   = (int) regs->ecx;
+            process_t* me = scheduler_current();
+            int slot = alloc_fd_slot_from(me, 0);
+            if (slot < 0) { regs->eax = (uint64_t) slot; break; }
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) { regs->eax = (uint64_t) berr; break; }
+            }
+            open_file_t* of = NULL;
+            int r = timerfd_create_open_file(clockid, flags, &of);
+            if (r < 0 || !of) {
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
+                regs->eax = (uint64_t) (r < 0 ? r : -ENOMEM);
+                break;
+            }
+            of->owner_agent_id = me->agent_id;
+            me->fds[slot] = of;
+            me->fd_flags[slot] = (flags & TFD_CLOEXEC) ? FD_CLOEXEC : 0;
+            regs->eax = (uint64_t) slot;
+            break;
+        }
+
+        case __NR_timerfd_settime: {
+            int fd = (int) regs->ebx;
+            int flags = (int) regs->ecx;
+            const struct itimerspec* unew = (const struct itimerspec*) regs->edx;
+            struct itimerspec* uold = (struct itimerspec*) regs->esi;
+            process_t* me = scheduler_current();
+            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) { regs->eax = (uint64_t) -EBADF; break; }
+            if (!unew || validate_user_buffer(unew, sizeof(struct itimerspec), 0) != 0) {
+                regs->eax = (uint64_t) -EFAULT; break;
+            }
+            if (uold && validate_user_buffer(uold, sizeof(struct itimerspec), 1) != 0) {
+                regs->eax = (uint64_t) -EFAULT; break;
+            }
+            struct itimerspec knew, kold;
+            copy_from_user(&knew, unew, sizeof(knew));
+            memset(&kold, 0, sizeof(kold));
+            int r = timerfd_settime_of(me->fds[fd], flags, &knew, uold ? &kold : NULL);
+            if (r == 0 && uold) {
+                copy_to_user(uold, &kold, sizeof(kold));
+            }
+            regs->eax = (uint64_t) r;
+            break;
+        }
+
+        case __NR_timerfd_gettime: {
+            int fd = (int) regs->ebx;
+            struct itimerspec* ucur = (struct itimerspec*) regs->ecx;
+            process_t* me = scheduler_current();
+            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) { regs->eax = (uint64_t) -EBADF; break; }
+            if (!ucur || validate_user_buffer(ucur, sizeof(struct itimerspec), 1) != 0) {
+                regs->eax = (uint64_t) -EFAULT; break;
+            }
+            struct itimerspec kcur;
+            memset(&kcur, 0, sizeof(kcur));
+            int r = timerfd_gettime_of(me->fds[fd], &kcur);
+            if (r == 0) copy_to_user(ucur, &kcur, sizeof(kcur));
+            regs->eax = (uint64_t) r;
+            break;
+        }
+
+        case __NR_signalfd:
+        case __NR_signalfd4: {
+            int ufd = (int) regs->ebx;
+            const sigset_t* umask = (const sigset_t*) regs->ecx;
+            size_t sizemask = (size_t) regs->edx;
+            int flags = (regs->eax == __NR_signalfd4) ? (int) regs->esi : 0;
+            if (sizemask != sizeof(sigset_t)) { regs->eax = (uint64_t) -EINVAL; break; }
+            if (!umask || validate_user_buffer(umask, sizeof(sigset_t), 0) != 0) {
+                regs->eax = (uint64_t) -EFAULT; break;
+            }
+            sigset_t kmask = 0;
+            copy_from_user(&kmask, umask, sizeof(sigset_t));
+            process_t* me = scheduler_current();
+            if (ufd != -1) {
+                if (ufd < 0 || ufd >= MAX_FDS || !me->fds[ufd]) { regs->eax = (uint64_t) -EBADF; break; }
+                int r = signalfd_update_mask(me->fds[ufd], kmask, flags);
+                regs->eax = (uint64_t) (r == 0 ? ufd : r);
+                break;
+            }
+            int slot = alloc_fd_slot_from(me, 0);
+            if (slot < 0) { regs->eax = (uint64_t) slot; break; }
+            if (me->agent_id > 0) {
+                int berr = agent_charge_open_fd(me->agent_id);
+                if (berr < 0) { regs->eax = (uint64_t) berr; break; }
+            }
+            open_file_t* of = NULL;
+            int r = signalfd_create_open_file(kmask, flags, &of);
+            if (r < 0 || !of) {
+                if (me->agent_id > 0) agent_uncharge_open_fd(me->agent_id);
+                regs->eax = (uint64_t) (r < 0 ? r : -ENOMEM);
+                break;
+            }
+            of->owner_agent_id = me->agent_id;
+            me->fds[slot] = of;
+            me->fd_flags[slot] = (flags & SFD_CLOEXEC) ? FD_CLOEXEC : 0;
+            regs->eax = (uint64_t) slot;
+            break;
+        }
+
         case SYS_AGENT_CREATE: {
             const char* uname = (const char*) regs->ebx;
             const void* ucaps = (const void*) regs->ecx;
@@ -4462,8 +4989,15 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
-            err = validate_user_buffer(ubudget, sizeof(agent_budget_t), 0);
-            if (err != 0) { regs->eax = (uint32_t) err; break; }
+            size_t budget_len = sizeof(agent_budget_t);
+            if (validate_user_buffer(ubudget, budget_len, 0) != 0) {
+                if (validate_user_buffer(ubudget, 6 * sizeof(uint32_t), 0) == 0) {
+                    budget_len = 6 * sizeof(uint32_t);
+                } else {
+                    regs->eax = (uint32_t) -EFAULT;
+                    break;
+                }
+            }
 
             char kname[AGENT_NAME_MAX];
             int i = 0;
@@ -4509,7 +5043,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             static agent_budget_t s_kbudget;
-            memcpy(&s_kbudget, ubudget, sizeof(agent_budget_t));
+            memset(&s_kbudget, 0, sizeof(s_kbudget));
+            memcpy(&s_kbudget, ubudget, budget_len);
 
             process_t* me = scheduler_current();
             int ret = agent_create_kernel(kname, &s_kcaps, &s_kbudget, me->pid, me->agent_id);
@@ -4825,6 +5360,22 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint64_t) test_kmalloc_walk_bound();
             } else if (type == 4) {
                 regs->eax = (uint64_t) test_kmalloc_isr_context();
+            } else if (type == 5) {
+                regs->eax = (uint64_t) blkdev_run_malformed_fuzz();
+            } else if (type == 6 || type == 7) {
+                /* ptr -> uint64_t io[3] = { megabytes, out_read_ms, out_write_ms } */
+                if (!ptr || validate_user_buffer(ptr, sizeof(uint64_t) * 3, 1) != 0) {
+                    regs->eax = (uint64_t) -EFAULT;
+                } else {
+                    uint64_t io[3] = { 0, 0, 0 };
+                    copy_from_user(io, ptr, sizeof(io));
+                    uint64_t r_ms = 0, w_ms = 0;
+                    int rc = blkdev_bench_seq_mb((uint32_t)io[0], (type == 7) ? 1 : 0, &r_ms, &w_ms);
+                    io[1] = r_ms;
+                    io[2] = w_ms;
+                    copy_to_user(ptr, io, sizeof(io));
+                    regs->eax = (uint64_t) rc;
+                }
             } else {
                 regs->eax = (uint64_t) -EINVAL;
             }
@@ -4893,6 +5444,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
     if (me_syscall_proc) me_syscall_proc->current_syscall = 0;
 
     agent_killswitch_check_deferred();
+    console_flush_deferred(0);
 
     /* Lock-sanity assertions: panic if a mutex is held at syscall return
        or if interrupts are disabled on return to user mode */
@@ -4949,6 +5501,10 @@ void syscall_dispatch(struct registers* raw_regs) {
     if (me && !me->is_kernel_task && (raw_regs->cs & 3) == 3) {
         if (signal_has_deliverable(me)) {
             signal_handle_pending(raw_regs);
+        }
+        if (me->has_saved_sigmask) {
+            me->sig_blocked = me->saved_sigmask;
+            me->has_saved_sigmask = 0;
         }
     }
 }

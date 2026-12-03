@@ -22,7 +22,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
        src/process.o src/scheduler.o src/kmutex.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
-       src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/pty.o \
+       src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
        src/sha256.o src/agent.o src/pci.o src/random.o \
        src/net/pbuf.o src/net/netdev.o src/net/virtio_net.o src/net/ethernet.o \
        src/net/arp.o src/net/ipv4.o src/net/icmp.o src/net/udp.o src/net/tcp.o

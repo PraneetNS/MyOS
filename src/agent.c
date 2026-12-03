@@ -178,7 +178,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
         if (!(parent->caps.mask & CAP_SPAWN)) {
             kmutex_unlock(&s_agent_lock);
             agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: missing CAP_SPAWN");
-            kprintf("[agent %d] DENIED: agent_create missing CAP_SPAWN\n", parent_agent_id);
+            serial_printf("[agent %d] DENIED: agent_create missing CAP_SPAWN\n", parent_agent_id);
             return -EACCES;
         }
 
@@ -186,7 +186,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
         if ((caps->mask & ~parent->caps.mask) != 0) {
             kmutex_unlock(&s_agent_lock);
             agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: bitmask widening attempted");
-            kprintf("[agent %d] DENIED: capability bitmask widening attempted\n", parent_agent_id);
+            serial_printf("[agent %d] DENIED: capability bitmask widening attempted\n", parent_agent_id);
             return -EACCES;
         }
 
@@ -201,7 +201,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: fs_read widening attempted");
-                kprintf("[agent %d] DENIED: fs_read prefix '%s' widening attempted\n", parent_agent_id, caps->fs_read[i].prefix);
+                serial_printf("[agent %d] DENIED: fs_read prefix '%s' widening attempted\n", parent_agent_id, caps->fs_read[i].prefix);
                 return -EACCES;
             }
         }
@@ -216,7 +216,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: fs_write widening attempted");
-                kprintf("[agent %d] DENIED: fs_write prefix '%s' widening attempted\n", parent_agent_id, caps->fs_write[i].prefix);
+                serial_printf("[agent %d] DENIED: fs_write prefix '%s' widening attempted\n", parent_agent_id, caps->fs_write[i].prefix);
                 return -EACCES;
             }
         }
@@ -231,7 +231,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: exec widening attempted");
-                kprintf("[agent %d] DENIED: exec prefix '%s' widening attempted\n", parent_agent_id, caps->exec[i].prefix);
+                serial_printf("[agent %d] DENIED: exec prefix '%s' widening attempted\n", parent_agent_id, caps->exec[i].prefix);
                 return -EACCES;
             }
         }
@@ -246,7 +246,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: connect widening attempted");
-                kprintf("[agent %d] DENIED: connect prefix '%s' widening attempted\n", parent_agent_id, caps->connect[i].prefix);
+                serial_printf("[agent %d] DENIED: connect prefix '%s' widening attempted\n", parent_agent_id, caps->connect[i].prefix);
                 return -EACCES;
             }
         }
@@ -261,7 +261,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: bus_call widening attempted");
-                kprintf("[agent %d] DENIED: bus_call prefix '%s' widening attempted\n", parent_agent_id, caps->bus_call[i].prefix);
+                serial_printf("[agent %d] DENIED: bus_call prefix '%s' widening attempted\n", parent_agent_id, caps->bus_call[i].prefix);
                 return -EACCES;
             }
         }
@@ -276,7 +276,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: bus_provide widening attempted");
-                kprintf("[agent %d] DENIED: bus_provide prefix '%s' widening attempted\n", parent_agent_id, caps->bus_provide[i].prefix);
+                serial_printf("[agent %d] DENIED: bus_provide prefix '%s' widening attempted\n", parent_agent_id, caps->bus_provide[i].prefix);
                 return -EACCES;
             }
         }
@@ -291,7 +291,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: window_observe widening attempted");
-                kprintf("[agent %d] DENIED: window_observe prefix '%s' widening attempted\n", parent_agent_id, caps->window_observe[i].prefix);
+                serial_printf("[agent %d] DENIED: window_observe prefix '%s' widening attempted\n", parent_agent_id, caps->window_observe[i].prefix);
                 return -EACCES;
             }
         }
@@ -306,7 +306,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: window_act widening attempted");
-                kprintf("[agent %d] DENIED: window_act prefix '%s' widening attempted\n", parent_agent_id, caps->window_act[i].prefix);
+                serial_printf("[agent %d] DENIED: window_act prefix '%s' widening attempted\n", parent_agent_id, caps->window_act[i].prefix);
                 return -EACCES;
             }
         }
@@ -321,7 +321,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: mem_read widening attempted");
-                kprintf("[agent %d] DENIED: mem_read prefix '%s' widening attempted\n", parent_agent_id, caps->mem_read[i].prefix);
+                serial_printf("[agent %d] DENIED: mem_read prefix '%s' widening attempted\n", parent_agent_id, caps->mem_read[i].prefix);
                 return -EACCES;
             }
         }
@@ -336,7 +336,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: mem_write widening attempted");
-                kprintf("[agent %d] DENIED: mem_write prefix '%s' widening attempted\n", parent_agent_id, caps->mem_write[i].prefix);
+                serial_printf("[agent %d] DENIED: mem_write prefix '%s' widening attempted\n", parent_agent_id, caps->mem_write[i].prefix);
                 return -EACCES;
             }
         }
@@ -351,7 +351,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!ok) {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: net_http widening attempted");
-                kprintf("[agent %d] DENIED: net_http prefix '%s' widening attempted\n", parent_agent_id, caps->net_http[i].prefix);
+                serial_printf("[agent %d] DENIED: net_http prefix '%s' widening attempted\n", parent_agent_id, caps->net_http[i].prefix);
                 return -EACCES;
             }
         }
@@ -367,7 +367,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             if (!match || caps->principal[plen] != '/' || caps->principal[plen + 1] == '\0') {
                 kmutex_unlock(&s_agent_lock);
                 agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: principal widening attempted");
-                kprintf("[agent %d] DENIED: principal '%s' widening from '%s'\n", parent_agent_id, caps->principal, parent->principal);
+                serial_printf("[agent %d] DENIED: principal '%s' widening from '%s'\n", parent_agent_id, caps->principal, parent->principal);
                 return -EACCES;
             }
         }
@@ -378,7 +378,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
         if ((c_mb & ~p_mb) != 0) {
             kmutex_unlock(&s_agent_lock);
             agent_audit_log(parent_agent_id, AUDIT_EVENT_DENIED, "agent_create: model_backends widening attempted");
-            kprintf("[agent %d] DENIED: model_backends widening attempted\n", parent_agent_id);
+            serial_printf("[agent %d] DENIED: model_backends widening attempted\n", parent_agent_id);
             return -EACCES;
         }
     }
@@ -451,7 +451,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
     for (int i = 0; name[i] && p < 40; i++) detail[p++] = name[i];
     detail[p] = '\0';
     agent_audit_log(new_id, AUDIT_EVENT_SPAWN, detail);
-    kprintf("[agent %d] Created agent '%s' (owner PID %d)\n", new_id, ag->name, owner_pid);
+    serial_printf("[agent %d] Created agent '%s' (owner PID %d)\n", new_id, ag->name, owner_pid);
 
     return new_id;
 }
@@ -524,7 +524,7 @@ int agent_kill_kernel(int agent_id) {
     }
 
     agent_audit_log(agent_id, AUDIT_EVENT_KILL, "agent_kill");
-    kprintf("[agent %d] Killed\n", agent_id);
+    serial_printf("[agent %d] Killed\n", agent_id);
     return 0;
 }
 
@@ -540,7 +540,7 @@ int agent_suspend_kernel(int agent_id) {
     kmutex_unlock(&s_agent_lock);
 
     agent_audit_log(agent_id, AUDIT_EVENT_SYSCALL_ALLOWED_SENSITIVE, "agent_suspend");
-    kprintf("[agent %d] Suspended\n", agent_id);
+    serial_printf("[agent %d] Suspended\n", agent_id);
     return 0;
 }
 
@@ -556,7 +556,7 @@ int agent_resume_kernel(int agent_id) {
     kmutex_unlock(&s_agent_lock);
 
     agent_audit_log(agent_id, AUDIT_EVENT_SYSCALL_ALLOWED_SENSITIVE, "agent_resume");
-    kprintf("[agent %d] Resumed\n", agent_id);
+    serial_printf("[agent %d] Resumed\n", agent_id);
     return 0;
 }
 
@@ -596,7 +596,7 @@ void agent_charge_cpu(int agent_id, uint32_t ticks) {
         if (ag->state == AGENT_STATE_RUNNING) {
             ag->state = AGENT_STATE_SUSPENDED;
             agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "cpu limit exceeded; suspended");
-            kprintf("[agent %d] BUDGET EXCEEDED: cpu ticks %u >= limit %u; suspended\n",
+            serial_printf("[agent %d] BUDGET EXCEEDED: cpu ticks %u >= limit %u; suspended\n",
                     agent_id, ag->usage.cpu_ticks, ag->budget.max_cpu_ticks);
         }
     }
@@ -611,7 +611,7 @@ int agent_check_mem(int agent_id, uint32_t additional_pages) {
         if (ag->state == AGENT_STATE_RUNNING) {
             ag->state = AGENT_STATE_SUSPENDED;
             agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "mem limit exceeded; suspended");
-            kprintf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u; suspended\n",
+            serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u; suspended\n",
                     agent_id, ag->usage.mem_pages, additional_pages, ag->budget.max_mem_pages);
         }
         return 0;
@@ -643,7 +643,7 @@ int agent_can_fork(int agent_id) {
 
     if (ag->budget.max_procs > 0 && ag->usage.procs_count >= ag->budget.max_procs) {
         agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "fork denied: max_procs exceeded");
-        kprintf("[agent %d] BUDGET EXCEEDED: fork denied, procs %u >= limit %u\n",
+        serial_printf("[agent %d] BUDGET EXCEEDED: fork denied, procs %u >= limit %u\n",
                 agent_id, ag->usage.procs_count, ag->budget.max_procs);
         return 0;
     }
@@ -659,7 +659,7 @@ int agent_can_clone_thread(int agent_id) {
     uint32_t limit = ag->budget.max_threads > 0 ? ag->budget.max_threads : 16;
     if (ag->usage.threads_count >= limit) {
         agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "clone denied: max_threads exceeded");
-        kprintf("[agent %d] BUDGET EXCEEDED: clone denied, threads %u >= limit %u\n",
+        serial_printf("[agent %d] BUDGET EXCEEDED: clone denied, threads %u >= limit %u\n",
                 agent_id, ag->usage.threads_count, limit);
         return 0;
     }
@@ -697,7 +697,7 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
     agent_t* ag = agent_get_by_id(p->agent_id);
     if (!ag || ag->state != AGENT_STATE_RUNNING) {
         agent_audit_log(p->agent_id, AUDIT_EVENT_DENIED, "process in non-running agent");
-        kprintf("[agent %d] DENIED: %s (agent not running)\n", p->agent_id, op_name ? op_name : "syscall");
+        serial_printf("[agent %d] DENIED: %s (agent not running)\n", p->agent_id, op_name ? op_name : "syscall");
         return -EACCES;
     }
 
@@ -712,7 +712,7 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
         detail[d++] = 'n'; detail[d++] = 'o'; detail[d++] = ' '; detail[d++] = 'c'; detail[d++] = 'a'; detail[d++] = 'p';
         detail[d] = '\0';
         agent_audit_log(ag->id, AUDIT_EVENT_DENIED, detail);
-        kprintf("[agent %d] DENIED: %s (missing cap bit 0x%x)\n", ag->id, op_name ? op_name : "syscall", cap_bit);
+        serial_printf("[agent %d] DENIED: %s (missing cap bit 0x%x)\n", ag->id, op_name ? op_name : "syscall", cap_bit);
         return -EACCES;
     }
 
@@ -760,7 +760,11 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
             while (*c && d < 63) detail[d++] = *c++;
             detail[d] = '\0';
             agent_audit_log(ag->id, AUDIT_EVENT_DENIED, detail);
-            kprintf("[agent %d] DENIED: %s on '%s'\n", ag->id, op_name ? op_name : "access", canon);
+            static uint32_t s_denied_serial_cnt = 0;
+            s_denied_serial_cnt++;
+            if (s_denied_serial_cnt <= 64 || (s_denied_serial_cnt % 1000) == 0) {
+                serial_printf("[agent %d] DENIED: %s on '%s'\n", ag->id, op_name ? op_name : "access", canon);
+            }
             return -EACCES;
         }
     }
@@ -874,7 +878,7 @@ int agent_bus_daemon_register(process_t* p) {
     s_bus_daemon_pid = p->pid;
     kmutex_unlock(&s_agent_lock);
 
-    kprintf("[bus] Registered PID %d as intent bus daemon\n", p->pid);
+    serial_printf("[bus] Registered PID %d as intent bus daemon\n", p->pid);
     return 0;
 }
 
@@ -892,7 +896,7 @@ int agent_model_daemon_register(process_t* p) {
     s_model_daemon_pid = p->pid;
     kmutex_unlock(&s_agent_lock);
 
-    kprintf("[model] Registered PID %d as model daemon\n", p->pid);
+    serial_printf("[model] Registered PID %d as model daemon\n", p->pid);
     return 0;
 }
 
@@ -910,7 +914,7 @@ int agent_net_daemon_register(process_t* p) {
     s_net_daemon_pid = p->pid;
     kmutex_unlock(&s_agent_lock);
 
-    kprintf("[net] Registered PID %d as net daemon\n", p->pid);
+    serial_printf("[net] Registered PID %d as net daemon\n", p->pid);
     return 0;
 }
 
@@ -924,7 +928,7 @@ int agent_audit_append(int agent_id, uint32_t event_type, const char* detail) {
     if (!agent_is_bus_daemon(me) && !agent_is_model_daemon(me) && !agent_is_net_daemon(me) && (!is_init_tree_process(me) || me->agent_id != 0)) return -EPERM;
 
     agent_audit_log(agent_id, event_type, detail);
-    kprintf("[bus] AUDIT: agent %d event %u (%s): %s\n",
+    serial_printf("[bus] AUDIT: agent %d event %u (%s): %s\n",
             agent_id, event_type, agent_event_name(event_type), detail ? detail : "");
     return 0;
 }
@@ -959,7 +963,7 @@ int agent_charge_tokens(int agent_id, uint32_t tokens) {
         append_str_to_buf(detail, &pos, sizeof(detail), " > ");
         append_uint_to_buf(detail, &pos, sizeof(detail), max);
         agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, detail);
-        kprintf("[agent %d] BUDGET EXCEEDED: %s\n", agent_id, detail);
+        serial_printf("[agent %d] BUDGET EXCEEDED: %s\n", agent_id, detail);
         return -EDQUOT;
     }
 
@@ -1018,7 +1022,7 @@ int agent_charge_net(int agent_id, uint32_t bytes) {
         append_str_to_buf(detail, &pos, sizeof(detail), " > ");
         append_uint_to_buf(detail, &pos, sizeof(detail), max);
         agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, detail);
-        kprintf("[agent %d] BUDGET EXCEEDED: %s\n", agent_id, detail);
+        serial_printf("[agent %d] BUDGET EXCEEDED: %s\n", agent_id, detail);
         return -EDQUOT;
     }
 
@@ -1084,9 +1088,9 @@ void agent_killswitch_check_deferred(void) {
     kmutex_unlock(&s_agent_lock);
 
     if (state) {
-        kprintf("\n[KILLSWITCH] Agents paused, press Ctrl+Alt+Esc again to resume\n");
+        serial_printf("\n[KILLSWITCH] Agents paused, press Ctrl+Alt+Esc again to resume\n");
     } else {
-        kprintf("\n[KILLSWITCH] Agents resumed\n");
+        serial_printf("\n[KILLSWITCH] Agents resumed\n");
     }
 }
 
@@ -1094,4 +1098,119 @@ int agent_killswitch_toggle(void) {
     agent_killswitch_request();
     agent_killswitch_check_deferred();
     return s_killswitch_active;
+}
+
+int agent_charge_open_fd(int agent_id) {
+    if (agent_id <= 0) return 0;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) { kmutex_unlock(&s_agent_lock); return 0; }
+    if (ag->budget.max_open_fds > 0 && ag->usage.open_fds_count >= ag->budget.max_open_fds) {
+        agent_audit_log_locked(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "open_fds limit exceeded (-EMFILE)");
+        kmutex_unlock(&s_agent_lock);
+        return -EMFILE;
+    }
+    ag->usage.open_fds_count++;
+    kmutex_unlock(&s_agent_lock);
+    return 0;
+}
+
+void agent_uncharge_open_fd(int agent_id) {
+    if (agent_id <= 0) return;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag && ag->usage.open_fds_count > 0) ag->usage.open_fds_count--;
+    kmutex_unlock(&s_agent_lock);
+}
+
+int agent_charge_epoll_watch(int agent_id) {
+    if (agent_id <= 0) return 0;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) { kmutex_unlock(&s_agent_lock); return 0; }
+    if (ag->budget.max_epoll_watches > 0 && ag->usage.epoll_watches_count >= ag->budget.max_epoll_watches) {
+        agent_audit_log_locked(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "epoll_watches limit exceeded (-ENOSPC)");
+        kmutex_unlock(&s_agent_lock);
+        return -ENOSPC;
+    }
+    ag->usage.epoll_watches_count++;
+    kmutex_unlock(&s_agent_lock);
+    return 0;
+}
+
+void agent_uncharge_epoll_watch(int agent_id) {
+    if (agent_id <= 0) return;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag && ag->usage.epoll_watches_count > 0) ag->usage.epoll_watches_count--;
+    kmutex_unlock(&s_agent_lock);
+}
+
+int agent_charge_eventfd(int agent_id) {
+    if (agent_id <= 0) return 0;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) { kmutex_unlock(&s_agent_lock); return 0; }
+    if (ag->budget.max_eventfds > 0 && ag->usage.eventfds_count >= ag->budget.max_eventfds) {
+        agent_audit_log_locked(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "eventfds limit exceeded (-EDQUOT)");
+        kmutex_unlock(&s_agent_lock);
+        return -EDQUOT;
+    }
+    ag->usage.eventfds_count++;
+    kmutex_unlock(&s_agent_lock);
+    return 0;
+}
+
+void agent_uncharge_eventfd(int agent_id) {
+    if (agent_id <= 0) return;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag && ag->usage.eventfds_count > 0) ag->usage.eventfds_count--;
+    kmutex_unlock(&s_agent_lock);
+}
+
+int agent_charge_timerfd(int agent_id) {
+    if (agent_id <= 0) return 0;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) { kmutex_unlock(&s_agent_lock); return 0; }
+    if (ag->budget.max_timerfds > 0 && ag->usage.timerfds_count >= ag->budget.max_timerfds) {
+        agent_audit_log_locked(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "timerfds limit exceeded (-EDQUOT)");
+        kmutex_unlock(&s_agent_lock);
+        return -EDQUOT;
+    }
+    ag->usage.timerfds_count++;
+    kmutex_unlock(&s_agent_lock);
+    return 0;
+}
+
+void agent_uncharge_timerfd(int agent_id) {
+    if (agent_id <= 0) return;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag && ag->usage.timerfds_count > 0) ag->usage.timerfds_count--;
+    kmutex_unlock(&s_agent_lock);
+}
+
+int agent_charge_signalfd(int agent_id) {
+    if (agent_id <= 0) return 0;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) { kmutex_unlock(&s_agent_lock); return 0; }
+    if (ag->budget.max_signalfds > 0 && ag->usage.signalfds_count >= ag->budget.max_signalfds) {
+        agent_audit_log_locked(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "signalfds limit exceeded (-EDQUOT)");
+        kmutex_unlock(&s_agent_lock);
+        return -EDQUOT;
+    }
+    ag->usage.signalfds_count++;
+    kmutex_unlock(&s_agent_lock);
+    return 0;
+}
+
+void agent_uncharge_signalfd(int agent_id) {
+    if (agent_id <= 0) return;
+    kmutex_lock(&s_agent_lock);
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag && ag->usage.signalfds_count > 0) ag->usage.signalfds_count--;
+    kmutex_unlock(&s_agent_lock);
 }

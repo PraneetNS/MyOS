@@ -28,11 +28,20 @@ fi
 
 for src in *.c; do
     name="${src%.c}"
-    if [ "$name" = "musltest" ] || [ "$name" = "threadtest" ]; then
+    if [ "$name" = "musltest" ] || [ "$name" = "threadtest" ] || [ "$name" = "epolltest" ] || [ "$name" = "limittest" ] || [ "$name" = "leak_stageb" ] || [ "$name" = "dyn_sandbox_test" ] || [ "$name" = "bugfix_regress" ]; then
         if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ]; then
             if command -v musl-gcc >/dev/null 2>&1; then
                 musl-gcc -static -O2 -pthread "$src" -o "$name.elf"
                 echo "Built userland/$name.elf (musl-gcc -static)"
+            fi
+        fi
+        continue
+    fi
+    if [ "$name" = "dynsandbox" ]; then
+        if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ]; then
+            if command -v musl-gcc >/dev/null 2>&1; then
+                musl-gcc -O2 -fPIE -pie -Wl,-z,relro,-z,now "$src" -ldl -o "$name.elf"
+                echo "Built userland/$name.elf (musl-gcc dynamic PIE RELRO+NOW)"
             fi
         fi
         continue

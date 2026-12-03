@@ -11,5 +11,6 @@ uint32_t timer_get_idle_ticks(void);
 
 void timer_sleep_enqueue(struct process* p, uint32_t deadline);
 void timer_sleep_dequeue(struct process* p);
+int timer_sleep_queue_count(void);
 
 #endif

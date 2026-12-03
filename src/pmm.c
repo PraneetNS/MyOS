@@ -240,7 +240,7 @@ void pmm_unref(uint64_t phys_addr) {
     if (frame >= MAX_FRAMES || !frame_refcount) return;
 
     if (frame_refcount[frame] == 0) {
-        kprintf("[pmm] ASSERTION FAILED: unref on frame 0x%lx with refcount 0\n", (unsigned long)phys_addr);
+        serial_printf("[pmm] ASSERTION FAILED: unref on frame 0x%lx with refcount 0\n", (unsigned long)phys_addr);
         return;
     }
 

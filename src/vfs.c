@@ -7,10 +7,12 @@
 #include "socket.h"
 #include "scheduler.h"
 #include "io.h"
+#include "epoll.h"
+#include "agent.h"
 
 #define MAX_MOUNTS 16
-#define VNODE_POOL_SIZE 256
-#define OPEN_FILE_POOL_SIZE 256
+#define VNODE_POOL_SIZE 512
+#define OPEN_FILE_POOL_SIZE 512
 
 static int active_open_files = 0;
 
@@ -35,6 +37,16 @@ typedef struct {
 static mount_point_t mount_table[MAX_MOUNTS];
 static vnode_t vnode_pool[VNODE_POOL_SIZE];
 static open_file_t of_pool[OPEN_FILE_POOL_SIZE];
+
+int vfs_get_active_vnodes(void) {
+    uint64_t f = irq_save();
+    int count = 0;
+    for (int i = 0; i < VNODE_POOL_SIZE; i++) {
+        if (vnode_pool[i].refcount > 0 && vnode_pool[i].refcount <= 500) count++;
+    }
+    irq_restore(f);
+    return count;
+}
 
 void vfs_init(void) {
     for (int i = 0; i < MAX_MOUNTS; i++) {
@@ -214,9 +226,11 @@ open_file_t* open_file_alloc(open_file_type_t type, vnode_t* vn, int flags) {
             of_pool[i].vnode = vn;
             of_pool[i].pipe = 0;
             of_pool[i].sock = 0;
+            of_pool[i].priv = 0;
             of_pool[i].flags = flags;
             of_pool[i].offset = 0;
             of_pool[i].refcount = 1;
+            of_pool[i].owner_agent_id = 0;
             of_pool[i].path[0] = '\0';
             if (vn) vnode_ref(vn);
             active_open_files++;
@@ -232,7 +246,7 @@ void open_file_ref(open_file_t* of) {
     if (!of) return;
     uint64_t f = vfs_lock();
     if (of->refcount <= 0) {
-        kprintf("[vfs] ASSERTION FAILED: open_file %p refcount <= 0 in ref (%d)\n", of, of->refcount);
+        serial_printf("[vfs] ASSERTION FAILED: open_file %p refcount <= 0 in ref (%d)\n", of, of->refcount);
     }
     of->refcount++;
     vfs_unlock(f);
@@ -242,44 +256,72 @@ void open_file_unref(open_file_t* of) {
     if (!of) return;
     uint64_t f = vfs_lock();
     if (of->refcount <= 0) {
-        kprintf("[vfs] ASSERTION FAILED: open_file %p refcount <= 0 in unref (%d)\n", of, of->refcount);
+        serial_printf("[vfs] ASSERTION FAILED: open_file %p refcount <= 0 in unref (%d)\n", of, of->refcount);
         vfs_unlock(f);
         return;
     }
     of->refcount--;
     if (of->refcount == 0) {
+        /* Sentinel -1 prevents slot reuse while we run blocking/mutex cleanups unlocked */
+        of->refcount = -1;
         if (of->type == OPEN_FILE_CONSOLE) {
             process_t* cur = scheduler_current();
             if (cur && console_get_graphics_pid() != 0 && console_get_graphics_pid() == cur->pid) {
                 console_restore_text_mode();
             }
         }
+        open_file_type_t otype = of->type;
         vnode_t* vto_unref = 0;
         pipe_t* pto_close = 0;
         socket_t* sto_close = 0;
         int pflags = of->flags;
-        if ((of->type == OPEN_FILE_VNODE || of->type == OPEN_FILE_CONSOLE) && of->vnode) {
+        int owner_agent = of->owner_agent_id;
+        of->owner_agent_id = 0;
+        if ((otype == OPEN_FILE_VNODE || otype == OPEN_FILE_CONSOLE) && of->vnode) {
             vto_unref = of->vnode;
             of->vnode = 0;
-        } else if (of->type == OPEN_FILE_PIPE && of->pipe) {
+        } else if (otype == OPEN_FILE_PIPE && of->pipe) {
             pto_close = (pipe_t*) of->pipe;
             of->pipe = 0;
-        } else if (of->type == OPEN_FILE_SOCKET && of->sock) {
+        } else if (otype == OPEN_FILE_SOCKET && of->sock) {
             sto_close = (socket_t*) of->sock;
             of->sock = 0;
         }
-        of->type = OPEN_FILE_NONE;
         active_open_files--;
         if (active_open_files < 0) {
-            kprintf("[vfs] ASSERTION FAILED: active_open_files negative: %d\n", active_open_files);
+            serial_printf("[vfs] ASSERTION FAILED: active_open_files negative: %d\n", active_open_files);
         }
         vfs_unlock(f);
+
+        /* Detach from any epoll instances & release any flock locks BEFORE freeing */
+        epoll_notify_file_closed(of);
+        if (otype == OPEN_FILE_VNODE) {
+            flock_release_file(of);
+        } else if (otype == OPEN_FILE_EPOLL) {
+            epoll_destroy_of(of);
+        } else if (otype == OPEN_FILE_EVENTFD) {
+            eventfd_destroy_of(of);
+        } else if (otype == OPEN_FILE_TIMERFD) {
+            timerfd_destroy_of(of);
+        } else if (otype == OPEN_FILE_SIGNALFD) {
+            signalfd_destroy_of(of);
+        }
+
         if (vto_unref) vnode_unref(vto_unref);
         if (pto_close) pipe_close_end(pto_close, pflags);
         if (sto_close) {
             socket_close(sto_close);
             socket_unref(sto_close);
         }
+        if (owner_agent > 0) {
+            agent_uncharge_open_fd(owner_agent);
+        }
+
+        f = vfs_lock();
+        of->type = OPEN_FILE_NONE;
+        of->priv = 0;
+        of->refcount = 0;
+        vfs_unlock(f);
         return;
     }
     vfs_unlock(f);
@@ -639,6 +681,18 @@ int vfs_read(open_file_t* of, void* buf, uint32_t count) {
         if ((of->flags & 3) == O_WRONLY) return -EBADF;
         return socket_recv((socket_t*) of->sock, buf, count, 0);
     }
+    if (of->type == OPEN_FILE_EVENTFD) {
+        return eventfd_read_of(of, buf, count);
+    }
+    if (of->type == OPEN_FILE_TIMERFD) {
+        return timerfd_read_of(of, buf, count);
+    }
+    if (of->type == OPEN_FILE_SIGNALFD) {
+        return signalfd_read_of(of, buf, count);
+    }
+    if (of->type == OPEN_FILE_EPOLL) {
+        return -EINVAL;
+    }
     if (of->type == OPEN_FILE_VNODE && of->vnode) {
         if ((of->flags & 3) == O_WRONLY) return -EBADF;
         if (of->vnode->type == VNODE_DIR) return -EISDIR;
@@ -669,6 +723,12 @@ int vfs_write(open_file_t* of, const void* buf, uint32_t count) {
     if (of->type == OPEN_FILE_SOCKET) {
         if ((of->flags & 3) == O_RDONLY) return -EBADF;
         return socket_send((socket_t*) of->sock, buf, count, 0);
+    }
+    if (of->type == OPEN_FILE_EVENTFD) {
+        return eventfd_write_of(of, buf, count);
+    }
+    if (of->type == OPEN_FILE_TIMERFD || of->type == OPEN_FILE_SIGNALFD || of->type == OPEN_FILE_EPOLL) {
+        return -EINVAL;
     }
     if (of->type == OPEN_FILE_VNODE && of->vnode) {
         if ((of->flags & 3) == O_RDONLY) return -EBADF;
@@ -847,6 +907,18 @@ short vfs_poll(open_file_t* of, short events, void** chan_out) {
 
     if (of->type == OPEN_FILE_SOCKET) {
         return socket_poll((socket_t*) of->sock, events, chan_out);
+    }
+    if (of->type == OPEN_FILE_EVENTFD) {
+        return eventfd_poll_of(of, events, chan_out);
+    }
+    if (of->type == OPEN_FILE_TIMERFD) {
+        return timerfd_poll_of(of, events, chan_out);
+    }
+    if (of->type == OPEN_FILE_SIGNALFD) {
+        return signalfd_poll_of(of, events, chan_out);
+    }
+    if (of->type == OPEN_FILE_EPOLL) {
+        return epoll_poll_of(of, events, chan_out);
     }
 
     if (of->type == OPEN_FILE_CONSOLE) {

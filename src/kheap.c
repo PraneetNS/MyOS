@@ -277,6 +277,10 @@ void kfree(void* ptr) {
         kheap_panic("buffer overflow detected on free", ptr, *tail, KHEAP_MAGIC_TAIL);
     }
 
+#if KHEAP_DEBUG
+    /* Poison freed payload to immediately surface any use-after-free (B.4) */
+    memset(ptr, 0xDD, block->size);
+#endif
     *tail = 0;
     block->free = 1;
     block->req_size = 0;
@@ -461,24 +465,49 @@ int test_kmalloc_isr_context(void) {
 
 void* memset(void* dest, int c, size_t n) {
     uint8_t* d = (uint8_t*) dest;
-    for (size_t i = 0; i < n; i++) d[i] = (uint8_t) c;
+    uint8_t val = (uint8_t) c;
+    if (n >= 16) {
+        while (((uintptr_t)d & 7) && n > 0) { *d++ = val; n--; }
+        uint64_t val64 = (uint64_t)val * 0x0101010101010101ULL;
+        uint64_t* d64 = (uint64_t*) d;
+        size_t q = n >> 3;
+        asm volatile ("rep stosq" : "+D"(d64), "+c"(q) : "a"(val64) : "memory");
+        d = (uint8_t*) d64;
+        n &= 7;
+    }
+    while (n--) *d++ = val;
     return dest;
 }
 
 void* memcpy(void* dest, const void* src, size_t n) {
     uint8_t* d = (uint8_t*) dest;
     const uint8_t* s = (const uint8_t*) src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    if (n >= 16) {
+        size_t q = n >> 3;
+        asm volatile ("rep movsq" : "+D"(d), "+S"(s), "+c"(q) : : "memory");
+        n &= 7;
+    }
+    while (n--) *d++ = *s++;
     return dest;
 }
 
 void* memmove(void* dest, const void* src, size_t n) {
     uint8_t* d = (uint8_t*) dest;
     const uint8_t* s = (const uint8_t*) src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    if (d == s || n == 0) return dest;
+    if (d < s || d >= s + n) {
+        return memcpy(dest, src, n);
+    }
+    d += n;
+    s += n;
+    while (n >= 8) {
+        d -= 8;
+        s -= 8;
+        *(uint64_t*)d = *(const uint64_t*)s;
+        n -= 8;
+    }
+    while (n--) {
+        *(--d) = *(--s);
     }
     return dest;
 }

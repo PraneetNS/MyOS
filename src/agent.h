@@ -96,21 +96,31 @@ typedef struct {
 } agent_caps_t;
 
 typedef struct {
-    uint32_t max_cpu_ticks;    /* 0 = unlimited */
-    uint32_t max_mem_pages;    /* 0 = unlimited */
-    uint32_t max_procs;        /* 0 = unlimited */
-    uint32_t max_threads;      /* 0 = default 16 */
-    uint32_t max_tokens;       /* 0 = unlimited */
-    uint32_t max_net_bytes;    /* 0 = unlimited */
+    uint32_t max_cpu_ticks;     /* 0 = unlimited */
+    uint32_t max_mem_pages;     /* 0 = unlimited */
+    uint32_t max_procs;         /* 0 = unlimited */
+    uint32_t max_threads;       /* 0 = default 16 */
+    uint32_t max_tokens;        /* 0 = unlimited */
+    uint32_t max_net_bytes;     /* 0 = unlimited */
+    uint32_t max_open_fds;      /* 0 = unlimited */
+    uint32_t max_epoll_watches; /* 0 = unlimited */
+    uint32_t max_eventfds;      /* 0 = unlimited */
+    uint32_t max_timerfds;      /* 0 = unlimited */
+    uint32_t max_signalfds;     /* 0 = unlimited */
 } agent_budget_t;
 
 typedef struct {
-    uint32_t cpu_ticks;        /* Total CPU ticks consumed */
-    uint32_t mem_pages;        /* Allocated memory pages */
-    uint32_t procs_count;      /* Active processes in this agent */
-    uint32_t threads_count;    /* Active threads in this agent */
-    uint32_t tokens_used;      /* Counter charged by model daemon */
-    uint32_t net_bytes_used;   /* Counter charged by net daemon */
+    uint32_t cpu_ticks;          /* Total CPU ticks consumed */
+    uint32_t mem_pages;          /* Allocated memory pages */
+    uint32_t procs_count;        /* Active processes in this agent */
+    uint32_t threads_count;      /* Active threads in this agent */
+    uint32_t tokens_used;        /* Counter charged by model daemon */
+    uint32_t net_bytes_used;     /* Counter charged by net daemon */
+    uint32_t open_fds_count;     /* Active open files in this agent */
+    uint32_t epoll_watches_count;/* Active epoll watches in this agent */
+    uint32_t eventfds_count;     /* Active eventfds in this agent */
+    uint32_t timerfds_count;     /* Active timerfds in this agent */
+    uint32_t signalfds_count;    /* Active signalfds in this agent */
 } agent_usage_t;
 
 /* For SYS_AGENT_INFO query */
@@ -206,5 +216,17 @@ int agent_killswitch_toggle(void);
 int agent_killswitch_active(void);
 void agent_killswitch_request(void);
 void agent_killswitch_check_deferred(void);
+
+/* Stage B per-agent fd / event-io resource accounting */
+int agent_charge_open_fd(int agent_id);
+void agent_uncharge_open_fd(int agent_id);
+int agent_charge_epoll_watch(int agent_id);
+void agent_uncharge_epoll_watch(int agent_id);
+int agent_charge_eventfd(int agent_id);
+void agent_uncharge_eventfd(int agent_id);
+int agent_charge_timerfd(int agent_id);
+void agent_uncharge_timerfd(int agent_id);
+int agent_charge_signalfd(int agent_id);
+void agent_uncharge_signalfd(int agent_id);
 
 #endif

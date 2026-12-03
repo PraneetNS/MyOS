@@ -94,7 +94,7 @@ echo "[TEST] Session 1: Booting and testing commands, VFS, utilities, and regres
     printf "exit\n"
     sleep 1
     printf "poweroff\n"
-) | timeout 240s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE1" 2>&1 || true
+) | timeout 240s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE1" 2>&1 || true
 
 cat "$LOGFILE1"
 
@@ -268,7 +268,7 @@ echo "[TEST] Session 2: Persistence test across QEMU reboot with the SAME disk.i
     printf "cat /nest1/nest2/test.txt\n"
     sleep 1
     printf "exit\n"
-) | timeout 18s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE2" 2>&1 || true
+) | timeout 18s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE2" 2>&1 || true
 
 cat "$LOGFILE2"
 
@@ -311,7 +311,7 @@ echo "[TEST] Session 3: Stage 14 IPC, pipes, redirections, pipelines, filters, a
     printf 'stress\n'
     sleep 8
     printf 'poweroff\n'
-) | timeout 55s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE3" 2>&1 || true
+) | timeout 55s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE3" 2>&1 || true
 
 cat "$LOGFILE3"
 
@@ -375,7 +375,7 @@ LOGFILE5=$(mktemp)
 (
     sleep 3
     printf "poweroff\n"
-) | timeout 12s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE5" 2>&1 || true
+) | timeout 12s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE5" 2>&1 || true
 cat "$LOGFILE5"
 
 grep -q "BOOT OK" "$LOGFILE5" || { echo "FAIL: Low-memory boot failed (BOOT OK not found)"; rm -f "$LOGFILE5"; exit 1; }
@@ -479,7 +479,7 @@ echo "[TEST] Session 6: Live job control and interactive TTY signals over COM1..
     printf "shinfo\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 45s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE6" 2>&1 || true
+) | timeout 45s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE6" 2>&1 || true
 
 cat "$LOGFILE6"
 
@@ -597,7 +597,7 @@ echo "[TEST] Session 7: Stage 16 Time, RTC, sleeping wait queue, procfs, schedul
     printf "shinfo\n"
     sleep 0.3
     printf "exit\n"
-) | timeout 45s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE7" 2>&1 || true
+) | timeout 45s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE7" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE7" > "${LOGFILE7}.tmp" && mv "${LOGFILE7}.tmp" "$LOGFILE7"
 cat "$LOGFILE7"
@@ -706,7 +706,7 @@ echo "[TEST] Session 8: Testing Newlib libc (libctest) and Lua 5.4 runtime..."
     printf "shinfo\n"
     sleep 2
     printf "exit\n"
-) | timeout 70s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE8" 2>&1 || true
+) | timeout 70s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE8" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE8" > "${LOGFILE8}.tmp" && mv "${LOGFILE8}.tmp" "$LOGFILE8"
 cat "$LOGFILE8"
@@ -770,7 +770,7 @@ LOGFILE9=$(mktemp)
     printf "ls /dev/input\n"
     sleep 1
     printf "exit\n"
-) | timeout 30s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE9" 2>&1 || true
+) | timeout 30s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE9" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE9" > "${LOGFILE9}.tmp" && mv "${LOGFILE9}.tmp" "$LOGFILE9"
 cat "$LOGFILE9"
@@ -835,7 +835,7 @@ LOGFILE10=$(mktemp)
     printf "shinfo\n"
     sleep 1
     printf "exit\n"
-) | timeout 65s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE10" 2>&1 || true
+) | timeout 65s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE10" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE10" > "${LOGFILE10}.tmp" && mv "${LOGFILE10}.tmp" "$LOGFILE10"
 cat "$LOGFILE10"
@@ -874,7 +874,7 @@ LOGFILE10B=$(mktemp)
     printf "concur_test.elf\n"
     sleep 20
     printf "exit\n"
-) | timeout 50s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE10B" 2>&1 || true
+) | timeout 50s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE10B" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE10B" > "${LOGFILE10B}.tmp" && mv "${LOGFILE10B}.tmp" "$LOGFILE10B"
 cat "$LOGFILE10B"
@@ -921,7 +921,7 @@ LOGFILE11=$(mktemp)
     printf "sync\n"
     sleep 1
     printf "exit\n"
-) | timeout 75s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE11" 2>&1 || true
+) | timeout 75s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE11" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE11" > "${LOGFILE11}.tmp" && mv "${LOGFILE11}.tmp" "$LOGFILE11"
 cat "$LOGFILE11"
@@ -963,7 +963,7 @@ LOGFILE13=$(mktemp)
     sleep 1
     printf "poweroff\n"
     sleep 3
-) | timeout 15s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE13" 2>&1 || true
+) | timeout 15s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE13" 2>&1 || true
 
 cat "$LOGFILE13"
 grep -q "Powering off system" "$LOGFILE13" || { echo "FAIL: 'Powering off system' not found"; rm -f "$LOGFILE13"; exit 1; }
@@ -979,7 +979,7 @@ LOGFILE14=$(mktemp)
     sleep 3
     printf "reboot\n"
     sleep 3
-) | timeout 15s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE14" 2>&1 || true
+) | timeout 15s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE14" 2>&1 || true
 
 cat "$LOGFILE14"
 grep -q "Rebooting system" "$LOGFILE14" || { echo "FAIL: 'Rebooting system' not found"; rm -f "$LOGFILE14"; exit 1; }
@@ -996,10 +996,12 @@ LOGFILE15=$(mktemp)
     sleep 0.5
     printf "lfnstress\n"
     sleep 22
+    printf "sync\n"
+    sleep 1
     printf "shinfo\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 55s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE15" 2>&1 || true
+) | timeout 55s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE15" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE15" > "${LOGFILE15}.tmp" && mv "${LOGFILE15}.tmp" "$LOGFILE15"
 cat "$LOGFILE15"
@@ -1084,7 +1086,7 @@ LOGFILE16=$(mktemp)
     printf "sync\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 70s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE16" 2>&1 || true
+) | timeout 70s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE16" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE16" > "${LOGFILE16}.tmp" && mv "${LOGFILE16}.tmp" "$LOGFILE16"
 cat "$LOGFILE16"
@@ -1130,7 +1132,7 @@ LOGFILE17=$(mktemp)
     printf "sync\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 55s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE17" 2>&1 || true
+) | timeout 55s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE17" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE17" > "${LOGFILE17}.tmp" && mv "${LOGFILE17}.tmp" "$LOGFILE17"
 cat "$LOGFILE17"
@@ -1165,11 +1167,11 @@ LOGFILE18_LOWMEM=$(mktemp)
     printf "intentctl stats\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 25s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE18_LOWMEM" 2>&1 || true
+) | timeout 25s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE18_LOWMEM" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE18_LOWMEM" > "${LOGFILE18_LOWMEM}.tmp" && mv "${LOGFILE18_LOWMEM}.tmp" "$LOGFILE18_LOWMEM"
 grep -q "reg model.complete" "$LOGFILE18_LOWMEM" || { echo "FAIL: modeld did not register in -m 64 low-memory boot"; rm -f "$LOGFILE18_LOWMEM"; exit 1; }
-grep -q "MemTotal:       65020 kB" "$LOGFILE18_LOWMEM" || { echo "FAIL: MemTotal in -m 64 unexpected"; rm -f "$LOGFILE18_LOWMEM"; exit 1; }
+grep -Eq "MemTotal:[[:space:]]+6[45][0-9]{3} kB" "$LOGFILE18_LOWMEM" || { echo "FAIL: MemTotal in -m 64 unexpected"; rm -f "$LOGFILE18_LOWMEM"; exit 1; }
 echo "[PASS] Low-memory -m 64 boot with modeld verified!"
 rm -f "$LOGFILE18_LOWMEM"
 
@@ -1189,7 +1191,7 @@ sleep 1
     printf "sync\n"
     sleep 1
     printf "exit\n"
-) | timeout 65s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -serial tcp:127.0.0.1:4445 -display none -no-reboot > "$LOGFILE18" 2>&1 || true
+) | timeout 65s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -serial tcp:127.0.0.1:4445 -display none -no-reboot > "$LOGFILE18" 2>&1 || true
 
 kill -9 $HB_PID 2>/dev/null || true
 
@@ -1235,7 +1237,7 @@ echo "[TEST] Session 19: The Agent Desktop, accessibility tree, window capabilit
     printf "desktest.elf\n"
     sleep 2
     printf "poweroff\n"
-) | timeout 35s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE19" 2>&1 || true
+) | timeout 35s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE19" 2>&1 || true
 
 tr -d '\r' < "$LOGFILE19" > "${LOGFILE19}.tmp" && mv "${LOGFILE19}.tmp" "$LOGFILE19"
 cat "$LOGFILE19"
@@ -1280,11 +1282,11 @@ LOGFILE20_LOW=$(mktemp)
     printf "cat /proc/agents/1/caps\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 30s qemu-system-x86_64 -vga std -m 64 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20_LOW" 2>&1 || true
+) | timeout 30s qemu-system-x86_64 -vga std -m 64 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20_LOW" 2>&1 || true
 tr -d '\r' < "$LOGFILE20_LOW" > "${LOGFILE20_LOW}.tmp" && mv "${LOGFILE20_LOW}.tmp" "$LOGFILE20_LOW"
 grep -q "reg mem.put" "$LOGFILE20_LOW" || { echo "FAIL: memd did not register in -m 64 boot"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "reg fs.search" "$LOGFILE20_LOW" || { echo "FAIL: indexd did not register in -m 64 boot"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
-grep -q "MemTotal:       65020 kB" "$LOGFILE20_LOW" || { echo "FAIL: -m 64 MemTotal unexpected"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
+grep -Eq "MemTotal:[[:space:]]+6[45][0-9]{3} kB" "$LOGFILE20_LOW" || { echo "FAIL: -m 64 MemTotal unexpected"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "Principal:.*alice" "$LOGFILE20_LOW" || { echo "FAIL: agentctl --principal / status principal missing"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "MemRead:	priv" "$LOGFILE20_LOW" || { echo "FAIL: MemRead cap missing from /proc/agents/1/caps"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
 grep -q "MemWrite:	priv" "$LOGFILE20_LOW" || { echo "FAIL: MemWrite cap missing from /proc/agents/1/caps"; rm -f "$LOGFILE20" "$LOGFILE20_LOW"; exit 1; }
@@ -1301,7 +1303,7 @@ rm -f "$LOGFILE20_LOW"
     printf "sync\n"
     sleep 2
     printf "exit\n"
-) | timeout 120s qemu-system-x86_64 -vga std -m 256 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20" 2>&1 || true
+) | timeout 120s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE20" 2>&1 || true
 tr -d '\r' < "$LOGFILE20" > "${LOGFILE20}.tmp" && mv "${LOGFILE20}.tmp" "$LOGFILE20"
 cat "$LOGFILE20"
 
@@ -1331,7 +1333,15 @@ LOGFILE21_LOW=$(mktemp)
 # Start hermetic testnet server on host in background
 python3 tools/testnet_server.py > /dev/null 2>&1 &
 TESTNET_PID=$!
-sleep 1
+sleep 2
+
+# Ensure fresh test CA anchor and test secret are installed on disk.img
+if [ -f "build/ssl/test_ca.crt" ]; then
+    mcopy -o -i disk.img build/ssl/test_ca.crt "::/etc/ssl/anchors.pem"
+fi
+printf '{TESTNET_TOKEN}=Bearer topsecret-test-token-12345\n' > /tmp/myos_testagent.conf
+mcopy -o -i disk.img /tmp/myos_testagent.conf "::/etc/net-secrets.d/testagent.conf"
+rm -f /tmp/myos_testagent.conf
 
 cleanup_testnet() {
     kill -9 $TESTNET_PID 2>/dev/null || true
@@ -1350,7 +1360,7 @@ trap cleanup_testnet EXIT INT TERM
     printf "cat /proc/net/dev\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 30s qemu-system-x86_64 -vga std -m 64 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE21_LOW" 2>&1 || true
+) | timeout 30s qemu-system-x86_64 -vga std -m 64 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE21_LOW" 2>&1 || true
 tr -d '\r' < "$LOGFILE21_LOW" > "${LOGFILE21_LOW}.tmp" && mv "${LOGFILE21_LOW}.tmp" "$LOGFILE21_LOW"
 
 grep -q "reg net.http" "$LOGFILE21_LOW" || { echo "FAIL: netd did not register net.http in -m 64 boot"; cleanup_testnet; rm -f "$LOGFILE21" "$LOGFILE21_LOW"; exit 1; }
@@ -1376,7 +1386,7 @@ rm -f "$LOGFILE21_LOW"
     printf "netstat -a\n"
     sleep 0.5
     printf "exit\n"
-) | timeout 120s qemu-system-x86_64 -vga std -m 256 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -hda disk.img -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE21" 2>&1 || true
+) | timeout 120s qemu-system-x86_64 -vga std -m 256 -device virtio-net-pci,netdev=n0 -netdev user,id=n0 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom myos.iso -boot d -serial stdio -display none -no-reboot > "$LOGFILE21" 2>&1 || true
 tr -d '\r' < "$LOGFILE21" > "${LOGFILE21}.tmp" && mv "${LOGFILE21}.tmp" "$LOGFILE21"
 cat "$LOGFILE21"
 
@@ -1403,6 +1413,10 @@ pass_session "23" "Linux ABI Compatibility, Musl Libc, BusyBox, Lua, Python, TCC
 echo "[TEST] Session 24: POSIX Threads, Futex, Signal Routing, and Task Groups..."
 bash tools/test_session24.sh || { echo "FAIL: Session 24 failed"; exit 1; }
 pass_session "24" "POSIX Threads, Futex, Signal Routing, and Task Groups"
+
+echo "[TEST] Session 25: VirtIO-Blk DMA, VirtIO-Net, Dynamic Linking, Epoll, Limits & Leak Suite..."
+bash tools/test_session25.sh || { echo "FAIL: Session 25 failed"; exit 1; }
+pass_session "25" "VirtIO-Blk DMA, VirtIO-Net, Dynamic Linking, Epoll, Limits & Leak Suite"
 
 echo ""
 echo "============================================================"

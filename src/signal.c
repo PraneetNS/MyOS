@@ -7,6 +7,7 @@
 #include "timer.h"
 #include "fpu.h"
 #include "agent.h"
+#include "epoll.h"
 #include <string.h>
 
 typedef enum {
@@ -36,6 +37,8 @@ void signal_init_proc(process_t* p) {
     if (!p) return;
     p->sig_pending = 0;
     p->sig_blocked = 0;
+    p->saved_sigmask = 0;
+    p->has_saved_sigmask = 0;
     p->alarm_ticks = 0;
     p->is_stopped = 0;
     p->stopped_reported = 0;
@@ -71,6 +74,7 @@ int sig_send(process_t* proc, int sig) {
     }
 
     proc->sig_pending |= sigmask(sig);
+    signalfd_notify_signal(proc);
 
     /* Wake up waiting process if deliverable (never prematurely wake uninterruptible kmutex/disk-IO waits) */
     if (proc->state == PROC_WAITING && !proc->uninterruptible_wait) {
@@ -259,7 +263,11 @@ void signal_handle_pending(struct registers* regs) {
     frame.sc.rflags = regs->rflags;
     frame.sc.rsp = regs->rsp;
     frame.sc.ss = regs->ss;
-    frame.sc.old_mask = me->sig_blocked;
+    frame.sc.old_mask = me->has_saved_sigmask ? me->saved_sigmask : me->sig_blocked;
+    if (me->has_saved_sigmask) {
+        me->sig_blocked = me->saved_sigmask;
+        me->has_saved_sigmask = 0;
+    }
     frame.sc.fpstate = sp + (uint64_t) offsetof(struct sigframe, fpu_state);
 
     fpu_save(me);

@@ -52,6 +52,7 @@ syscall_entry:
     andq $-16, %rsp
 
     cld
+    sti
     call syscall_dispatch
 
     movq %rbp, %rsp
