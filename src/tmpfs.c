@@ -150,7 +150,9 @@ static tmpfs_node_t* tmpfs_alloc_node(tmpfs_fs_t* fs, tmpfs_node_type_t type, ui
     node->type = type;
     node->mode = mode;
     node->ino = next_tmpfs_ino++;
+    node->nlink = (type == TMPFS_NODE_DIR) ? 2U : 1U;
     node->refcount = 1;
+    node->parent_node = NULL;
     node->fs = fs;
 
     uint32_t now = (uint32_t) rtc_get_boot_epoch();
@@ -358,6 +360,8 @@ static int tmpfs_op_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
         kmutex_unlock(&fs->lock);
         return -ENOMEM;
     }
+    new_node->parent_node = dir_node;
+    dir_node->nlink++;
 
     tmpfs_dirent_t* ent = (tmpfs_dirent_t*) kmalloc(sizeof(tmpfs_dirent_t));
     if (!ent) {
@@ -460,6 +464,7 @@ static int tmpfs_op_unlink(vnode_t* dir, const char* name) {
                 dir_node->children = curr->next;
             }
             tmpfs_node_t* target = curr->node;
+            if (target->nlink > 0) target->nlink--;
             kfree(curr);
             tmpfs_node_unref(target);
             kmutex_unlock(&fs->lock);
@@ -498,6 +503,7 @@ static int tmpfs_op_rmdir(vnode_t* dir, const char* name) {
                 dir_node->children = curr->next;
             }
             tmpfs_node_t* target = curr->node;
+            if (target->nlink > 0) target->nlink--;
             kfree(curr);
             tmpfs_node_unref(target);
             kmutex_unlock(&fs->lock);
@@ -529,6 +535,18 @@ static int tmpfs_op_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_
     if (!curr_old) {
         kmutex_unlock(&fs->lock);
         return -ENOENT;
+    }
+
+    /* Reject moving a directory into itself or any of its own descendants */
+    if (curr_old->node->type == TMPFS_NODE_DIR) {
+        tmpfs_node_t* anc = new_dnode;
+        while (anc) {
+            if (anc == curr_old->node) {
+                kmutex_unlock(&fs->lock);
+                return -EINVAL;
+            }
+            anc = anc->parent_node;
+        }
     }
 
     /* Check if destination exists in new_dir and replace it */
@@ -563,8 +581,13 @@ static int tmpfs_op_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_
     /* Update name and insert into new_dir */
     strncpy(curr_old->name, new_name, NAME_MAX);
     curr_old->name[NAME_MAX] = '\0';
+    if (new_dnode->next_cookie < 2) new_dnode->next_cookie = 2;
+    curr_old->cookie = new_dnode->next_cookie++;
     curr_old->next = new_dnode->children;
     new_dnode->children = curr_old;
+    if (curr_old->node->type == TMPFS_NODE_DIR) {
+        curr_old->node->parent_node = new_dnode;
+    }
 
     kmutex_unlock(&fs->lock);
     return 0;
@@ -692,7 +715,7 @@ static int tmpfs_op_stat(vnode_t* node, struct stat* st) {
     st->st_dev = 0;
     st->st_ino = tnode->ino;
     st->st_mode = tnode->mode;
-    st->st_nlink = tnode->refcount;
+    st->st_nlink = tnode->nlink ? tnode->nlink : 1U;
     st->st_size = tnode->size;
     st->st_blksize = FRAME_SIZE;
     st->st_blocks = (tnode->size + 511) / 512;
@@ -704,9 +727,14 @@ static int tmpfs_op_stat(vnode_t* node, struct stat* st) {
 }
 
 static int tmpfs_op_cleanup(vnode_t* node) {
-    if (!node || !node->fs_data) return 0;
-    tmpfs_node_t* tnode = (tmpfs_node_t*) node->fs_data;
-    tmpfs_node_unref(tnode);
+    if (!node) return 0;
+    if (node->fs_data) {
+        tmpfs_node_t* tnode = (tmpfs_node_t*) node->fs_data;
+        tmpfs_node_unref(tnode);
+    }
+    if (node->parent) {
+        vnode_unref(node->parent);
+    }
     return 0;
 }
 
@@ -728,6 +756,56 @@ const struct fs_ops tmpfs_ops = {
 int tmpfs_is_tmpfs_vnode(vnode_t* vn) {
     if (!vn) return 0;
     return vn->ops == &tmpfs_ops;
+}
+
+int tmpfs_link_vnode(vnode_t* target_vn, vnode_t* new_dir, const char* new_name) {
+    if (!target_vn || !new_dir || !new_name || !*new_name) return -EINVAL;
+    if (!tmpfs_is_tmpfs_vnode(target_vn) || !tmpfs_is_tmpfs_vnode(new_dir)) return -EXDEV;
+    tmpfs_node_t* tnode = (tmpfs_node_t*) target_vn->fs_data;
+    tmpfs_node_t* dnode = (tmpfs_node_t*) new_dir->fs_data;
+    if (!tnode || !dnode || dnode->type != TMPFS_NODE_DIR) return -ENOTDIR;
+    if (tnode->type == TMPFS_NODE_DIR) return -EPERM;
+    if (tnode->fs != dnode->fs) return -EXDEV;
+
+    tmpfs_fs_t* fs = dnode->fs;
+    kmutex_lock(&fs->lock);
+
+    tmpfs_dirent_t* curr = dnode->children;
+    while (curr) {
+        if (strcmp(curr->name, new_name) == 0) {
+            kmutex_unlock(&fs->lock);
+            return -EEXIST;
+        }
+        curr = curr->next;
+    }
+
+    tmpfs_dirent_t* ent = (tmpfs_dirent_t*) kmalloc(sizeof(tmpfs_dirent_t));
+    if (!ent) {
+        kmutex_unlock(&fs->lock);
+        return -ENOMEM;
+    }
+    strncpy(ent->name, new_name, NAME_MAX);
+    ent->name[NAME_MAX] = '\0';
+    if (dnode->next_cookie < 2) dnode->next_cookie = 2;
+    ent->cookie = dnode->next_cookie++;
+    ent->node = tnode;
+    tmpfs_node_ref(tnode);
+    tnode->nlink++;
+    ent->next = dnode->children;
+    dnode->children = ent;
+
+    kmutex_unlock(&fs->lock);
+    return 0;
+}
+
+int tmpfs_chmod_vnode(vnode_t* vn, uint32_t mode) {
+    if (!vn || !tmpfs_is_tmpfs_vnode(vn) || !vn->fs_data) return 0;
+    tmpfs_node_t* tnode = (tmpfs_node_t*) vn->fs_data;
+    tmpfs_fs_t* fs = tnode->fs;
+    kmutex_lock(&fs->lock);
+    tnode->mode = (tnode->mode & S_IFMT) | (mode & 07777U);
+    kmutex_unlock(&fs->lock);
+    return 0;
 }
 
 int tmpfs_mount(const char* mount_path) {

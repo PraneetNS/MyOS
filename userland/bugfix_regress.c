@@ -83,6 +83,33 @@ static void test_tmpfs_readdir_unlink_all(void) {
 
 }
 
+static void test_tmpfs_hardlink_chmod_renameloop(void) {
+
+    int fd = open("/tmp/hl_src", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd >= 0) { write(fd, "HLINK", 5); close(fd); }
+    int lr = link("/tmp/hl_src", "/tmp/hl_dst");
+    struct stat st;
+    int s1 = stat("/tmp/hl_dst", &st);
+    int c1 = chmod("/tmp/hl_dst", 0751);
+    struct stat st2;
+    stat("/tmp/hl_dst", &st2);
+    unlink("/tmp/hl_src");
+    char buf[16] = {0};
+    int rfd = open("/tmp/hl_dst", O_RDONLY);
+    int nr = (rfd >= 0) ? (int)read(rfd, buf, 5) : -1;
+    if (rfd >= 0) close(rfd);
+    unlink("/tmp/hl_dst");
+    CHECK(lr == 0 && s1 == 0 && st.st_nlink == 2 && nr == 5 && memcmp(buf, "HLINK", 5) == 0, "tmpfs hard link preserves nlink and data");
+    CHECK(c1 == 0 && (st2.st_mode & 0777) == 0751, "tmpfs chmod persists mode bits");
+    mkdir("/tmp/rloop", 0755);
+    mkdir("/tmp/rloop/sub", 0755);
+    int rr = rename("/tmp/rloop", "/tmp/rloop/sub/moved");
+    CHECK(rr == -1 && errno == EINVAL, "tmpfs rename dir into descendant returns EINVAL");
+    rmdir("/tmp/rloop/sub");
+    rmdir("/tmp/rloop");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -91,6 +118,8 @@ int main(void) {
     test_tmpfs_vnode_refcount_leak();
 
     test_tmpfs_readdir_unlink_all();
+
+    test_tmpfs_hardlink_chmod_renameloop();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

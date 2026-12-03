@@ -2118,11 +2118,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) (ret ? ret : -ENOENT);
                 break;
             }
-            vnode_unref(vn);
             if (me->agent_id > 0 && resolved_canon[0]) {
                 int aerr = agent_check_access(me, CAP_FS_WRITE, resolved_canon, "chmod_chown");
-                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                if (aerr < 0) {
+                    vnode_unref(vn);
+                    regs->eax = (uint32_t) aerr;
+                    break;
+                }
             }
+            if ((regs->eax == 90 || regs->eax == 268) && tmpfs_is_tmpfs_vnode(vn)) {
+                uint32_t mode_arg = (regs->eax == 90) ? (uint32_t) regs->ecx : (uint32_t) regs->edx;
+                tmpfs_chmod_vnode(vn, mode_arg);
+            }
+            vnode_unref(vn);
             regs->eax = 0;
             break;
         }
@@ -4364,8 +4372,30 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
-            /* Hard links are not supported on FAT16 */
-            regs->eax = (uint32_t) -EPERM;
+            /* Support hard links on tmpfs; FAT16 does not support hard links (-EPERM) */
+            vnode_t* old_vn = 0;
+            int follow_old = (regs->eax == 265 && (regs->edi & AT_SYMLINK_FOLLOW)) ? 1 : 0;
+            int lret = vfs_resolve_path_ex(oldpath, old_base, &old_vn, follow_old, 0, 0);
+            if (lret != 0 || !old_vn) {
+                regs->eax = (uint64_t) (lret ? lret : -ENOENT);
+                break;
+            }
+            vnode_t* new_dir = 0;
+            char new_name[NAME_MAX + 1];
+            lret = vfs_resolve_parent_ex(newpath, new_base, &new_dir, new_name, sizeof(new_name), 0, 0);
+            if (lret != 0 || !new_dir) {
+                vnode_unref(old_vn);
+                regs->eax = (uint64_t) (lret ? lret : -ENOENT);
+                break;
+            }
+            if (tmpfs_is_tmpfs_vnode(old_vn) && tmpfs_is_tmpfs_vnode(new_dir)) {
+                lret = tmpfs_link_vnode(old_vn, new_dir, new_name);
+            } else {
+                lret = -EPERM;
+            }
+            vnode_unref(old_vn);
+            vnode_unref(new_dir);
+            regs->eax = (uint64_t) lret;
             break;
         }
 

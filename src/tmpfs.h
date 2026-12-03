@@ -34,10 +34,14 @@ typedef struct tmpfs_node {
     uint32_t size;
     uint32_t mode;
     uint32_t ino;
+    uint32_t nlink;
     int refcount;
     uint32_t atime;
     uint32_t mtime;
     uint32_t ctime;
+
+    /* Parent directory node (for directory ancestor / rename loop check) */
+    struct tmpfs_node* parent_node;
 
     /* Directory entries (if type == TMPFS_NODE_DIR) */
     tmpfs_dirent_t* children;
@@ -63,5 +67,7 @@ void tmpfs_node_unref(tmpfs_node_t* node);
 extern const struct fs_ops tmpfs_ops;
 int tmpfs_is_tmpfs_vnode(vnode_t* vn);
 int tmpfs_create_socket_node(vnode_t* dir, const char* name, void* sock_ptr, vnode_t** out_vn);
+int tmpfs_link_vnode(vnode_t* target_vn, vnode_t* new_dir, const char* new_name);
+int tmpfs_chmod_vnode(vnode_t* vn, uint32_t mode);
 
 #endif /* TMPFS_H */
