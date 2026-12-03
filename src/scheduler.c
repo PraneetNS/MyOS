@@ -11,6 +11,7 @@
 #include "console.h"
 #include "signal.h"
 #include "agent.h"
+#include "stress.h"
 #include "futex.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -95,6 +96,9 @@ void wake_waiters_for(int pid) {
 
 static int time_slice_for(process_t* p) {
     if (!p) return 10;
+#ifdef MYOS_STRESS
+    return stress_random_timeslice();
+#endif
     int n = p->nice;
     if (n < -20) n = -20;
     if (n > 19) n = 19;
@@ -103,7 +107,8 @@ static int time_slice_for(process_t* p) {
     return slice;
 }
 
-static void reap_zombie_threads(void) {
+void scheduler_reap_zombie_threads(void) {
+    if (in_interrupt()) return;
     for (int i = 1; i < MAX_PROCESSES; i++) {
         process_t* p = process_table_entry(i);
         if (p && p != current && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
@@ -114,7 +119,9 @@ static void reap_zombie_threads(void) {
 
 void scheduler_yield(void) {
     if (!started || !current) return;
-    reap_zombie_threads();
+    if (current->kmutex_held_count == 0) {
+        scheduler_reap_zombie_threads();
+    }
     agent_killswitch_check_deferred();
     uint32_t f = irq_save();
     process_t* next = pick_next_from(process_index(current));
@@ -136,7 +143,6 @@ void scheduler_tick(void) {
     if (!started) return;
     /* Never preempt a task that is mid-exit (exiting/PROC_ZOMBIE) or mid-sleep (PROC_WAITING) */
     if (current && (current->state != PROC_READY || current->exiting)) return;
-    reap_zombie_threads();
 
     agent_killswitch_check_deferred();
 
@@ -451,23 +457,55 @@ void scheduler_wait_or_idle(process_t* me) {
 }
 
 void scheduler_wait_for(int child_pid) {
+    MIGHT_SLEEP("scheduler_wait_for");
     process_t* me = current;
     me->state = PROC_WAITING;
     me->waiting_for_pid = child_pid;
     scheduler_wait_or_idle(me);
     me->waiting_for_pid = -999;
+    STRESS_PREEMPT("after_wait_for", 8);
+}
+
+void scheduler_sleep_waitpid_irq(int child_pid, uint64_t saved_flags) {
+    process_t* me = current;
+    me->state = PROC_WAITING;
+    me->waiting_for_pid = child_pid;
+    scheduler_wait_or_idle(me);
+    me->waiting_for_pid = -999;
+    irq_restore(saved_flags);
+    STRESS_PREEMPT("after_wait_for", 8);
 }
 
 void scheduler_wait_channel(void* channel) {
+    MIGHT_SLEEP("scheduler_wait_channel");
     process_t* me = current;
     me->state = PROC_WAITING;
     me->wait_channel = channel;
     scheduler_wait_or_idle(me);
     me->wait_channel = 0;
     me->num_poll_channels = 0;
+    STRESS_PREEMPT("after_wait_channel", 8);
+}
+
+void scheduler_sleep_channel_irq(void* channel, uint64_t saved_flags) {
+    process_t* me = current;
+    me->state = PROC_WAITING;
+    me->wait_channel = channel;
+    scheduler_wait_or_idle(me);
+    me->wait_channel = 0;
+    me->num_poll_channels = 0;
+    irq_restore(saved_flags);
+    STRESS_PREEMPT("after_wait_channel", 8);
+}
+
+static volatile uint64_t s_wake_epoch = 0;
+
+uint64_t scheduler_wake_epoch(void) {
+    return s_wake_epoch;
 }
 
 void scheduler_wait_poll(void) {
+    MIGHT_SLEEP("scheduler_wait_poll");
     process_t* me = current;
     if (!me) return;
     me->state = PROC_WAITING;
@@ -475,9 +513,23 @@ void scheduler_wait_poll(void) {
     scheduler_wait_or_idle(me);
     me->wait_channel = 0;
     me->num_poll_channels = 0;
+    STRESS_PREEMPT("after_wait_poll", 8);
+}
+
+void scheduler_sleep_poll_irq(uint64_t saved_flags) {
+    process_t* me = current;
+    if (!me) { irq_restore(saved_flags); return; }
+    me->state = PROC_WAITING;
+    me->wait_channel = 0;
+    scheduler_wait_or_idle(me);
+    me->wait_channel = 0;
+    me->num_poll_channels = 0;
+    irq_restore(saved_flags);
+    STRESS_PREEMPT("after_wait_poll", 8);
 }
 
 void scheduler_wait_until(volatile int* flag, void* channel) {
+    MIGHT_SLEEP("scheduler_wait_until");
     for (;;) {
         asm volatile ("cli");
         if (*flag) {
@@ -495,6 +547,7 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
             asm volatile ("sti; hlt");
             continue;
         }
+        STRESS_CHECK_SLEEP_COND(*flag != 0, "scheduler_wait_until");
         me->state = PROC_WAITING;
         me->wait_channel = channel;
         me->uninterruptible_wait = 1;
@@ -523,6 +576,8 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
 
 void scheduler_wake_channel(void* channel) {
     if (!channel) return;
+    uint64_t wf = irq_save();
+    s_wake_epoch++;
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING) continue;
@@ -543,5 +598,7 @@ void scheduler_wake_channel(void* channel) {
             }
         }
     }
+    irq_restore(wf);
+    STRESS_PREEMPT("after_wake_channel", 8);
 }
 

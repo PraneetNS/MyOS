@@ -8,6 +8,7 @@
 #include "vmm.h"
 #include "serial.h"
 #include "uaccess.h"
+#include "stress.h"
 #include "signal.h"
 #include <errno.h>
 
@@ -216,6 +217,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             }
         }
 
+        MIGHT_SLEEP("futex_wait");
         while (!w->woken) {
             if (has_timeout && timer_get_ticks() >= deadline) {
                 break;
@@ -223,6 +225,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             if (cur->sig_pending & ~cur->sig_blocked) {
                 break;
             }
+            STRESS_CHECK_SLEEP_COND(w->woken != 0, "futex_wait");
             scheduler_yield();
         }
 
