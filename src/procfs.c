@@ -30,6 +30,7 @@ static vnode_t proc_meminfo_vnode;
 static vnode_t proc_uptime_vnode;
 static vnode_t proc_version_vnode;
 static vnode_t proc_cpuinfo_vnode;
+static vnode_t proc_stat_vnode;
 static vnode_t proc_mounts_vnode;
 static vnode_t proc_global_cmdline_vnode;
 static vnode_t proc_pci_vnode;
@@ -228,10 +229,40 @@ static int proc_uptime_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 /* /proc/version */
 static int proc_version_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
-    const char* text = "Linux version 6.1.0-myos (gcc 13.2.0) #1 SMP PREEMPT Thu Oct 15 2026 x86_64 GNU/Linux\n";
-    int len = 0;
-    while (text[len]) len++;
+    char text[160];
+    int len = ksnprintf(text, sizeof(text),
+        "MyOS version 6.1.0-myos (gcc " __VERSION__ ") #1 UP PREEMPT " __DATE__ " " __TIME__ " x86_64 (Linux-compat ABI)\n");
     return procfs_read_helper(text, len, offset, buf, count);
+}
+
+/* /proc/stat (single-CPU UP accounting) */
+static int proc_stat_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    char text[512];
+    int pos = 0;
+    uint32_t ticks = timer_get_ticks();
+    uint32_t idle = timer_get_idle_ticks();
+    uint32_t busy = (ticks > idle) ? (ticks - idle) : 0;
+    uint32_t user_ticks = busy / 2;
+    uint32_t sys_ticks = busy - user_ticks;
+    uint32_t running = 0, blocked = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        process_t* p = process_table_entry(i);
+        if (!p || p->state == PROC_UNUSED) continue;
+        if (p->state == PROC_READY) running++;
+        else if (p->state == PROC_WAITING) blocked++;
+    }
+    pos = ksnprintf(text, sizeof(text),
+        "cpu  %u 0 %u %u 0 0 0 0 0 0\n"
+        "cpu0 %u 0 %u %u 0 0 0 0 0 0\n"
+        "ctxt %u\n"
+        "processes %u\n"
+        "procs_running %u\n"
+        "procs_blocked %u\n",
+        user_ticks, sys_ticks, idle,
+        user_ticks, sys_ticks, idle,
+        ticks, (uint32_t)running + blocked, running, blocked);
+    return procfs_read_helper(text, pos, offset, buf, count);
 }
 
 static inline void proc_cpuid(uint32_t code, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
@@ -269,6 +300,7 @@ static int proc_cpuinfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
     append_uint(text, &pos, sizeof(text), model);
     append_str(text, &pos, sizeof(text), "\nstepping\t: ");
     append_uint(text, &pos, sizeof(text), stepping);
+    append_str(text, &pos, sizeof(text), "\ncpu cores\t: 1\nsiblings\t: 1\napicid\t\t: 0");
     append_str(text, &pos, sizeof(text), "\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 mmx fxsr sse sse2 lm nx");
 
     uint32_t max_leaf = 0;
@@ -439,6 +471,11 @@ static const struct fs_ops uptime_ops = {
 
 static const struct fs_ops version_ops = {
     .read = proc_version_read,
+    .stat = procfs_file_stat
+};
+
+static const struct fs_ops stat_ops = {
+    .read = proc_stat_read,
     .stat = procfs_file_stat
 };
 
@@ -1553,6 +1590,11 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_cpuinfo_vnode);
         return 0;
     }
+    if (streq(name, "stat")) {
+        *out = &proc_stat_vnode;
+        vnode_ref(&proc_stat_vnode);
+        return 0;
+    }
     if (streq(name, "mounts")) {
         *out = &proc_mounts_vnode;
         vnode_ref(&proc_mounts_vnode);
@@ -1693,9 +1735,14 @@ static int proc_root_readdir(vnode_t* dir, uint32_t index, struct dirent* entry)
         int p = 0; append_str(entry->d_name, &p, sizeof(entry->d_name), "sys");
         return 1;
     }
+    if (index == 13) {
+        entry->d_ino = 21; entry->d_type = 1; entry->d_size = 0;
+        int p = 0; append_str(entry->d_name, &p, sizeof(entry->d_name), "stat");
+        return 1;
+    }
 
-    /* index >= 13 corresponds to active processes */
-    uint32_t target_idx = index - 13;
+    /* index >= 14 corresponds to active processes */
+    uint32_t target_idx = index - 14;
     uint32_t active_count = 0;
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t* p = process_table_entry(i);
@@ -1773,6 +1820,13 @@ void procfs_init(void) {
     proc_cpuinfo_vnode.ops = &cpuinfo_ops;
     proc_cpuinfo_vnode.refcount = 1000;
     proc_cpuinfo_vnode.parent = &proc_root_vnode;
+
+    proc_stat_vnode.type = VNODE_FILE;
+    proc_stat_vnode.size = 0;
+    proc_stat_vnode.fs_data = 0;
+    proc_stat_vnode.ops = &stat_ops;
+    proc_stat_vnode.refcount = 1000;
+    proc_stat_vnode.parent = &proc_root_vnode;
 
     proc_mounts_vnode.type = VNODE_FILE;
     proc_mounts_vnode.size = 0;

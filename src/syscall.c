@@ -3001,7 +3001,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             memcpy(kuts.sysname, "MyOS", 5);
             memcpy(kuts.nodename, "myos", 5);
             memcpy(kuts.release, "6.1.0-myos", 11);
-            memcpy(kuts.version, "#1 SMP PREEMPT_DYNAMIC x86_64", 30);
+            /* Honest single-core non-SMP kernel version with real compiler build timestamp */
+            ksnprintf(kuts.version, sizeof(kuts.version), "#1 UP PREEMPT %s %s x86_64", __DATE__, __TIME__);
             memcpy(kuts.machine, "x86_64", 7);
             memcpy(kuts.domainname, "(none)", 7);
             copy_to_user(ubuf, &kuts, sizeof(kuts));
