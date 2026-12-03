@@ -18,8 +18,9 @@ sha256sum -c SHA256SUMS
 
 ### 2. Boot under QEMU (Linux, macOS, WSL)
 ```bash
-qemu-system-x86_64 -m 256 -cdrom myos.iso -drive file=disk.img,format=raw \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+qemu-system-x86_64 -m 256 -cdrom myos.iso \
+    -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 ```
 
 ### 3. Local One-Liner to Reproduce CI Locally
@@ -112,17 +113,18 @@ flowchart TD
 
 ---
 
-## 🐧 Linux x86-64 ABI Compatibility & Real Software
+## 🐧 What Runs Now — Linux x86-64 ABI Compatibility & Real Software
 
 MyOS implements the **Linux x86-64 native syscall ABI** as its primary userland interface alongside MyOS-specific capability extensions (1000+):
-- **Native Monolithic Kernel**: Syscalls execute directly via the `syscall` / `sysretq` instruction pair in Ring 0 with unmapped kernel stack guard pages and thread-local storage (`arch_prctl`).
-- **Standard Toolchain & Binary Compatibility**: Directly executes standard static x86-64 ELF binaries built with musl libc:
-  - **Musl Libc**: Full support for static musl binaries (stdio, malloc/mmap, stat, symlinks, fork, pipes, signals).
-  - **BusyBox 1.36.1**: Full multi-call Unix userland (`ash`, `sed`, `awk`, `sort`, `uniq`, `tr`, `cut`, `xargs`, `tar`, `gzip`, `find`, `diff`, `cp -r`, `ln -s`, `chmod`, `date`).
+- **Native Monolithic Kernel**: Syscalls execute directly via `syscall` / `sysretq` in Ring 0 with unmapped kernel stack guard pages, SMEP/SMAP, `KHEAP_DEBUG` canary/free-poisoning, thread-local storage (`arch_prctl`), IRQ-driven `virtio-blk` DMA (with ATA PIO fallback), 2 MB hash+LRU buffer cache with sequential read-ahead, deferred shadow-buffered framebuffer console, and shared PCI IRQ `virtio-net`.
+- **Standard Toolchain & Binary Compatibility**: Directly executes both **static** and **dynamically linked (`PT_INTERP`)** x86-64 ELF binaries built with musl libc:
+  - **Dynamic Linking (`ld-musl-x86_64.so.1`)**: PIE + ASLR, `dlopen`/`dlsym`, `GNU_RELRO` + `BIND_NOW` enforcement, W^X policy, sandboxed `PT_INTERP`/`dlopen` capability checks, and `LD_PRELOAD`/`LD_LIBRARY_PATH` stripping for agents (`hello_dyn`, `busybox_dyn`).
+  - **POSIX Threads & Modern Event Loops**: Full `clone`/`futex` (`pthreads`), `epoll` (TCP loopback, PTYs, `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`, nested epoll + `-ELOOP`, `epoll_pwait`), `eventfd`, `timerfd`, `signalfd`, `flock`, `ppoll`, `pselect6`, `dup3`, `accept4`, `pipe2`, plus per-process `RLIMIT_NOFILE` and per-agent fd/watch caps.
+  - **BusyBox 1.36.1 (static & dynamic)**: Full multi-call Unix userland; upstream testsuite executed inside MyOS (`busybox ash ./runtest`): **892 PASS / 39 FAIL / 4 SKIPPED / 1 UNTESTED** (vs host Linux baseline 912 PASS / 19 FAIL with the same binary).
   - **Lua 5.4.6**: Full scripting engine.
   - **MicroPython 3.4.0**: Python 3.4-compatible subset runtime (minimal unix build).
   - **Tiny C Compiler (TCC) 0.9.28rc**: **Self-hosting** C compiler running directly inside MyOS, compiling C programs into native static ELF64 binaries on disk.
-- **Precise Syscall Coverage**: 148 Linux syscalls implemented or cleanly stubbed (covering 100% of the surface required for the software above). All unimplemented Linux syscalls safely return `-ENOSYS` with rate-limited serial logging. See [docs/linux_compat.md](docs/linux_compat.md) for the full matrix.
+- **Precise Syscall Coverage**: **165 Linux 6.1 syscalls (36.6%)** implemented or cleanly stubbed. All unimplemented Linux syscalls safely return `-ENOSYS` with rate-limited serial logging. See [docs/linux_compat.md](docs/linux_compat.md) for the full matrix and BusyBox diff table.
 
 ---
 

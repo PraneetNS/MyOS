@@ -57,16 +57,36 @@ Profiling of the unoptimized `execve` revealed that ELF mapping consumed ~193M c
 
 ---
 
-## 4. Key Architectural Insights for Planned Page Cache (Architectural Projection)
+## 4. Stage A.2 & A.3 Implemented Optimizations (Deferred FB Flush + VirtIO-Blk DMA + 2MB Bcache)
 
-> [!IMPORTANT] Architectural Projection
-> The performance metrics below represent projected gains based on micro-architectural modeling of single-page header parsing and zero-copy page frame sharing.
+The optimizations projected above have now been implemented and measured on both QEMU TCG and KVM:
 
-1. **Elimination of Eager File Reads (Projected ~90% Speedup for Execve)**:
-   - Currently, `sys_execve()` eagerly reads the entire binary into a kernel heap buffer (`1.22 MB` via ATA PIO), which accounts for **99.6% of execve latency** under KVM and **88.1%** under TCG.
-   - With a Unified Page Cache, `execve` will read **only the first 4KB page** (containing the ELF header and program headers), instantiate the file-backed VMAs, and immediately return.
-   - **Projected Impact**: `busybox.elf` execve startup will drop from **15.9 billion cycles to ~150M cycles under KVM** (an immediate **~99% reduction** in execve latency).
-2. **Page Cache Frame Sharing**:
-   - Multiple instances of `busybox` or multi-agent workers currently re-read identical code segments from disk. A page-aligned physical frame cache indexed by `(vnode, page_index)` will allow concurrent processes to share the same physical text frames read-only, eliminating redundant ATA disk transfers and reducing RAM consumption.
-3. **Cluster-Sized Read-Ahead**:
-   - Pairing the page cache with a 4-page (16KB) or 8-page (32KB) read-ahead on sequential demand faults will amortize the per-sector ATA command overhead.
+### 4.1 Console Hot-Path & Deferred Framebuffer Flush (A.2)
+- Routine kernel diagnostics (`execve`, `fork`, `scheduler`, syscalls, drivers, daemons) were moved to serial/ring-buffer only, leaving the framebuffer exclusively for boot/panic/userland TTY output.
+- The graphical framebuffer console (`src/console.c`) now scrolls in a RAM shadow buffer using 64-bit `rep movsq`/`rep stosq` and marks dirty text rows, flushing dirty rows to VRAM at most once per timer tick (100 Hz) or idle.
+- **10,000-line print flood vs concurrent 50ms sleeper (`conbench.elf`, KVM)**:
+  - **Before**: `total_ms=52000`, `max_sched_overshoot_ms=80`, `mean_sched_overshoot_ms=80` (88.79s wall)
+  - **After**: `total_ms=12600`, `max_sched_overshoot_ms=60`, `mean_sched_overshoot_ms=10` (25.17s wall; **4.1x faster print throughput, 8x lower mean scheduler latency**)
+
+### 4.2 Legacy VirtIO-Blk PCI Driver, 2 MB Hash+LRU Bcache & Header-Only ELF Load (A.3)
+- Implemented `src/virtio_blk.c` behind `src/blkdev.c` (DMA virtqueue, shared PCI IRQ 11 chaining with `virtio-net`, sleep wait-queue completion, multi-sector chained transfers up to 128 KB, `VIRTIO_BLK_T_FLUSH`, strict bounds validation; ATA PIO preserved as automatic fallback).
+- Expanded `bcache` (`src/bcache.c`) to 2048 KB configurable (4096 × 512 B blocks, 2048-bucket O(1) hash + LRU, 16–32 KB sequential read-ahead, coalesced 128 KB dirty writeback) and switched `SYS_EXEC` to header-only 16 KB ELF inspection with demand-paged segments.
+
+#### 100 MB Sequential Raw Disk Throughput (`blktest.elf`, `verify_errs=0`)
+| Driver & Accel | Transfer Size | Write Time (Throughput) | Read Time (Throughput) | Completion |
+| :--- | :---: | :---: | :---: | :---: |
+| **virtio-blk (KVM)** | 100 MB | **240 ms (416.6 MB/s)** | **140 ms (714.2 MB/s)** | 1,706 reqs / 1,706 IRQs (DMA) |
+| **virtio-blk (TCG)** | 100 MB | **190 ms (526.3 MB/s)** | **180 ms (555.5 MB/s)** | 1,706 reqs / 1,706 IRQs (DMA) |
+| **ata-pio (TCG)** | 100 MB | 19,280 ms (5.1 MB/s) | 18,910 ms (5.2 MB/s) | Per-word PIO |
+| **ata-pio (KVM)** | 10 MB* | 34,220 ms (0.29 MB/s) | 37,880 ms (0.26 MB/s) | ~5.2M PIO VMEXITs |
+
+*\*ATA PIO under KVM incurs ~262,144 `inw`/`outw` VMEXITs per 512 KB (~721s projected for 100 MB); measured at 10 MB.*
+
+#### Dynamic Binary `execve` & Per-Page-Fault Cost (`hello_dyn` & `busybox_dyn true`): BEFORE vs AFTER
+| Binary & Mode | `execve` Cycles (BEFORE: ATA PIO) | `execve` Cycles (AFTER: virtio-blk + 2MB bcache + hdr-only) | Speedup | Mean Cycles/Page Fault (BEFORE → AFTER) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`hello_dyn` (KVM)** | 10,294,918,081 | **51,639,008** | **199x** | 45,709,995 → **654,435** (70x) |
+| **`busybox_dyn true` (KVM)** | 24,629,941,503 | **12,786,623** | **1,926x** | 49,590,799 → **251,994** (197x) |
+| **`hello_dyn` (TCG)** | 1,127,680,117 | **15,657,216** | **72x** | 6,266,155 → **995,334** (6.3x) |
+| **`busybox_dyn true` (TCG)** | 2,620,180,725 | **8,542,165** | **307x** | 6,758,566 → **823,664** (8.2x) |
+

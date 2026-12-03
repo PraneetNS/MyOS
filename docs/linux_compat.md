@@ -17,24 +17,61 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 | Category | Count | Percentage | Description |
 |---|---|---|---|
 | **Total Linux 6.1 Syscalls** | **451** | **100.0%** | Full Linux 6.1 x86-64 table (`sys_call_table`, 0..450) |
-| **Implemented / Stubbed** | **148** | **32.8%** | Native Linux semantics or conformant stubs |
-| **Unimplemented (`-ENOSYS`)** | **303** | **67.2%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
+| **Implemented / Stubbed** | **165** | **36.6%** | Native Linux semantics or conformant stubs (including Stage B epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) |
+| **Unimplemented (`-ENOSYS`)** | **286** | **63.4%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
 | **MyOS-Specific Syscalls (1000+)** | **22** | — | Ring 0 agent capability, intent bus, audit, and model extensions |
 
 > [!NOTE]
-> **Honest Labeling Note**: MyOS does *not* implement the full Linux kernel (which spans over 450 syscalls including namespaces, cgroups, bpf, io_uring, and kvm). Instead, MyOS implements **148 Linux x86-64 syscalls (32.8% of Linux 6.1)**. This 148-syscall subset covers 100% of the syscalls exercised by static musl libc, BusyBox 1.36.1, Lua 5.4.6, MicroPython 3.4.0, and Tiny C Compiler (TCC).
+> **Honest Labeling Note**: MyOS does *not* implement the full Linux kernel (which spans over 450 syscalls including namespaces, cgroups, bpf, io_uring, and kvm). Instead, MyOS implements **165 Linux x86-64 syscalls (36.6% of Linux 6.1)**. This 165-syscall subset covers static and dynamic musl libc (`ld-musl-x86_64.so.1` + `dlopen`), BusyBox 1.36.1 (static & dynamic), Lua 5.4.6, MicroPython 3.4.0, Tiny C Compiler (TCC), POSIX threads (`clone`/`futex`), and full `epoll` event loops.
 
 ---
 
-## Supported Software Suites (Verified Passing in Session 23)
+## Supported Software Suites (Verified Passing in Sessions 23–25)
 
 | Software | Variant / Version | Status | Notes |
 |---|---|---|---|
-| **Musl Libc** | Static binaries | **PASS** | Stdio, malloc/mmap, stat, symlinks, fork, pipes, waitpid, signals |
-| **BusyBox** | 1.36.1 (static musl) | **PASS** | 26-case smoke test (ash, sed, awk, sort, uniq, tr, cut, xargs, tar, gzip, find -exec, diff, cp -r, ln -s, chmod, date, etc.); upstream testsuite: 925 passed, 6 failed, 4 skipped (see Known test failures below) |
+| **Musl Libc** | Static & Dynamic (`ld-musl-x86_64.so.1`) | **PASS** | `PT_INTERP`, PIE + ASLR, `dlopen`/`dlsym`, `GNU_RELRO` + `BIND_NOW`, `pthreads`/`futex`, `epoll`/`eventfd`/`timerfd`/`signalfd` |
+| **BusyBox** | 1.36.1 (static & dynamic musl) | **PASS** | In-MyOS VM upstream testsuite (`busybox ash ./runtest`): **892 PASS, 39 FAIL, 4 SKIPPED, 1 UNTESTED** (of 936); host Linux baseline with same binary: 912 PASS, 19 FAIL, 4 SKIPPED, 1 UNTESTED (see breakdown below) |
 | **Lua** | 5.4.6 (static musl) | **PASS** | Full language interpreter, expression evaluation (`6*7 = 42`) |
 | **MicroPython** | MicroPython 3.4.0 unix minimal | **PASS** | Python 3.4-compatible subset, AST execution, `sys.version`, standard objects, math |
 | **TCC (Tiny C Compiler)** | 0.9.28rc (static musl) | **PASS** | **Self-hosting**: compiles `/hello.c` to static ELF64 on MyOS and executes natively |
+
+---
+
+## Dynamic Linking (`PT_INTERP` & musl `ld.so`)
+
+MyOS supports native ELF64 dynamic linking via `PT_INTERP` (verified with `/lib/ld-musl-x86_64.so.1`, `/bin/hello_dyn`, `/bin/busybox_dyn`, and `dlopen` of `/lib/libhello.so`):
+
+### Supported
+- **Dual-image `execve()` loader**: Header-only (16 KB) inspection of the main executable (`ET_EXEC` or `ET_DYN` PIE) and its `PT_INTERP` interpreter (`ET_DYN`), demand-paged into separate ASLR virtual regions (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE`, `AT_ENTRY`, `AT_PAGESZ`, `AT_RANDOM`, `AT_SECURE`).
+- **Runtime `dlopen` / `dlsym` / `dlclose`**: Shared library loading with `mmap(MAP_PRIVATE | MAP_FIXED)` file-backed VMAs and `mprotect` relocation hardening.
+- **`GNU_RELRO` + `BIND_NOW` enforcement**: `mprotect(..., PROT_READ)` updates both VMA permissions and hardware x86-64 PTEs (`~PAGE_RW` + `invlpg`); post-relocation GOT writes fault with `SIGSEGV`.
+- **Sandbox enforcement inside agents**: `PT_INTERP` requires `CAP_EXEC`; `dlopen` requires `CAP_FS_READ` + `CAP_EXEC` (`mmap_exec`); `LD_PRELOAD` and `LD_LIBRARY_PATH` are stripped in `execve` + `AT_SECURE=1`; W^X denies `PROT_WRITE | PROT_EXEC` (`-EACCES` + audit).
+- **Malformed ELF rejection**: Truncated interpreter, huge `PT_LOAD`, invalid/non-absolute `PT_INTERP`, overlapping `PT_LOAD`, self-pointing interpreter, and `PT_INTERP` loops (`A -> B -> A`) are cleanly rejected with `-ENOEXEC`/`-ENOENT`.
+
+### Not Supported (Yet)
+- **glibc `ld-linux-x86-64.so.2`** (only musl `ld-musl-x86_64.so.1` is shipped and verified).
+- **Shared library page deduplication across processes** (private file mappings demand-page per process via the 2 MB `bcache`; unified shared page cache is planned).
+- **`MAP_SHARED` writable file mappings on FAT16** (supported on `tmpfs`, returns `-ENODEV` on FAT16).
+- **Thread-local dynamic `TLSGD` across `dlopen`** beyond musl's static/initial-exec TLS model (basic `dlopen` works; exotic `dlmopen` namespaces are unsupported).
+
+---
+
+## Event-Loop & Stage B Multiplexing Syscalls
+
+| Syscall # | Name | Verified Semantics |
+|---|---|---|
+| 73 | `flock` | Per-vnode advisory `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, `LOCK_NB`, upgrade/downgrade, automatic release on close/exit/SIGKILL |
+| 213 / 291 | `epoll_create` / `epoll_create1` | `EPOLL_CLOEXEC`, level-triggered, `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` (supported on `EPOLL_CTL_ADD` for non-epoll targets; `EPOLL_CTL_MOD` / `EPOLLONESHOT` / nested epoll rejected with `-EINVAL`), nested epoll with `-ELOOP` cycle detection |
+| 232 / 281 | `epoll_wait` / `epoll_pwait` | Works across pipes, AF_UNIX, AF_INET TCP loopback, PTYs/TTYs, `eventfd`, `timerfd`, `signalfd`, and nested epoll; `epoll_pwait` atomically swaps/restores signal mask |
+| 233 | `epoll_ctl` | `ADD` / `MOD` / `DEL`, `-EBADF` on closed fd, `-EINVAL` on self-watch, `-ELOOP` on cycle, per-agent `max_epoll_watches` (`-ENOSPC`) |
+| 282 / 289 | `signalfd` / `signalfd4` | `SFD_NONBLOCK`, `SFD_CLOEXEC`, delivers blocked signals as `struct signalfd_siginfo`, epoll-ready |
+| 283 / 286 / 287 | `timerfd_create` / `settime` / `gettime` | `CLOCK_MONOTONIC` / `CLOCK_REALTIME`, one-shot + periodic interval, `TFD_TIMER_ABSTIME`, `TFD_NONBLOCK` / `TFD_CLOEXEC`, clean disarm on close/kill |
+| 284 / 290 | `eventfd` / `eventfd2` | 64-bit counter + `EFD_SEMAPHORE`, `EFD_NONBLOCK`, `EFD_CLOEXEC`, epoll-ready |
+| 270 / 271 | `pselect6` / `ppoll` | Atomic signal mask swap/restore + `timespec` timeout |
+| 288 | `accept4` | `SOCK_NONBLOCK` / `SOCK_CLOEXEC` on AF_UNIX and AF_INET TCP |
+| 292 | `dup3` | Atomic `O_CLOEXEC`, rejects `oldfd == newfd` with `-EINVAL` |
+| 293 | `pipe2` | `O_NONBLOCK` / `O_CLOEXEC` |
 
 ### Static CPython Attempt & Analysis
 - **Attempt**: Static compilation of CPython 3.11 / 3.12 with musl libc targeting MyOS.
@@ -192,16 +229,35 @@ MyOS defines custom extensions for agent sandboxing, semantic memory, intent bus
 
 ---
 
-## Known Test Failures
+## Known Test Failures (BusyBox 1.36.1 Upstream Testsuite: MyOS VM vs Host Linux)
 
-Evaluated against the upstream BusyBox 1.36.1 testsuite (`testsuite/runtest`). Out of 935 tests, **925 PASS**, **6 FAIL**, and **4 SKIPPED**.
+Evaluated by running the complete upstream BusyBox 1.36.1 testsuite (`bindir=/run/bb /run/bb/busybox ash ./runtest`, 936 total test cases) **inside the MyOS VM** (`MyOS myos 6.1.0-myos`, `virtio-blk` + `virtio-net`) AND natively on **host Linux** with the exact same `userland/busybox.elf` binary:
 
-| Failing Test | Root Cause Category | Explanation |
-|---|---|---|
-| `mount -o remount,mand` | Kernel upstream feature removal | Modern Linux kernels (5.15+) deprecated and removed mandatory file locking (`MS_MANDLOCK`), returning `-EINVAL` on remount. Busybox's test asserts old kernel behavior. |
-| `cpio lists hardlinks` | Busybox upstream bug | In `archival/libarchive/get_header_cpio.c` (lines 112-114), zero-sized hardlink entries are deferred to `cpio__hardlinks_to_create` and return `EXIT_SUCCESS` early before listing. The upstream source comment explicitly documents: `/* TODO: this breaks cpio -t (it does not show hardlinks) */`. |
-| `date-timezone` | Libc glue / musl libc limitation | The test executes `TZ=UTC0 busybox date -d '1999-1-2 3:4:5Z'`. Musl libc's `strptime` implementation does not accept `Z` as a valid ISO8601 UTC timezone indicator under `%z` (musl requires numeric `[+-]hhmm`). |
-| `sed embedded NUL` | Busybox upstream bug / known limitation | `editors/sed.c` internally uses NUL-terminated C strings for the pattern space; embedded NUL bytes in non-global replacements truncate. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
-| `sed NUL in command` | Busybox upstream bug / known limitation | `editors/sed.c` command script parsing treats command buffers as NUL-terminated strings. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
-| `sed nonexistent label` | Busybox upstream bug / known limitation | Busybox defers branch label validation until execution time when a branch is taken. If the input is empty (`""`), no branch is evaluated and Busybox exits 0 instead of returning a parse error. Upstream flags this test under `SKIP_KNOWN_BUGS`. |
+| Environment | PASS | FAIL | SKIPPED | UNTESTED | Total |
+|---|---:|---:|---:|---:|---:|
+| **MyOS VM (`busybox ash ./runtest`)** | **892** | **39** | **4** | **1** | **936** |
+| **Host Linux baseline (same binary, `busybox ash`)** | **912** | **19** | **4** | **1** | **936** |
+
+> [!NOTE]
+> **Why earlier reports showed `925 PASS / 6 FAIL / 4 SKIPPED`**: That earlier count was produced on host Linux with a `dev`-enabled root filesystem (where the 12 `mdev` tests and `pidof this` under `/bin/sh` passed), **not** inside the MyOS VM. The numbers above replace all prior counts with the true in-MyOS VM run and same-binary host baseline.
+
+### 3-Way Diff Breakdown (39 MyOS Failures)
+1. **Fail on BOTH Host Linux & MyOS (19 tests — upstream BusyBox 1.36.1 / musl / `nodev` sandbox)**:
+   - `cpio lists hardlinks` (upstream BusyBox `get_header_cpio.c` `TODO: this breaks cpio -t`)
+   - `date-timezone` (musl `strptime` `%z` does not accept `Z`)
+   - `mdev` (12 tests: `add /block/sda`, `stops on first rule`, `does not stop on dash-rule`, `$ENVVAR=regex match`, `>bar/baz`, `>bar/`, `=bar/baz/fname`, `regexp substring match + replace`, `command`, `move and command`, `#maj,min`, `move rule does not delete node`)
+   - `mount -o remount,mand` (Linux 5.15+ removed `MS_MANDLOCK`)
+   - `pidof this` (running under `busybox ash` sets `comm` to `busybox`, not `pidof.tests`)
+   - `sed embedded NUL`, `sed NUL in command`, `sed nonexistent label` (upstream `SKIP_KNOWN_BUGS`)
+2. **Pass on Host / Fail in MyOS — Unsupported-by-Design (14 tests)**:
+   - `diff of dir and fifo`, `diff of file and fifo`, `diff -rN does not read non-regular files` (3): named FIFOs (`mkfifo`) not implemented.
+   - `makedevs -d ../makedevs.device_table.txt .`, `mdev deletes /block/sda` (2): runtime `mknod` device-node creation and `sysfs` not supported.
+   - `mount bind+rshared`, `mount RO loop` (2): runtime `mount(2)` and loop devices not supported.
+   - `cp-does-not-copy-unreadable-file` (1): single-user root-only (UID 0) kernel bypasses mode `0000` read bits.
+   - `taskset (set_aff, needs CAP_SYS_NICE)` (1): single-CPU UP kernel (only CPU 0 exists).
+   - `hostname-d-works` (1): no `/etc/hosts` DNS domain search in minimal libc.
+   - `wget--O-overrides--P`, `wget-handles-empty-path`, `wget-retrieves-google-index`, `wget-supports--P` (4): isolated test VM has no external internet/HTTP test fixture.
+3. **Pass on Host / Fail in MyOS — Remaining Kernel/Env Gaps (6 tests, triaged)**:
+   - `awk "cmd" | getline` (`popen` shell pipe edge case), `date-works-1` (hardcodes host GNU `/bin/date`), `cpio -p with absolute paths` (absolute root extraction onto FAT16), `pidof (exit with success)` (`/proc/<pid>/exe` resolves to `busybox`), `unzip (subdir only)`, and `xargs argument line too long` (Linux `ARG_MAX` > MyOS 96 KB `EXEC_POOL_SIZE`).
+   - *Note*: 9 real MyOS kernel bugs uncovered during this testsuite run (`mkdir("/")`, mount-point `mkdir`, `tmpfs` parent vnode refcount leak, `tmpfs` `readdir` deletion-skip cookie bug, `tmpfs` hard links/`chmod`/rename-loop, `SYS_EXEC` arg/env limits, re-entrant `kmutex_lock`, `g_irq_nesting` across `switch_task`, and context-switch `cli` race) were fixed, raising MyOS from 612 (timeout) to **892/936 PASS** with zero panics.
 
