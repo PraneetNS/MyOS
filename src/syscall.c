@@ -1352,6 +1352,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     process_t* child = process_table_entry(i);
                     if (!child || child->state == PROC_UNUSED) continue;
                     if (child->ppid != me->pid) continue;
+                    if (child->tid != child->pid) continue; /* waitpid reaps thread-group leaders only */
 
                     int matches = 0;
                     if (pid == -1) {
@@ -1399,7 +1400,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                         if (sig == 0 && exit_code >= 128 && exit_code < 160) {
                             sig = exit_code - 128;
                         }
-                        *user_status = ((exit_code & 0xff) << 8) | (sig & 0x7f);
+                        *user_status = (sig != 0) ? (sig & 0x7f) : ((exit_code & 0xff) << 8);
                     }
                     process_destroy(zombie);
                     regs->eax = (uint32_t) reaped_pid;

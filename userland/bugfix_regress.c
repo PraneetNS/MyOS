@@ -242,6 +242,20 @@ static void test_futex_no_lost_wakeup(void) {
 
 }
 
+static void test_waitpid_posix_signal_status(void) {
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        kill(getpid(), SIGKILL);
+        for (;;) pause();
+    }
+    int st = 0;
+    pid_t got = waitpid(pid, &st, 0);
+    CHECK(got == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && !WIFEXITED(st),
+          "waitpid encodes POSIX WIFSIGNALED/WTERMSIG for signaled child");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -264,6 +278,8 @@ int main(void) {
     test_signal_during_kmutex_wait();
 
     test_futex_no_lost_wakeup();
+
+    test_waitpid_posix_signal_status();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

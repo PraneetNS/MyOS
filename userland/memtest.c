@@ -4,6 +4,11 @@ static void put_str(const char* s) {
     write(1, s, strlen(s));
 }
 
+static int is_sigsegv_status(int status) {
+    return (WIFSIGNALED(status) && WTERMSIG(status) == 11) ||
+           (WIFEXITED(status) && WEXITSTATUS(status) == 139);
+}
+
 static void test_pass(const char* name) {
     put_str("[PASS] ");
     put_str(name);
@@ -186,7 +191,7 @@ int main(int argc, char** argv) {
 
         int status = 0;
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) {
+        if (!is_sigsegv_status(status)) {
             test_fail("Stack guard: infinite recursion was not killed with exit 139");
         }
         test_pass("Stack guard gap (unbounded recursion killed cleanly with exit 139)");
@@ -235,7 +240,7 @@ int main(int argc, char** argv) {
         }
         int status = 0;
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) test_fail("mmap: touching munmap'd memory was not killed with exit 139");
+        if (!is_sigsegv_status(status)) test_fail("mmap: touching munmap'd memory was not killed with exit 139");
 
         test_pass("mmap / munmap (anonymous, file-backed, and unmap fault verified)");
     }
@@ -253,7 +258,7 @@ int main(int argc, char** argv) {
         }
         int status = 0;
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) test_fail("Protection: NULL dereference not killed with 139");
+        if (!is_sigsegv_status(status)) test_fail("Protection: NULL dereference not killed with 139");
 
         /* Write to code segment */
         pid = fork();
@@ -262,7 +267,7 @@ int main(int argc, char** argv) {
             exit(0);
         }
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) test_fail("Protection: write to code segment not killed with 139");
+        if (!is_sigsegv_status(status)) test_fail("Protection: write to code segment not killed with 139");
 
         /* Jump to non-executable / PROT_NONE data */
         pid = fork();
@@ -273,7 +278,7 @@ int main(int argc, char** argv) {
             exit(0);
         }
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) test_fail("Protection: execution of non-executable region not killed with 139");
+        if (!is_sigsegv_status(status)) test_fail("Protection: execution of non-executable region not killed with 139");
 
         /* Kernel address access */
         pid = fork();
@@ -282,7 +287,7 @@ int main(int argc, char** argv) {
             exit(0);
         }
         waitpid(pid, &status, 0);
-        if (WEXITSTATUS(status) != 139) test_fail("Protection: user access to kernel address not killed with 139");
+        if (!is_sigsegv_status(status)) test_fail("Protection: user access to kernel address not killed with 139");
 
         test_pass("Protection violations (NULL, code write, non-exec, kernel address all exit 139)");
     }
