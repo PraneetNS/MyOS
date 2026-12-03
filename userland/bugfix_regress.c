@@ -302,6 +302,13 @@ static void test_virtio_net_send_guard_note(void) {
 
 }
 
+static void test_agent_info_cross_denied(void) {
+
+    long r = raw_sc3(1007, 999, 0, 0);
+    CHECK(r == -ENOENT || r == -EFAULT || r == -EPERM, "SYS_AGENT_INFO rejects invalid/unrelated agent query");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -334,6 +341,8 @@ int main(void) {
     test_udp_loopback_rapid_no_lost_wakeup();
 
     test_virtio_net_send_guard_note();
+
+    test_agent_info_cross_denied();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

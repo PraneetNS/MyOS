@@ -4556,7 +4556,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_AGENT_INFO: {
             process_t* me = scheduler_current();
             int agent_id = (int) regs->ebx;
-            if (me->agent_id > 0 && agent_id != me->agent_id) {
+            static agent_info_t s_kinfo;
+            int ret = agent_get_info(agent_id, &s_kinfo);
+            if (me->agent_id > 0 && agent_id != me->agent_id &&
+                !(ret == 0 && s_kinfo.parent_agent_id == me->agent_id)) {
                 agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "restricted syscall: SYS_AGENT_INFO");
                 regs->eax = (uint32_t) -EPERM;
                 break;
@@ -4575,8 +4578,6 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            static agent_info_t s_kinfo;
-            int ret = agent_get_info(agent_id, &s_kinfo);
             if (ret == 0) {
                 if (version == 5) {
                     memcpy(uinfo, &s_kinfo, sizeof(agent_info_t));
