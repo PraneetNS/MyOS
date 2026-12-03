@@ -44,7 +44,29 @@ static int check_caps_profile(int aid, const char* expected) {
     return strstr(buf, needle) != NULL;
 }
 
-static uint32_t read_audit_denied_count(void) {
+static uint32_t read_max_audit_seq(void) {
+    int fd = open("/proc/agents/log", O_RDONLY);
+    if (fd < 0) return 0;
+    static char buf[65536];
+    ssize_t tot = 0;
+    while (tot < (ssize_t)sizeof(buf) - 1) {
+        ssize_t n = read(fd, buf + tot, sizeof(buf) - 1 - tot);
+        if (n <= 0) break;
+        tot += n;
+    }
+    close(fd);
+    buf[tot] = '\0';
+    uint32_t max_seq = 0;
+    char* p = buf;
+    while ((p = strstr(p, "ENTRY seq=")) != NULL) {
+        uint32_t s = (uint32_t)strtoul(p + 10, NULL, 10);
+        if (s > max_seq) max_seq = s;
+        p += 10;
+    }
+    return max_seq;
+}
+
+static uint32_t count_denied_since(uint32_t min_seq) {
     int fd = open("/proc/agents/log", O_RDONLY);
     if (fd < 0) return 0;
     static char buf[65536];
@@ -58,7 +80,16 @@ static uint32_t read_audit_denied_count(void) {
     buf[tot] = '\0';
     uint32_t cnt = 0;
     char* p = buf;
-    while ((p = strstr(p, "type=2(DENIED)")) != NULL) { cnt++; p += 14; }
+    while ((p = strstr(p, "ENTRY seq=")) != NULL) {
+        uint32_t s = (uint32_t)strtoul(p + 10, NULL, 10);
+        char* nl = strchr(p, '\n');
+        if (s > min_seq) {
+            if (nl) *nl = '\0';
+            if (strstr(p, "type=2(DENIED)") != NULL) cnt++;
+            if (nl) *nl = '\n';
+        }
+        p = nl ? (nl + 1) : (p + 10);
+    }
     return cnt;
 }
 
@@ -100,7 +131,7 @@ int main(void) {
         agent_budget_t b = base_budget();
         int aid = agent_create("sc_std", &c, &b);
         CHECK(aid > 0 && check_caps_profile(aid, "standard"), "standard: /proc/agents/<id>/caps reports SyscallProfile: standard");
-        uint32_t d0 = read_audit_denied_count();
+        uint32_t s0 = read_max_audit_seq();
         pid_t p = fork();
         if (p == 0) {
             if (agent_attach(aid) != 0) _exit(10);
@@ -121,8 +152,8 @@ int main(void) {
         }
         int st = 0; waitpid(p, &st, 0);
         agent_kill(aid);
-        uint32_t d1 = read_audit_denied_count();
-        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && d1 > d0,
+        uint32_t dn = count_denied_since(s0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && dn >= 2,
               "standard: allows normal RW+net while blocking reboot & MYOS_PRIV control with -EPERM + audit");
     }
 
@@ -132,7 +163,7 @@ int main(void) {
         agent_budget_t b = base_budget();
         int aid = agent_create("sc_ro", &c, &b);
         CHECK(aid > 0 && check_caps_profile(aid, "readonly-research"), "readonly-research: /proc caps reports SyscallProfile: readonly-research");
-        uint32_t d0 = read_audit_denied_count();
+        uint32_t s0 = read_max_audit_seq();
         pid_t p = fork();
         if (p == 0) {
             if (agent_attach(aid) != 0) _exit(10);
@@ -151,8 +182,8 @@ int main(void) {
         }
         int st = 0; waitpid(p, &st, 0);
         agent_kill(aid);
-        uint32_t d1 = read_audit_denied_count();
-        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && d1 >= d0 + 4,
+        uint32_t dn = count_denied_since(s0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && dn >= 4,
               "readonly-research: allows O_RDONLY while blocking O_WRONLY/unlink/mkdir/AF_INET with -EPERM + audit");
     }
 
@@ -162,7 +193,7 @@ int main(void) {
         agent_budget_t b = base_budget();
         int aid = agent_create("sc_nonet", &c, &b);
         CHECK(aid > 0 && check_caps_profile(aid, "no-network"), "no-network: /proc caps reports SyscallProfile: no-network");
-        uint32_t d0 = read_audit_denied_count();
+        uint32_t s0 = read_max_audit_seq();
         pid_t p = fork();
         if (p == 0) {
             if (agent_attach(aid) != 0) _exit(10);
@@ -177,8 +208,8 @@ int main(void) {
         }
         int st = 0; waitpid(p, &st, 0);
         agent_kill(aid);
-        uint32_t d1 = read_audit_denied_count();
-        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && d1 >= d0 + 2,
+        uint32_t dn = count_denied_since(s0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && dn >= 2,
               "no-network: allows FS RW while blocking AF_INET stream/dgram even with CAP_NET_RAW_INET");
     }
 
@@ -188,7 +219,7 @@ int main(void) {
         agent_budget_t b = base_budget();
         int aid = agent_create("sc_noex", &c, &b);
         CHECK(aid > 0 && check_caps_profile(aid, "no-exec"), "no-exec: /proc caps reports SyscallProfile: no-exec");
-        uint32_t d0 = read_audit_denied_count();
+        uint32_t s0 = read_max_audit_seq();
         pid_t p = fork();
         if (p == 0) {
             if (agent_attach(aid) != 0) _exit(10);
@@ -202,8 +233,8 @@ int main(void) {
         }
         int st = 0; waitpid(p, &st, 0);
         agent_kill(aid);
-        uint32_t d1 = read_audit_denied_count();
-        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && d1 > d0,
+        uint32_t dn = count_denied_since(s0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && dn >= 1,
               "no-exec: blocks execve('/bin/hello.elf') with -EPERM + audit even with CAP_EXEC");
     }
 
@@ -213,7 +244,7 @@ int main(void) {
         agent_budget_t b = base_budget();
         int aid = agent_create("sc_strict", &c, &b);
         CHECK(aid > 0 && check_caps_profile(aid, "strict"), "strict: /proc caps reports SyscallProfile: strict");
-        uint32_t d0 = read_audit_denied_count();
+        uint32_t s0 = read_max_audit_seq();
 
         pid_t p1 = fork();
         if (p1 == 0) {
@@ -239,8 +270,8 @@ int main(void) {
         }
         int st2 = 0; waitpid(p2, &st2, 0);
         agent_kill(aid);
-        uint32_t d1 = read_audit_denied_count();
-        CHECK(WIFSIGNALED(st2) && WTERMSIG(st2) == SIGKILL && d1 > d0,
+        uint32_t dn = count_denied_since(s0);
+        CHECK(WIFSIGNALED(st2) && WTERMSIG(st2) == SIGKILL && dn >= 1,
               "strict: violation kills process immediately with SIGKILL + audit entry");
     }
 

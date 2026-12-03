@@ -28,7 +28,12 @@ try:
     print("\n--- SHELL READY (virtio-blk + virtio-net ACTIVE) ---")
 
     assert run_cmd("/bin/hello_dyn", expect_pattern="HELLO_DYN_OK", timeout=30)
-    assert run_cmd("/bin/busybox_dyn uname -a", expect_pattern="MyOS", timeout=30)
+    assert run_cmd("/bin/busybox_dyn uname -a", expect_pattern="#1 UP PREEMPT", timeout=30)
+    assert "SMP" not in vm.accum and "PREEMPT_DYNAMIC" not in vm.accum, \
+        "uname -a must honestly report UP (no SMP/PREEMPT_DYNAMIC)"
+    assert run_cmd("cat /proc/version", expect_pattern="#1 UP PREEMPT", timeout=20)
+    assert run_cmd("cat /proc/cpuinfo", expect_pattern="cpu cores", timeout=20)
+    assert run_cmd("cat /proc/stat", expect_pattern="cpu0", timeout=20)
     assert run_cmd("ifconfig", expect_pattern="eth0", timeout=20)
     assert run_cmd("ping -c 1 10.0.2.2", expect_pattern="bytes from 10.0.2.2", timeout=30)
     assert run_cmd("blktest.elf", expect_pattern="integrity verified", timeout=60)
