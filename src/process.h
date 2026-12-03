@@ -128,6 +128,7 @@ typedef struct process {
     uint64_t user_stack_top;
     proc_state_t state;
     int exiting;                /* 1 while executing scheduler_exit_current (non-preemptible) */
+    int uninterruptible_wait;   /* 1 while sleeping in kmutex/block-IO (signals must not wake prematurely) */
     int is_kernel_task;         /* process 0 (the shell/idle) runs in ring0, in the kernel's own address space */
     char name[32];
 

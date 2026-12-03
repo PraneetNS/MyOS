@@ -82,26 +82,37 @@ void kmutex_lock(kmutex_t* m) {
             return;
         }
 
-        /* Enqueue calling process onto wait queue */
-        if (m->wait_count >= KMUTEX_MAX_WAITERS) {
-            irq_restore(flags);
-            kmutex_panic("wait queue capacity exceeded", m);
-            return;
+        /* Enqueue calling thread onto wait queue (never duplicate an already-queued waiter) */
+        int already_queued = 0;
+        for (int i = 0; i < m->wait_count; i++) {
+            int pos = (m->wait_head + i) % KMUTEX_MAX_WAITERS;
+            if (m->waiters[pos] == me) {
+                already_queued = 1;
+                break;
+            }
         }
-
-        m->waiters[m->wait_tail] = me;
-        m->wait_tail = (m->wait_tail + 1) % KMUTEX_MAX_WAITERS;
-        m->wait_count++;
+        if (!already_queued) {
+            if (m->wait_count >= KMUTEX_MAX_WAITERS) {
+                irq_restore(flags);
+                kmutex_panic("wait queue capacity exceeded", m);
+                return;
+            }
+            m->waiters[m->wait_tail] = me;
+            m->wait_tail = (m->wait_tail + 1) % KMUTEX_MAX_WAITERS;
+            m->wait_count++;
+        }
 
         if (me) {
             me->state = PROC_WAITING;
             me->wait_channel = m;
+            me->uninterruptible_wait = 1;
         }
 
         /* Directed yield to the lock owner if runnable, preventing lock-convoy stalls behind spinners */
         scheduler_wait_or_idle_for_owner(me, m->owner_pid);
 
         if (me) {
+            me->uninterruptible_wait = 0;
             me->wait_channel = 0;
         }
 
@@ -162,13 +173,14 @@ void kmutex_unlock(kmutex_t* m) {
         m->wait_head = (m->wait_head + 1) % KMUTEX_MAX_WAITERS;
         m->wait_count--;
 
-        if (waiter && waiter->state != PROC_UNUSED && waiter->state != PROC_ZOMBIE) {
+        if (waiter && waiter != me && waiter->state != PROC_UNUSED && waiter->state != PROC_ZOMBIE) {
             /* Direct handoff: transfer lock ownership to waiter and wake it up */
             m->locked = 1;
             m->depth = 1;
             m->owner_pid = kmutex_self_id(waiter);
             waiter->state = PROC_READY;
             waiter->wait_channel = 0;
+            waiter->uninterruptible_wait = 0;
             irq_restore(flags);
             return;
         }

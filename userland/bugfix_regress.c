@@ -200,6 +200,35 @@ static void test_kmutex_no_spinner_convoy(void) {
 
 }
 
+static void test_signal_during_kmutex_wait(void) {
+
+    pid_t w[3];
+    for (int i = 0; i < 3; i++) {
+        w[i] = fork();
+        if (w[i] == 0) {
+            char p[64];
+            snprintf(p, sizeof(p), "/tmp/sigkm_%d", i);
+            for (int k = 0; k < 400; k++) {
+                int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+                if (fd >= 0) { write(fd, "x", 1); close(fd); }
+            }
+            _exit(0);
+        }
+    }
+    usleep(30000);
+    for (int i = 0; i < 3; i++) kill(w[i], SIGTERM);
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        int st = 0;
+        if (waitpid(w[i], &st, 0) != w[i]) ok = 0;
+        char p[64];
+        snprintf(p, sizeof(p), "/tmp/sigkm_%d", i);
+        unlink(p);
+    }
+    CHECK(ok, "SIGTERM during contended kmutex waits exits cleanly with no mutex panic");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -218,6 +247,8 @@ int main(void) {
     test_scheduler_preempt_fork_storm();
 
     test_kmutex_no_spinner_convoy();
+
+    test_signal_during_kmutex_wait();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

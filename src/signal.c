@@ -72,8 +72,8 @@ int sig_send(process_t* proc, int sig) {
 
     proc->sig_pending |= sigmask(sig);
 
-    /* Wake up waiting process if deliverable */
-    if (proc->state == PROC_WAITING) {
+    /* Wake up waiting process if deliverable (never prematurely wake uninterruptible kmutex/disk-IO waits) */
+    if (proc->state == PROC_WAITING && !proc->uninterruptible_wait) {
         if (!proc->is_stopped || sig == SIGKILL || sig == SIGTERM || sig == SIGINT || sig == SIGQUIT) {
             if ((proc->sig_pending & ~proc->sig_blocked) != 0) {
                 if (proc->is_stopped) {
