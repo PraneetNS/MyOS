@@ -29,7 +29,7 @@ fi
 for src in *.c; do
     name="${src%.c}"
     if [ "$name" = "musltest" ] || [ "$name" = "threadtest" ] || [ "$name" = "epolltest" ] || [ "$name" = "limittest" ] || [ "$name" = "leak_stageb" ] || [ "$name" = "dyn_sandbox_test" ] || [ "$name" = "bugfix_regress" ] || [ "$name" = "unint_test" ] || [ "$name" = "scallow_test" ]; then
-        if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ]; then
+        if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ] || [ "../libmyos/include/agent.h" -nt "$name.elf" ]; then
             if command -v musl-gcc >/dev/null 2>&1; then
                 musl-gcc -static -O2 -pthread "$src" -o "$name.elf"
                 echo "Built userland/$name.elf (musl-gcc -static)"
