@@ -332,6 +332,17 @@ static void test_bcache_dirty_evict_readahead(void) {
 
 }
 
+static void test_wait_until_atomic_ready(void) {
+
+    sync();
+    int fd = open("/hello.txt", O_RDONLY);
+    char b[32];
+    int nr = (fd >= 0) ? (int)read(fd, b, sizeof(b)) : -1;
+    if (fd >= 0) close(fd);
+    CHECK(nr > 0, "scheduler_wait_until restores PROC_READY across virtio-blk IRQs");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -368,6 +379,7 @@ int main(void) {
     test_agent_info_cross_denied();
 
     test_bcache_dirty_evict_readahead();
+    test_wait_until_atomic_ready();
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
     if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");

@@ -478,6 +478,12 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
     for (;;) {
         asm volatile ("cli");
         if (*flag) {
+            if (current) {
+                current->state = PROC_READY;
+                current->wait_channel = 0;
+                current->num_poll_channels = 0;
+                current->uninterruptible_wait = 0;
+            }
             asm volatile ("sti");
             return;
         }
@@ -488,6 +494,7 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
         }
         me->state = PROC_WAITING;
         me->wait_channel = channel;
+        me->uninterruptible_wait = 1;
         process_t* next = pick_next_from(process_index(me));
         if (next) {
             process_t* prev = me;
@@ -495,12 +502,19 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
             enter_process(next);
             fpu_switch(prev, next);
             switch_task(&me->rsp, next->rsp);
+            me->state = PROC_READY;
+            me->wait_channel = 0;
+            me->num_poll_channels = 0;
+            me->uninterruptible_wait = 0;
             asm volatile ("sti");
         } else {
-            asm volatile ("sti; hlt");
+            asm volatile ("sti; hlt; cli");
+            me->state = PROC_READY;
+            me->wait_channel = 0;
+            me->num_poll_channels = 0;
+            me->uninterruptible_wait = 0;
+            asm volatile ("sti");
         }
-        me->wait_channel = 0;
-        me->num_poll_channels = 0;
     }
 }
 
