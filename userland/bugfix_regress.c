@@ -476,6 +476,62 @@ static void test_audit_log_saturation_read(void) {
     CHECK(ok && total > 0, "/proc/agents/log bounded read terminates cleanly when saturated");
 }
 
+static void test_syscall_audit_gap_fixes(void) {
+    struct {
+        uint32_t mask;
+        char principal[32];
+        uint32_t nf_r; char r[8][64];
+        uint32_t nf_w; char w[8][64];
+        uint32_t nf_x; char x[8][64];
+        uint32_t nc;   char c[8][64];
+        uint32_t nbc;  char bc[8][64];
+        uint32_t nbp;  char bp[8][64];
+        uint32_t nwo;  char wo[8][64];
+        uint32_t nwa;  char wa[8][64];
+        uint32_t nmr;  char mr[8][64];
+        uint32_t nmw;  char mw[8][64];
+        uint32_t nnh;  char nh[8][64];
+        uint32_t model_backends;
+    } caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.mask = 1 | 4; /* CAP_FS_READ | CAP_EXEC */
+    caps.nf_r = 1; strcpy(caps.r[0], "/tmp");
+    caps.nf_x = 1; strcpy(caps.x[0], "/bin");
+    uint32_t budget[11];
+    memset(budget, 0, sizeof(budget));
+    budget[2] = 4;
+    long aid = syscall(1002, "audit_gaps", &caps, budget);
+    int ok = (aid > 0);
+    if (aid > 0) {
+        pid_t p = fork();
+        if (p == 0) {
+            syscall(1003, aid);
+            int bad = 0;
+            uint64_t sf[15];
+            void* rhead = NULL; size_t rlen = 0;
+            unsigned long aff = 0;
+            if (chdir("/etc") == 0) bad |= 1;
+            if (syscall(137 /* statfs */, "/etc", sf) == 0) bad |= 2;
+            if (syscall(121 /* getpgid */, 1) >= 0) bad |= 4;
+            if (syscall(124 /* getsid */, 1) >= 0) bad |= 8;
+            if (syscall(274 /* get_robust_list */, 1, &rhead, &rlen) == 0) bad |= 16;
+            if (syscall(204 /* sched_getaffinity */, 1, sizeof(aff), &aff) >= 0) bad |= 32;
+            if (syscall(141 /* nice/setpriority */, -5) >= 0) bad |= 64;
+            if (syscall(169 /* reboot */, 0xfee1deadU, 0x28121969U, 0) == 0) bad |= 128;
+            /* Unknown prctl fails closed */
+            if (syscall(157 /* prctl */, 9999, 0) == 0) bad |= 256;
+            /* AF_INET socket without CAP_NET_RAW_INET blocked */
+            if (socket(AF_INET, SOCK_DGRAM, 0) >= 0) bad |= 512;
+            _exit(bad);
+        }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
+        syscall(1004, aid);
+    }
+    CHECK(ok, "hardened chdir/statfs/pgid/sid/robust_list/affinity/nice/reboot/prctl/socket gaps blocked in sandbox");
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -517,6 +573,7 @@ int main(void) {
     test_waitpid_rapid_fork_no_lost_wakeup();
     test_pthread_zombie_reap_safe_context();
     test_audit_log_saturation_read();
+    test_syscall_audit_gap_fixes();
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
     if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");

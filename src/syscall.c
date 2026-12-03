@@ -1995,6 +1995,10 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
+            if (me->agent_id > 0 && of->path[0]) {
+                int aerr = agent_check_access(me, CAP_FS_WRITE, of->path, "ftruncate");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+            }
 
             int ret = vfs_truncate(of->vnode, (uint32_t) length);
             regs->eax = (uint32_t) ret;
@@ -2444,6 +2448,12 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (err != 0) { regs->eax = (uint32_t) err; break; }
 
             process_t* me = scheduler_current();
+            char full_path[PATH_MAX];
+            vfs_path_canonical(path, me->cwd, full_path, sizeof(full_path));
+            if (me->agent_id > 0) {
+                int aerr = agent_check_access(me, CAP_FS_READ, full_path, "chdir");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+            }
             vnode_t* vn = 0;
             char resolved_canon[PATH_MAX];
             resolved_canon[0] = '\0';
@@ -2451,6 +2461,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (ret != 0 || !vn) {
                 regs->eax = (uint32_t) (ret ? ret : -ENOENT);
                 break;
+            }
+            if (me->agent_id > 0 && resolved_canon[0]) {
+                int aerr = agent_check_access(me, CAP_FS_READ, resolved_canon, "chdir");
+                if (aerr < 0) {
+                    vnode_unref(vn);
+                    regs->eax = (uint32_t) aerr;
+                    break;
+                }
             }
             if (vn->type != VNODE_DIR) {
                 vnode_unref(vn);
@@ -2689,7 +2707,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             } else if (option == 38) { /* PR_SET_NO_NEW_PRIVS */
                 regs->eax = 0;
             } else {
-                regs->eax = 0;
+                regs->eax = (uint64_t) -EINVAL;
             }
             break;
         }
@@ -2731,8 +2749,14 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             int pid = (int) regs->ebx;
             void** head_ptr = (void**) regs->ecx;
             size_t* len_ptr = (size_t*) regs->edx;
-            process_t* target = (pid == 0) ? scheduler_current() : process_find_by_tid(pid);
+            process_t* me = scheduler_current();
+            process_t* target = (pid == 0) ? me : process_find_by_tid(pid);
             if (!target) { regs->eax = (uint64_t) -ESRCH; break; }
+            if (me && me->agent_id > 0 && target->agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "get_robust_list outside sandbox");
+                regs->eax = (uint64_t) -ESRCH;
+                break;
+            }
             if (validate_user_buffer(head_ptr, sizeof(void*), 1) != 0 ||
                 validate_user_buffer(len_ptr, sizeof(size_t), 1) != 0) {
                 regs->eax = (uint64_t) -EFAULT;
@@ -2752,8 +2776,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case __NR_sched_getaffinity: {
+            int pid = (int) regs->ebx;
             size_t cpusetsize = (size_t) regs->ecx;
             unsigned long* mask = (unsigned long*) regs->edx;
+            process_t* me = scheduler_current();
+            if (pid != 0 && (!me || pid != me->pid)) {
+                process_t* target = process_find_by_pid(pid);
+                if (!target) { regs->eax = (uint64_t) -ESRCH; break; }
+                if (me && me->agent_id > 0 && target->agent_id != me->agent_id) {
+                    agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "sched_getaffinity outside sandbox");
+                    regs->eax = (uint64_t) -ESRCH;
+                    break;
+                }
+            }
             if (cpusetsize < sizeof(unsigned long)) { regs->eax = (uint64_t) -EINVAL; break; }
             if (validate_user_buffer(mask, sizeof(unsigned long), 1) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
             unsigned long cpu_mask = 1;
@@ -2763,8 +2798,19 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case __NR_sched_setaffinity: {
+            int pid = (int) regs->ebx;
             size_t cpusetsize = (size_t) regs->ecx;
             unsigned long* mask = (unsigned long*) regs->edx;
+            process_t* me = scheduler_current();
+            if (pid != 0 && (!me || pid != me->pid)) {
+                process_t* target = process_find_by_pid(pid);
+                if (!target) { regs->eax = (uint64_t) -ESRCH; break; }
+                if (me && me->agent_id > 0 && target->agent_id != me->agent_id) {
+                    agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "sched_setaffinity outside sandbox");
+                    regs->eax = (uint64_t) -ESRCH;
+                    break;
+                }
+            }
             if (cpusetsize < sizeof(unsigned long)) { regs->eax = (uint64_t) -EINVAL; break; }
             if (validate_user_buffer(mask, sizeof(unsigned long), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
             unsigned long cpu_mask = 0;
@@ -3114,13 +3160,32 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case __NR_statfs:
         case __NR_fstatfs: {
             void* ubuf = (void*) regs->ecx;
+            process_t* me = scheduler_current();
             if (regs->eax == __NR_statfs) {
                 const char* upath = (const char*) regs->ebx;
                 int err = validate_user_string(upath);
                 if (err != 0) { regs->eax = (uint64_t) err; break; }
+                char full_path[PATH_MAX];
+                vfs_path_canonical(upath, me->cwd, full_path, sizeof(full_path));
+                if (me->agent_id > 0) {
+                    int aerr = agent_check_access(me, CAP_FS_READ, full_path, "statfs");
+                    if (aerr < 0) { regs->eax = (uint64_t) aerr; break; }
+                }
+                vnode_t* vn = 0;
+                char resolved_canon[PATH_MAX];
+                resolved_canon[0] = '\0';
+                int ret = vfs_resolve_path_ex(upath, me->cwd, &vn, 1, resolved_canon, sizeof(resolved_canon));
+                if (ret != 0 || !vn) {
+                    regs->eax = (uint64_t) (ret ? ret : -ENOENT);
+                    break;
+                }
+                vnode_unref(vn);
+                if (me->agent_id > 0 && resolved_canon[0]) {
+                    int aerr = agent_check_access(me, CAP_FS_READ, resolved_canon, "statfs");
+                    if (aerr < 0) { regs->eax = (uint64_t) aerr; break; }
+                }
             } else {
                 int fd = (int) regs->ebx;
-                process_t* me = scheduler_current();
                 if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
                     regs->eax = (uint64_t) -EBADF;
                     break;
@@ -3778,6 +3843,11 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ESRCH;
                 break;
             }
+            if (me->agent_id > 0 && target->agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "getpgid outside sandbox denied");
+                regs->eax = (uint32_t) -ESRCH;
+                break;
+            }
             regs->eax = (uint32_t) target->pgid;
             break;
         }
@@ -3797,6 +3867,11 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             }
             process_t* target = (pid == 0) ? me : process_find_by_pid(pid);
             if (!target) {
+                regs->eax = (uint32_t) -ESRCH;
+                break;
+            }
+            if (me->agent_id > 0 && target->agent_id != me->agent_id) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "getsid outside sandbox denied");
                 regs->eax = (uint32_t) -ESRCH;
                 break;
             }
@@ -3966,6 +4041,11 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_NICE: {
             int inc = (int) regs->ebx;
             process_t* me = scheduler_current();
+            if (me && me->agent_id > 0 && inc < 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "nice priority boost denied");
+                regs->eax = (uint32_t) -EPERM;
+                break;
+            }
             me->nice += inc;
             if (me->nice < -20) me->nice = -20;
             if (me->nice > 19) me->nice = 19;
@@ -3974,6 +4054,12 @@ static void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_REBOOT: {
+            process_t* me = scheduler_current();
+            if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "reboot denied inside agent sandbox");
+                regs->eax = (uint32_t) -EPERM;
+                break;
+            }
             uint32_t magic1 = regs->ebx;
             uint32_t magic2 = regs->ecx;
             uint32_t cmd = regs->edx;
@@ -4639,6 +4725,34 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             if (of->type != OPEN_FILE_SOCKET || !of->sock) {
                 regs->eax = (uint32_t) -ENOTSOCK;
                 break;
+            }
+            if (me->agent_id > 0 && dest_addr && addrlen >= sizeof(sa_family_t)) {
+                struct sockaddr_un kun;
+                memset(&kun, 0, sizeof(kun));
+                uint32_t to_copy = addrlen < sizeof(kun) ? addrlen : sizeof(kun);
+                if (copy_from_user(&kun, dest_addr, to_copy) != 0) {
+                    regs->eax = (uint32_t) -EFAULT;
+                    break;
+                }
+                kun.sun_path[sizeof(kun.sun_path) - 1] = '\0';
+                if (kun.sun_family == AF_UNIX) {
+                    if (kstrstr(kun.sun_path, "approval.sock") ||
+                        kstrstr(kun.sun_path, "intent.sock") ||
+                        kstrstr(kun.sun_path, "display.sock")) {
+                        agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "sendto protected unix socket denied");
+                        regs->eax = (uint32_t) -EACCES;
+                        break;
+                    }
+                    int aerr = agent_check_access(me, CAP_SOCKET_CONNECT, kun.sun_path, "sendto");
+                    if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                } else if (kun.sun_family == AF_INET) {
+                    agent_t* ag = agent_get_by_id(me->agent_id);
+                    if (!ag || !(ag->caps.mask & (CAP_NET_RAW_INET | CAP_NET_HTTP))) {
+                        agent_audit_log(me->agent_id, AUDIT_EVENT_NET_DENIED, "AF_INET sendto denied");
+                        regs->eax = (uint32_t) -EACCES;
+                        break;
+                    }
+                }
             }
             if (me) me->current_op_flags = of->flags;
 
