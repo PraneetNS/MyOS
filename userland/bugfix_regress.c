@@ -441,6 +441,7 @@ static void test_audit_log_saturation_read(void) {
         uint32_t nmw;  char mw[8][64];
         uint32_t nnh;  char nh[8][64];
         uint32_t model_backends;
+        uint32_t syscall_profile;
     } caps;
     memset(&caps, 0, sizeof(caps));
     caps.mask = 1 | 4; /* CAP_FS_READ | CAP_EXEC */
@@ -492,6 +493,7 @@ static void test_syscall_audit_gap_fixes(void) {
         uint32_t nmw;  char mw[8][64];
         uint32_t nnh;  char nh[8][64];
         uint32_t model_backends;
+        uint32_t syscall_profile;
     } caps;
     memset(&caps, 0, sizeof(caps));
     caps.mask = 1 | 4; /* CAP_FS_READ | CAP_EXEC */

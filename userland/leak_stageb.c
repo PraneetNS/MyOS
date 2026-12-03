@@ -200,6 +200,11 @@ static void run_kill_scenario(const char* name, int mode, const mem_snap_t* base
         bud.max_threads = 16;
         bud.max_mem_pages = 512;
         aid = (int)myos_sc3(MYOS_NR_AGENT_CREATE, (long)name, (long)&caps, (long)&bud);
+        if (aid <= 0) {
+            printf("[leak_stageb] FAIL: agent_create(%s) returned %d\n", name, aid);
+            g_fail++;
+            return;
+        }
     }
 
     int pfd[2] = {-1, -1};

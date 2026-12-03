@@ -275,6 +275,7 @@ typedef struct {
     uint32_t num_net_http;
     test_agent_path_rule_t net_http[8];
     uint32_t model_backends;
+    uint32_t syscall_profile;
 } test_agent_caps_t;
 
 typedef struct {

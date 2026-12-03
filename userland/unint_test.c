@@ -40,6 +40,7 @@ typedef struct {
     uint32_t num_mem_write;     path_rule_t mem_write[8];
     uint32_t num_net_http;      path_rule_t net_http[8];
     uint32_t model_backends;
+    uint32_t syscall_profile;
 } myos_agent_caps_t;
 
 typedef struct {
