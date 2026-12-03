@@ -634,7 +634,17 @@ static int execute_http(const caller_t* c, const char* url, const char* method,
         } else {
             n = read(sock, resp_buf + total_read, resp_cap - 1 - total_read);
         }
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                if (tls) { tls_client_close(tls); tls_client_free(tls); }
+                close(sock);
+                free(resp_buf);
+                snprintf(err_buf, err_cap, "request timed out: socket read timeout");
+                return -1;
+            }
+            break;
+        }
+        if (n == 0) break;
         total_read += n;
         resp_buf[total_read] = '\0';
 

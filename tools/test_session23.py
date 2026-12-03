@@ -2,7 +2,7 @@ import os, sys, time, subprocess
 
 cmd = [
     "qemu-system-x86_64", "-vga", "std", "-m", "256",
-    "-hda", "disk.img", "-cdrom", "myos.iso", "-boot", "d",
+    "-drive", "if=none,id=d0,file=disk.img,format=raw", "-device", "virtio-blk-pci,drive=d0", "-cdrom", "myos.iso", "-boot", "d",
     "-serial", "stdio", "-display", "none",
     "-no-reboot"
 ]
@@ -28,7 +28,7 @@ def read_until(pattern, timeout=15):
             read_cursor = idx + len(pattern)
             return True
         try:
-            chunk = os.read(proc.stdout.fileno(), 1024).decode('utf-8', errors='ignore')
+            chunk = os.read(proc.stdout.fileno(), 65536).decode('utf-8', errors='ignore')
             if chunk:
                 accum += chunk
                 sys.stdout.write(chunk)
@@ -37,9 +37,10 @@ def read_until(pattern, timeout=15):
                 if idx != -1:
                     read_cursor = idx + len(pattern)
                     return True
+                continue
         except (BlockingIOError, InterruptedError):
             pass
-        time.sleep(0.05)
+        time.sleep(0.02)
     return False
 
 def run_cmd(command, expect_pattern=None, timeout=15):

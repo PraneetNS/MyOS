@@ -481,5 +481,6 @@ int main(int argc, char** argv) {
     printf("=== END MODEL ENTRIES ===\n");
 
     printf("[lfnstress] PASS: 500 ops verified against in-memory model!\n");
+    sync();
     return 0;
 }

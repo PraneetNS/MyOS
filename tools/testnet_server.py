@@ -36,7 +36,7 @@ import struct
 import subprocess
 import threading
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HTTP_PORT = int(os.environ.get("TESTNET_HTTP_PORT", "8080"))
 HTTPS_PORT = int(os.environ.get("TESTNET_HTTPS_PORT", "8443"))
@@ -349,13 +349,13 @@ def ensure_test_certificates():
 
 
 def run_http_server(host, port):
-    httpd = HTTPServer((host, port), TestnetHandler)
+    httpd = ThreadingHTTPServer((host, port), TestnetHandler)
     print(f"[testnet] HTTP server listening on {host}:{port}")
     httpd.serve_forever()
 
 
 def run_https_server(host, port, server_crt, server_key, desc="HTTPS"):
-    httpd = HTTPServer((host, port), TestnetHandler)
+    httpd = ThreadingHTTPServer((host, port), TestnetHandler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certfile=server_crt, keyfile=server_key)
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
