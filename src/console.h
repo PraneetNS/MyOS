@@ -66,6 +66,7 @@ int  console_get_graphics_pid(void);
 void console_restore_text_mode(void);
 void console_on_process_exit(int pid);
 void console_repaint(void);
+void console_flush_deferred(int force);
 
 int  console_set_kbmode(int mode);
 int  console_get_kbmode(void);

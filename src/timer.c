@@ -5,6 +5,7 @@
 #include "process.h"
 #include "signal.h"
 #include "agent.h"
+#include "console.h"
 
 static volatile uint32_t tick_count = 0;
 static volatile uint32_t idle_tick_count = 0;
@@ -90,6 +91,7 @@ static void timer_callback(struct registers* regs) {
         }
     }
 
+    console_flush_deferred(0);
     scheduler_tick(); /* no-op until scheduler_start() has been called */
 }
 

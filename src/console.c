@@ -6,6 +6,7 @@
 #include "io.h"
 #include "serial.h"
 #include "scheduler.h"
+#include "timer.h"
 #include "errno.h"
 
 #include <string.h>
@@ -184,6 +185,9 @@ static uint32_t* fb_shadow = NULL;
 static size_t fb_cursor_col = 0;
 static size_t fb_cursor_row = 0;
 static int fb_cursor_visible = 1;
+static volatile uint64_t fb_dirty_rows = 0;
+static volatile uint32_t fb_last_flush_tick = 0xFFFFFFFFu;
+static volatile int fb_flushing = 0;
 
 static void fb_flush_rows(size_t start_row, size_t end_row) {
     if (g_kd_mode != KD_TEXT || !fb_shadow || !g_fb_info.virt_addr) return;
@@ -234,6 +238,50 @@ static void fb_draw_cell_glyph(size_t col, size_t row, unsigned char c, uint8_t 
     }
 }
 
+void console_flush_deferred(int force) {
+    if (current_ops != &fb_text_ops || g_kd_mode != KD_TEXT || !fb_shadow || !g_fb_info.virt_addr) {
+        return;
+    }
+    if (!fb_dirty_rows) return;
+    uint32_t now = timer_get_ticks();
+    if (!force && (uint32_t)(now - fb_last_flush_tick) < 4u) return;
+
+    /* Non-reentrant guard */
+    uint64_t f = irq_save();
+    if (fb_flushing) {
+        irq_restore(f);
+        return;
+    }
+    fb_flushing = 1;
+    uint64_t dirty = fb_dirty_rows;
+    fb_dirty_rows = 0;
+    fb_last_flush_tick = now;
+    size_t cur_c = fb_cursor_col;
+    size_t cur_r = fb_cursor_row;
+    int cur_vis = fb_cursor_visible;
+    irq_restore(f);
+
+    /* Render only dirty rows in RAM shadow buffer and flush to VRAM */
+    size_t r = 0;
+    while (r < FB_ROWS) {
+        if (!(dirty & (1ULL << r))) {
+            r++;
+            continue;
+        }
+        size_t span_start = r;
+        while (r < FB_ROWS && (dirty & (1ULL << r))) {
+            for (size_t c = 0; c < FB_COLS; c++) {
+                int is_cur = (cur_vis && r == cur_r && c == cur_c);
+                fb_draw_cell_glyph(c, r, fb_cells[r][c].c, fb_cells[r][c].color, is_cur);
+            }
+            r++;
+        }
+        fb_flush_rows(span_start, r - 1);
+    }
+
+    fb_flushing = 0;
+}
+
 static void fb_backend_init(void) {
     if (!fb_shadow) {
         /* Allocate 3MB RAM shadow buffer (768 4KB frames) */
@@ -243,11 +291,6 @@ static void fb_backend_init(void) {
             return;
         }
         fb_shadow = (uint32_t*) P2V(shadow_phys);
-    }
-
-    uint32_t bg_rgb = vga_to_rgb32[(terminal_color >> 4) & 0x0F];
-    for (size_t i = 0; i < 1024 * 768; i++) {
-        fb_shadow[i] = bg_rgb;
     }
 
     for (size_t r = 0; r < FB_ROWS; r++) {
@@ -260,11 +303,8 @@ static void fb_backend_init(void) {
     fb_cursor_col = 0;
     fb_cursor_row = 0;
     fb_cursor_visible = 1;
-    fb_draw_cell_glyph(0, 0, ' ', terminal_color, 1);
-
-    if (g_kd_mode == KD_TEXT && g_fb_info.virt_addr) {
-        memcpy(g_fb_info.virt_addr, fb_shadow, 1024 * 768 * sizeof(uint32_t));
-    }
+    fb_dirty_rows = (1ULL << FB_ROWS) - 1ULL;
+    console_flush_deferred(1);
 }
 
 static void fb_backend_putc(size_t col, size_t row, unsigned char c, uint8_t color) {
@@ -272,68 +312,36 @@ static void fb_backend_putc(size_t col, size_t row, unsigned char c, uint8_t col
 
     fb_cells[row][col].c = c;
     fb_cells[row][col].color = color;
-
-    int is_cur = (fb_cursor_visible && col == fb_cursor_col && row == fb_cursor_row);
-    fb_draw_cell_glyph(col, row, c, color, is_cur);
-
-    fb_flush_rows(row, row);
+    fb_dirty_rows |= (1ULL << row);
 }
 
 static void fb_backend_scroll(uint8_t color) {
     if (!fb_shadow) return;
 
-    /* 1. Shift RAM shadow buffer up by 16 pixel rows */
-    memmove(fb_shadow, fb_shadow + 16 * 1024, (768 - 16) * 1024 * sizeof(uint32_t));
-
-    /* 2. Clear bottom 16 pixel rows */
-    uint32_t bg_rgb = vga_to_rgb32[(color >> 4) & 0x0F];
-    for (size_t i = (768 - 16) * 1024; i < 768 * 1024; i++) {
-        fb_shadow[i] = bg_rgb;
-    }
-
-    /* 3. Shift cell metadata */
+    /* Shadow-buffer cell scroll purely in RAM (12KB memmove, zero VRAM traffic) */
     memmove(&fb_cells[0][0], &fb_cells[1][0], (FB_ROWS - 1) * FB_COLS * sizeof(struct fb_cell));
     for (size_t c = 0; c < FB_COLS; c++) {
         fb_cells[FB_ROWS - 1][c].c = ' ';
         fb_cells[FB_ROWS - 1][c].color = color;
     }
-
-    /* 4. Flush entire screen to hardware framebuffer without reading VRAM */
-    if (g_kd_mode == KD_TEXT && g_fb_info.virt_addr) {
-        memcpy(g_fb_info.virt_addr, fb_shadow, 1024 * 768 * sizeof(uint32_t));
-    }
+    fb_dirty_rows = (1ULL << FB_ROWS) - 1ULL;
 }
 
 static void fb_backend_set_cursor(size_t col, size_t row) {
     if (!fb_shadow) return;
 
-    /* Hide cursor at old position */
-    if (fb_cursor_row < FB_ROWS && fb_cursor_col < FB_COLS) {
-        fb_draw_cell_glyph(fb_cursor_col, fb_cursor_row,
-                           fb_cells[fb_cursor_row][fb_cursor_col].c,
-                           fb_cells[fb_cursor_row][fb_cursor_col].color, 0);
-        fb_flush_rows(fb_cursor_row, fb_cursor_row);
+    if (fb_cursor_row < FB_ROWS) {
+        fb_dirty_rows |= (1ULL << fb_cursor_row);
     }
-
     fb_cursor_col = col;
     fb_cursor_row = row;
-
-    /* Show cursor at new position */
-    if (fb_cursor_row < FB_ROWS && fb_cursor_col < FB_COLS && fb_cursor_visible) {
-        fb_draw_cell_glyph(fb_cursor_col, fb_cursor_row,
-                           fb_cells[fb_cursor_row][fb_cursor_col].c,
-                           fb_cells[fb_cursor_row][fb_cursor_col].color, 1);
-        fb_flush_rows(fb_cursor_row, fb_cursor_row);
+    if (fb_cursor_row < FB_ROWS) {
+        fb_dirty_rows |= (1ULL << fb_cursor_row);
     }
 }
 
 static void fb_backend_clear(uint8_t color) {
     if (!fb_shadow) return;
-
-    uint32_t bg_rgb = vga_to_rgb32[(color >> 4) & 0x0F];
-    for (size_t i = 0; i < 1024 * 768; i++) {
-        fb_shadow[i] = bg_rgb;
-    }
 
     for (size_t r = 0; r < FB_ROWS; r++) {
         for (size_t c = 0; c < FB_COLS; c++) {
@@ -341,10 +349,7 @@ static void fb_backend_clear(uint8_t color) {
             fb_cells[r][c].color = color;
         }
     }
-
-    if (g_kd_mode == KD_TEXT && g_fb_info.virt_addr) {
-        memcpy(g_fb_info.virt_addr, fb_shadow, 1024 * 768 * sizeof(uint32_t));
-    }
+    fb_dirty_rows = (1ULL << FB_ROWS) - 1ULL;
 }
 
 static void fb_backend_set_color(uint8_t color) {
@@ -393,14 +398,12 @@ void console_switch_to_fb(void) {
 
     current_ops = &fb_text_ops;
 
-    /* Update cursor and flush full screen */
+    /* Update cursor and flush full screen once */
     if (current_ops->set_cursor) {
         current_ops->set_cursor(terminal_column, terminal_row);
     }
-
-    if (g_kd_mode == KD_TEXT && g_fb_info.virt_addr && fb_shadow) {
-        memcpy(g_fb_info.virt_addr, fb_shadow, 1024 * 768 * sizeof(uint32_t));
-    }
+    fb_dirty_rows = (1ULL << FB_ROWS) - 1ULL;
+    console_flush_deferred(1);
 
     serial_printf("[console] Switched to graphical text console (128x48, PSF2 Terminus)\n");
 }
@@ -451,12 +454,8 @@ void console_repaint(void) {
     if (g_kd_mode != KD_TEXT) return;
 
     if (current_ops == &fb_text_ops && fb_shadow && g_fb_info.virt_addr) {
-        if (fb_cursor_row < FB_ROWS && fb_cursor_col < FB_COLS && fb_cursor_visible) {
-            fb_draw_cell_glyph(fb_cursor_col, fb_cursor_row,
-                               fb_cells[fb_cursor_row][fb_cursor_col].c,
-                               fb_cells[fb_cursor_row][fb_cursor_col].color, 1);
-        }
-        memcpy(g_fb_info.virt_addr, fb_shadow, 1024 * 768 * sizeof(uint32_t));
+        fb_dirty_rows = (1ULL << FB_ROWS) - 1ULL;
+        console_flush_deferred(1);
     } else if (current_ops == &vga_text_ops) {
         vga_update_hw_cursor(terminal_column, terminal_row);
     }
