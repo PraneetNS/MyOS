@@ -27,10 +27,7 @@ void kernel_idle_task(void) {
     for (;;) {
         agent_killswitch_check_deferred();
         console_flush_deferred(0);
-        while (serial_received()) {
-            char c = serial_read();
-            keyboard_handle_char(c);
-        }
+        serial_drain_to_tty();
         if (respawn_shell_needed) {
             int old_pid = respawn_shell_needed;
             respawn_shell_needed = 0;

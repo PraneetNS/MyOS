@@ -7,6 +7,7 @@
 #include "errno.h"
 #include "uaccess.h"
 #include "signal.h"
+#include "io.h"
 
 static tty_t main_tty;
 tty_t* global_tty = &main_tty;
@@ -93,6 +94,7 @@ static void tty_echo_erase(tty_t* tty) {
 
 void tty_input_char(tty_t* tty, char c) {
     if (!tty) return;
+    uint64_t flags = irq_save();
 
     /* Input mode conversions */
     if ((tty->termios.c_iflag & ICRNL) && c == '\r') {
@@ -101,6 +103,7 @@ void tty_input_char(tty_t* tty, char c) {
         c = '\r';
     }
     if ((tty->termios.c_iflag & IGNCR) && c == '\r') {
+        irq_restore(flags);
         return;
     }
 
@@ -115,6 +118,7 @@ void tty_input_char(tty_t* tty, char c) {
             if (tty->fg_pgid > 0) {
                 sig_send_pid(-tty->fg_pgid, SIGINT);
             }
+            irq_restore(flags);
             return;
         }
         if (c == tty->termios.c_cc[VQUIT]) { /* Ctrl+\ */
@@ -127,6 +131,7 @@ void tty_input_char(tty_t* tty, char c) {
             if (tty->fg_pgid > 0) {
                 sig_send_pid(-tty->fg_pgid, SIGQUIT);
             }
+            irq_restore(flags);
             return;
         }
         if (c == tty->termios.c_cc[VSUSP]) { /* Ctrl+Z */
@@ -139,6 +144,7 @@ void tty_input_char(tty_t* tty, char c) {
             if (tty->fg_pgid > 0) {
                 sig_send_pid(-tty->fg_pgid, SIGTSTP);
             }
+            irq_restore(flags);
             return;
         }
     }
@@ -211,6 +217,7 @@ void tty_input_char(tty_t* tty, char c) {
         tty_echo_char(tty, c);
         scheduler_wake_channel(&tty->read_wait);
     }
+    irq_restore(flags);
 }
 
 void tty_input_string(tty_t* tty, const char* s) {
@@ -254,6 +261,7 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
         }
 
         uint32_t n = 0;
+        uint64_t flags = irq_save();
         while (n < count && tty->line_count > 0) {
             char ch = tty->line_queue[tty->line_tail];
             tty->line_tail = (tty->line_tail + 1) % TTY_QUEUE_SIZE;
@@ -261,6 +269,7 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
             buf[n++] = ch;
             if (ch == '\n') break;
         }
+        irq_restore(flags);
         return (int) n;
     } else {
         uint8_t vmin = tty->termios.c_cc[VMIN];
@@ -284,12 +293,14 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
         }
 
         uint32_t n = 0;
+        uint64_t flags = irq_save();
         while (n < count && tty->raw_count > 0) {
             char ch = tty->raw_queue[tty->raw_tail];
             tty->raw_tail = (tty->raw_tail + 1) % TTY_QUEUE_SIZE;
             tty->raw_count--;
             buf[n++] = ch;
         }
+        irq_restore(flags);
         return (int) n;
     }
 }

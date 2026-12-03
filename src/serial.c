@@ -12,8 +12,8 @@
 
 #define COM1 COM1_PORT
 
-static void serial_callback(struct registers* regs) {
-    (void) regs;
+void serial_drain_to_tty(void) {
+    uint64_t flags = irq_save();
     tty_t* tty = tty_get_global();
     while (serial_received()) {
         char c = serial_read();
@@ -21,6 +21,12 @@ static void serial_callback(struct registers* regs) {
             tty_input_char(tty, c);
         }
     }
+    irq_restore(flags);
+}
+
+static void serial_callback(struct registers* regs) {
+    (void) regs;
+    serial_drain_to_tty();
 }
 
 void serial_init(void) {
@@ -29,7 +35,7 @@ void serial_init(void) {
     outb(COM1 + 0, 0x01);    /* Set divisor to 1 (115200 baud) */
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x03);    /* 8 bits, no parity, one stop bit (8N1) */
-    outb(COM1 + 2, 0xC7);    /* Enable FIFO, clear them, 14-byte threshold */
+    outb(COM1 + 2, 0x07);    /* Enable 16-byte FIFO, clear, 1-byte trigger for max RX headroom */
     outb(COM1 + 4, 0x0B);    /* IRQs enabled, RTS/DSR set */
 }
 

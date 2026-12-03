@@ -16,6 +16,7 @@ int ksnprintf(char* buf, size_t size, const char* fmt, ...);
 
 int serial_received(void);
 char serial_read(void);
+void serial_drain_to_tty(void);
 void serial_install_irq(void);
 
 /* COM2 (/dev/serial1) raw byte device */

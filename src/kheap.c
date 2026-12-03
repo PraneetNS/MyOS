@@ -122,7 +122,9 @@ static block_header_t* kheap_expand(size_t size, block_header_t* last) {
 
 void kheap_init(void) {
     heap_head = 0;
-    kheap_expand(2 * KHEAP_CHUNK_MIN, 0);
+    /* Pre-allocate initial heap sized to RAM (2MB on >=128MB, 1MB on 64MB) so bcache + daemon sockets + execve pool don't trigger mid-test chunk expansion */
+    size_t init_chunks = (pmm_total_count() >= 32768U) ? 8U : 4U;
+    kheap_expand(init_chunks * KHEAP_CHUNK_MIN, 0);
     terminal_writestring("[ok] Kernel heap initialized (dynamic, direct-map)\n");
 
 #if KHEAP_DEBUG
