@@ -35,6 +35,7 @@
 #include "agent.h"
 #include "futex.h"
 #include "epoll.h"
+#include "stress.h"
 
 #include "../libmyos/include/myos_syscalls.h"
 
@@ -751,6 +752,7 @@ static int do_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufs
 
 static void syscall_handler_internal(struct syscall_args* regs) {
     agent_killswitch_check_deferred();
+    STRESS_PREEMPT("syscall_entry", 16);
     process_t* me_syscall_proc = scheduler_current();
     if (me_syscall_proc) me_syscall_proc->current_syscall = regs->eax;
     switch (regs->eax) {
@@ -1587,6 +1589,8 @@ static void syscall_handler_internal(struct syscall_args* regs) {
             process_t* me = scheduler_current();
 
             for (;;) {
+                STRESS_PREEMPT("waitpid_before_scan", 8);
+                uint64_t wf = irq_save();
                 int has_children = 0;
                 process_t* zombie = 0;
                 process_t* stopped_child = 0;
@@ -1622,24 +1626,29 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 if (!has_children) {
+                    irq_restore(wf);
                     regs->eax = (uint32_t) -ECHILD;
                     break;
                 }
 
                 if (stopped_child) {
                     stopped_child->stopped_reported = 1;
+                    int spid = stopped_child->pid;
+                    int ssig = stopped_child->stop_sig;
+                    irq_restore(wf);
                     if (user_status) {
-                        *user_status = (stopped_child->stop_sig << 8) | 0x7F;
+                        *user_status = (ssig << 8) | 0x7F;
                     }
-                    regs->eax = (uint32_t) stopped_child->pid;
+                    regs->eax = (uint32_t) spid;
                     break;
                 }
 
                 if (zombie) {
                     int reaped_pid = zombie->pid;
                     int exit_code = zombie->exit_code;
+                    int sig = zombie->term_sig;
+                    irq_restore(wf);
                     if (user_status) {
-                        int sig = zombie->term_sig;
                         if (sig == 0 && exit_code >= 128 && exit_code < 160) {
                             sig = exit_code - 128;
                         }
@@ -1651,16 +1660,18 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 if (options & WNOHANG) {
+                    irq_restore(wf);
                     regs->eax = 0;
                     break;
                 }
 
                 if (signal_has_deliverable(me)) {
+                    irq_restore(wf);
                     regs->eax = (uint32_t) -EINTR;
                     break;
                 }
 
-                scheduler_wait_for(pid);
+                scheduler_sleep_waitpid_irq(pid, wf);
             }
             break;
         }
@@ -3348,6 +3359,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     total_ready = -EINTR;
                     break;
                 }
+                uint64_t wake_seq = scheduler_wake_epoch();
                 me->num_poll_channels = 0;
                 out_r[0] = out_r[1] = 0; out_w[0] = out_w[1] = 0; out_e[0] = out_e[1] = 0;
                 total_ready = 0;
@@ -3383,12 +3395,20 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 }
                 if (total_ready != 0 || timeout_ms == 0) break;
                 if (timeout_ms > 0 && timer_get_ticks() >= deadline) break;
+                MIGHT_SLEEP("sys_select");
+                STRESS_PREEMPT("select_before_sleep", 8);
+                uint64_t sf = irq_save();
+                if (scheduler_wake_epoch() != wake_seq || signal_has_deliverable(me)) {
+                    irq_restore(sf);
+                    continue;
+                }
                 if (timeout_ms > 0) {
+                    if (timer_get_ticks() >= deadline) { irq_restore(sf); break; }
                     timer_sleep_enqueue(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS)
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                 }
-                scheduler_wait_poll();
+                scheduler_sleep_poll_irq(sf);
                 if (timeout_ms > 0) timer_sleep_dequeue(me);
             }
             me->num_poll_channels = 0;
@@ -4022,6 +4042,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                 me->num_poll_channels = 0;
                 int ready_count = 0;
 
+                uint64_t poll_wake_seq = scheduler_wake_epoch();
                 for (uint32_t i = 0; i < nfds; i++) {
                     kfds[i].revents = 0;
                     int fd = kfds[i].fd;
@@ -4073,15 +4094,27 @@ static void syscall_handler_internal(struct syscall_args* regs) {
                     }
                 }
 
-                /* Need to wait */
+                /* Need to wait atomically against concurrent wakeups */
+                MIGHT_SLEEP("sys_poll");
+                STRESS_PREEMPT("poll_before_sleep", 8);
+                uint64_t pf = irq_save();
+                if (scheduler_wake_epoch() != poll_wake_seq || signal_has_deliverable(me)) {
+                    irq_restore(pf);
+                    continue;
+                }
                 if (timeout > 0) {
+                    if (timer_get_ticks() >= deadline) {
+                        irq_restore(pf);
+                        ret_val = 0;
+                        break;
+                    }
                     timer_sleep_enqueue(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS) {
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                     }
                 }
 
-                scheduler_wait_poll();
+                scheduler_sleep_poll_irq(pf);
 
                 if (timeout > 0) {
                     timer_sleep_dequeue(me);
@@ -5513,10 +5546,12 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
     agent_killswitch_check_deferred();
     console_flush_deferred(0);
+    STRESS_PREEMPT("syscall_exit", 16);
 
     /* Lock-sanity assertions: panic if a mutex is held at syscall return
        or if interrupts are disabled on return to user mode */
     kmutex_assert_none_held();
+    scheduler_reap_zombie_threads();
     if ((regs->cs & 3) == 3 && (regs->rflags & 0x200) == 0) {
         serial_printf("\n*** KERNEL PANIC: interrupts disabled in user mode return frame (rflags=0x%016lx)! ***\n", regs->rflags);
         terminal_writestring("\n*** KERNEL PANIC: interrupts disabled in user mode return frame! ***\n");

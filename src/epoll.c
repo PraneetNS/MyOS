@@ -7,6 +7,7 @@
 #include "rtc.h"
 #include "signal.h"
 #include "agent.h"
+#include "stress.h"
 #include "io.h"
 #include "errno.h"
 #include "serial.h"
@@ -935,6 +936,7 @@ int epoll_wait_op(open_file_t* ep_of, struct epoll_event* out_events, int maxeve
             break;
         }
 
+        uint64_t ep_wake_seq = scheduler_wake_epoch();
         kmutex_lock(&s_epoll_lock);
         ready_count = 0;
         for (epoll_item_t* it = ep->items; it && ready_count < maxevents; it = it->next) {
@@ -985,12 +987,24 @@ int epoll_wait_op(open_file_t* ep_of, struct epoll_event* out_events, int maxeve
         epoll_collect_channels_locked(ep, me, 0);
         kmutex_unlock(&s_epoll_lock);
 
+        MIGHT_SLEEP("sys_epoll_wait");
+        STRESS_PREEMPT("epoll_before_sleep", 8);
+        uint64_t ef = irq_save();
+        if (scheduler_wake_epoch() != ep_wake_seq || signal_has_deliverable(me)) {
+            irq_restore(ef);
+            continue;
+        }
         if (timeout_ms > 0) {
+            if ((int32_t)(timer_get_ticks() - deadline) >= 0) {
+                irq_restore(ef);
+                ret_val = 0;
+                break;
+            }
             timer_sleep_enqueue(me, deadline);
             add_poll_channel_unique(me, &me->sleep_deadline);
         }
 
-        scheduler_wait_poll();
+        scheduler_sleep_poll_irq(ef);
 
         if (timeout_ms > 0) {
             timer_sleep_dequeue(me);
