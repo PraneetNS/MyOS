@@ -133,10 +133,8 @@ typedef struct process {
     int exiting;                /* 1 while executing scheduler_exit_current (non-preemptible) */
     int uninterruptible_wait;   /* 1 while sleeping in kmutex/block-IO (signals must not wake prematurely) */
     int kmutex_held_count;      /* Number of kernel mutexes currently held (must finish before agent freeze) */
-#ifdef MYOS_STRESS
-    uint8_t lockdep_classes[8];
+    uint8_t lockdep_classes[8]; /* Held kmutex class stack when MYOS_STRESS=1 (kept unconditional to preserve struct layout) */
     int     lockdep_depth;
-#endif
     int is_kernel_task;         /* process 0 (the shell/idle) runs in ring0, in the kernel's own address space */
     char name[32];
 
