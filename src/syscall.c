@@ -3293,7 +3293,7 @@ static void syscall_handler_internal(struct syscall_args* regs) {
 
         case SYS_IOCTL: {
             int fd = (int) regs->ebx;
-            unsigned long req = (unsigned long) regs->ecx;
+            unsigned long req = (uint32_t) regs->ecx;
             void* argp = (void*) regs->edx;
 
             process_t* me = scheduler_current();

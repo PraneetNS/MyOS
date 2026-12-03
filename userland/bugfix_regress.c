@@ -264,6 +264,16 @@ static void test_rt_sigqueueinfo_bounds(void) {
 
 }
 
+static void test_ioctl_tiocgptn_zero_extend(void) {
+
+    int mfd = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    int ptn = -1;
+    int rc = (mfd >= 0) ? ioctl(mfd, TIOCGPTN, &ptn) : -1;
+    if (mfd >= 0) close(mfd);
+    CHECK(rc == 0 && ptn >= 0, "ioctl TIOCGPTN succeeds despite musl 32-bit sign extension");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -290,6 +300,8 @@ int main(void) {
     test_waitpid_posix_signal_status();
 
     test_rt_sigqueueinfo_bounds();
+
+    test_ioctl_tiocgptn_zero_extend();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
