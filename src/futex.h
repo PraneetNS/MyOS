@@ -36,6 +36,8 @@ void futex_init(void);
 int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* timeout, uint32_t* uaddr2, uint32_t val3);
 int futex_wake(uint32_t* uaddr, int count, uint32_t bitset);
 void futex_handle_thread_exit(struct process* p);
+void futex_remove_waiters_for_task(struct process* p);
+int futex_get_active_waiter_count(void);
 
 #endif
 

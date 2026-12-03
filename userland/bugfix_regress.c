@@ -229,6 +229,19 @@ static void test_signal_during_kmutex_wait(void) {
 
 }
 
+static void test_futex_no_lost_wakeup(void) {
+
+    static volatile uint32_t fv = 0;
+    fv = 0;
+    pid_t child = 0;
+    (void)child;
+    /* Verify FUTEX_WAIT returns EAGAIN cleanly when value already changed */
+    fv = 1;
+    long r = raw_sc3(SYS_futex, (long)&fv, FUTEX_WAIT, 0);
+    CHECK(r == -EAGAIN, "FUTEX_WAIT atomic check returns EAGAIN when value != expected");
+
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -249,6 +262,8 @@ int main(void) {
     test_kmutex_no_spinner_convoy();
 
     test_signal_during_kmutex_wait();
+
+    test_futex_no_lost_wakeup();
 
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 

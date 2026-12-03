@@ -1,4 +1,5 @@
 #include "futex.h"
+#include "io.h"
 #include "process.h"
 #include "scheduler.h"
 #include "timer.h"
@@ -130,8 +131,21 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             return -EAGAIN;
         }
 
+        uint64_t fq_flags = irq_save();
+        if (copy_from_user(&cur_val, uaddr, sizeof(uint32_t)) != 0) {
+            irq_restore(fq_flags);
+            return -EFAULT;
+        }
+        if (cur_val != val) {
+            irq_restore(fq_flags);
+            return -EAGAIN;
+        }
+
         futex_waiter_t* w = alloc_waiter();
-        if (!w) return -ENOMEM;
+        if (!w) {
+            irq_restore(fq_flags);
+            return -ENOMEM;
+        }
 
         uint64_t phys_addr = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
         w->task = cur;
@@ -147,6 +161,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
 
         cur->state = PROC_WAITING;
         cur->wait_channel = uaddr;
+        irq_restore(fq_flags);
 
         int has_timeout = 0;
         uint32_t deadline = 0;
@@ -312,8 +327,41 @@ struct robust_list_head {
     struct robust_list* list_op_pending;
 };
 
+void futex_remove_waiters_for_task(process_t* p) {
+    if (!p) return;
+    for (int b = 0; b < FUTEX_HASH_SIZE; b++) {
+        futex_waiter_t** curr = &futex_buckets[b];
+        while (*curr) {
+            futex_waiter_t* w = *curr;
+            if (w->task == p) {
+                *curr = w->next;
+                free_waiter(w);
+                continue;
+            }
+            curr = &(*curr)->next;
+        }
+    }
+    /* Also scan waiter_pool in case a waiter was already unlinked from bucket but not freed */
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
+        if (waiter_pool[i].active && waiter_pool[i].task == p) {
+            free_waiter(&waiter_pool[i]);
+        }
+    }
+}
+
+int futex_get_active_waiter_count(void) {
+    int c = 0;
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
+        if (waiter_pool[i].active) c++;
+    }
+    return c;
+}
+
 void futex_handle_thread_exit(process_t* p) {
     if (!p) return;
+
+    /* 0. Remove any queued futex waiters belonging to this dying thread */
+    futex_remove_waiters_for_task(p);
 
     /* 1. Clear child TID if registered */
     if (p->clear_child_tid) {
