@@ -237,8 +237,31 @@ static int tcp_accept(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen, 
 
     int nonblock = (flags & SOCK_NONBLOCK) || (sock->flags & SOCK_NONBLOCK);
 
-    while (sock->accept_count == 0) {
-        if (sock->shutdown_rd) {
+    for (;;) {
+        uint64_t f = irq_save();
+        if (sock->accept_count > 0) {
+            socket_t* client = sock->accept_queue[sock->accept_head];
+            sock->accept_head = (sock->accept_head + 1) % UNIX_BACKLOG_MAX;
+            sock->accept_count--;
+            irq_restore(f);
+
+            if (addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
+                struct sockaddr_in* sin = (struct sockaddr_in*) addr;
+                sin->sin_family = AF_INET;
+                sin->sin_port = htons(client->remote_port);
+                sin->sin_addr.s_addr = client->remote_ip;
+                memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
+                *addrlen = sizeof(struct sockaddr_in);
+            }
+
+            *out = client;
+            kmutex_unlock(&sock->lock);
+            return 0;
+        }
+        int shut = sock->shutdown_rd || (sock->state != SS_LISTENING);
+        irq_restore(f);
+
+        if (shut) {
             kmutex_unlock(&sock->lock);
             return -EINVAL;
         }
@@ -246,27 +269,26 @@ static int tcp_accept(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen, 
             kmutex_unlock(&sock->lock);
             return -EAGAIN;
         }
+
         kmutex_unlock(&sock->lock);
-        scheduler_wait_channel(&sock->accept_wait);
+        uint64_t wait_f = irq_save();
+        if (sock->accept_count == 0 && !sock->shutdown_rd && sock->state == SS_LISTENING) {
+            process_t* me = scheduler_current();
+            if (me) {
+                me->state = PROC_WAITING;
+                me->wait_channel = &sock->accept_wait;
+                scheduler_wait_or_idle(me);
+                me->wait_channel = 0;
+                me->num_poll_channels = 0;
+            }
+        }
+        irq_restore(wait_f);
         kmutex_lock(&sock->lock);
+        if (sock->state != SS_LISTENING) {
+            kmutex_unlock(&sock->lock);
+            return -EINVAL;
+        }
     }
-
-    socket_t* client = sock->accept_queue[sock->accept_head];
-    sock->accept_head = (sock->accept_head + 1) % UNIX_BACKLOG_MAX;
-    sock->accept_count--;
-
-    if (addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
-        struct sockaddr_in* sin = (struct sockaddr_in*) addr;
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(client->remote_port);
-        sin->sin_addr.s_addr = client->remote_ip;
-        memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
-        *addrlen = sizeof(struct sockaddr_in);
-    }
-
-    *out = client;
-    kmutex_unlock(&sock->lock);
-    return 0;
 }
 
 static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t addrlen) {
@@ -303,47 +325,71 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
         return -ENOMEM;
     }
 
+    uint64_t cf = irq_save();
     tcb->iss = timer_get_ticks() * 1000 + (uint32_t)(uintptr_t)sock;
     tcb->snd_una = tcb->iss;
-    tcb->snd_nxt = tcb->iss;
+    tcb->snd_nxt = tcb->iss + 1;
     tcb->state = TCP_STATE_SYN_SENT;
     tcb->connect_status = 0;
+    uint32_t syn_seq = tcb->iss;
+    irq_restore(cf);
 
     /* Send SYN */
-    int sret = tcp_send_segment(sock, TCP_SYN, tcb->snd_nxt, 0, NULL, 0);
-    tcb->snd_nxt++;
+    int sret = tcp_send_segment(sock, TCP_SYN, syn_seq, 0, NULL, 0);
 
     /* Wait for 3-way handshake completion */
     uint32_t start_time = timer_get_ticks();
     uint32_t timeout_ticks = 300; /* 3 seconds */
     uint32_t last_syn_tick = start_time;
 
-    while (tcb->state == TCP_STATE_SYN_SENT) {
-        if (tcb->state == TCP_STATE_ESTABLISHED) break;
+    for (;;) {
+        cf = irq_save();
+        int cur_state = sock->inet_data == tcb ? tcb->state : TCP_STATE_CLOSED;
+        irq_restore(cf);
+
+        if (cur_state != TCP_STATE_SYN_SENT) break;
 
         if (timer_get_ticks() - start_time > timeout_ticks) {
-            tcb->state = TCP_STATE_CLOSED;
+            cf = irq_save();
+            if (sock->inet_data == tcb) tcb->state = TCP_STATE_CLOSED;
+            irq_restore(cf);
             kmutex_unlock(&sock->lock);
             return -ETIMEDOUT;
         }
 
         /* Retransmit SYN if unacknowledged (every 500ms or immediately if first attempt failed) */
         if (sret < 0 || (timer_get_ticks() - last_syn_tick >= 50)) {
-            sret = tcp_send_segment(sock, TCP_SYN, tcb->iss, 0, NULL, 0);
+            sret = tcp_send_segment(sock, TCP_SYN, syn_seq, 0, NULL, 0);
             last_syn_tick = timer_get_ticks();
         }
 
-        process_t* me = scheduler_current();
-        if (me) timer_sleep_enqueue(me, timer_get_ticks() + 25);
-
         kmutex_unlock(&sock->lock);
-        scheduler_wait_channel(&tcb->connect_wait);
+        uint64_t wait_f = irq_save();
+        if (sock->inet_data == tcb && tcb->state == TCP_STATE_SYN_SENT) {
+            process_t* me = scheduler_current();
+            if (me) {
+                me->state = PROC_WAITING;
+                me->wait_channel = &tcb->connect_wait;
+                timer_sleep_enqueue(me, timer_get_ticks() + 25);
+                scheduler_wait_or_idle(me);
+                timer_sleep_dequeue(me);
+                me->wait_channel = 0;
+                me->num_poll_channels = 0;
+            }
+        }
+        irq_restore(wait_f);
         kmutex_lock(&sock->lock);
-
-        if (me) timer_sleep_dequeue(me);
+        tcb = (tcp_cb_t*) sock->inet_data;
+        if (!tcb) {
+            kmutex_unlock(&sock->lock);
+            return -ECONNRESET;
+        }
     }
 
-    if (tcb->state != TCP_STATE_ESTABLISHED) {
+    cf = irq_save();
+    int established = (tcb->state == TCP_STATE_ESTABLISHED);
+    irq_restore(cf);
+    if (!established) {
         kmutex_unlock(&sock->lock);
         return -ECONNREFUSED;
     }
@@ -375,43 +421,82 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
 
     while (remaining > 0) {
         uint32_t chunk = (remaining > TCP_MSS) ? TCP_MSS : remaining;
+        uint64_t sf = irq_save();
+        if (sock->inet_data != tcb || tcb->state != TCP_STATE_ESTABLISHED) {
+            irq_restore(sf);
+            kmutex_unlock(&sock->lock);
+            return -ENOTCONN;
+        }
         uint32_t seq = tcb->snd_nxt;
+        uint32_t expected_ack = seq + chunk;
+        uint32_t cur_rcv_nxt = tcb->rcv_nxt;
+        tcb->snd_nxt = expected_ack;
+        if (tcb->rtt_seq == 0) {
+            tcb->rtt_seq = expected_ack;
+            tcb->rtt_start_tick = timer_get_ticks();
+        }
+        irq_restore(sf);
 
-        int ret = tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, tcb->rcv_nxt, ptr, chunk);
+        int ret = tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, cur_rcv_nxt, ptr, chunk);
         if (ret < 0) {
+            sf = irq_save();
+            if (sock->inet_data == tcb && tcb->snd_nxt == expected_ack) {
+                tcb->snd_nxt = seq;
+            }
+            irq_restore(sf);
             kmutex_unlock(&sock->lock);
             return ret;
-        }
-        tcb->snd_nxt += chunk;
-
-        /* Measure RTT for this segment if not already timing */
-        if (tcb->rtt_seq == 0) {
-            tcb->rtt_seq = tcb->snd_nxt;
-            tcb->rtt_start_tick = timer_get_ticks();
         }
 
         /* Wait for ACK or retransmit with exponential backoff */
         uint32_t send_tick = timer_get_ticks();
-        while (tcb->snd_una < tcb->snd_nxt) {
+        for (;;) {
+            sf = irq_save();
+            if (sock->inet_data != tcb || tcb->state != TCP_STATE_ESTABLISHED ||
+                (int32_t)(tcb->snd_una - expected_ack) >= 0) {
+                irq_restore(sf);
+                break;
+            }
             uint32_t current_rto = (tcb->rto > 0 ? tcb->rto : 20) * (tcb->rto_backoff > 0 ? tcb->rto_backoff : 1);
             if (current_rto > 300) current_rto = 300;
+            uint32_t rtx_ack = tcb->rcv_nxt;
+            irq_restore(sf);
+
             if (timer_get_ticks() - send_tick > current_rto) {
-                tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, tcb->rcv_nxt, ptr, chunk);
-                tcb->rto_backoff = (tcb->rto_backoff < 8) ? (tcb->rto_backoff * 2) : 16;
-                tcb->ssthresh = (tcb->cwnd / 2 < 2 * TCP_MSS) ? 2 * TCP_MSS : tcb->cwnd / 2;
-                tcb->cwnd = TCP_MSS;
+                tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, rtx_ack, ptr, chunk);
+                sf = irq_save();
+                if (sock->inet_data == tcb) {
+                    tcb->rto_backoff = (tcb->rto_backoff < 8) ? (tcb->rto_backoff * 2) : 16;
+                    tcb->ssthresh = (tcb->cwnd / 2 < 2 * TCP_MSS) ? 2 * TCP_MSS : tcb->cwnd / 2;
+                    tcb->cwnd = TCP_MSS;
+                }
+                irq_restore(sf);
                 send_tick = timer_get_ticks();
             }
-            if (tcb->state != TCP_STATE_ESTABLISHED) break;
-
-            process_t* me = scheduler_current();
-            if (me) timer_sleep_enqueue(me, timer_get_ticks() + 10);
 
             kmutex_unlock(&sock->lock);
-            scheduler_wait_channel(&sock->rx_ring.write_wait);
+            uint64_t wait_f = irq_save();
+            if (sock->inet_data == tcb &&
+                tcb->state == TCP_STATE_ESTABLISHED &&
+                (int32_t)(tcb->snd_una - expected_ack) < 0) {
+                process_t* me = scheduler_current();
+                if (me) {
+                    me->state = PROC_WAITING;
+                    me->wait_channel = &sock->rx_ring.write_wait;
+                    timer_sleep_enqueue(me, timer_get_ticks() + 10);
+                    scheduler_wait_or_idle(me);
+                    timer_sleep_dequeue(me);
+                    me->wait_channel = 0;
+                    me->num_poll_channels = 0;
+                }
+            }
+            irq_restore(wait_f);
             kmutex_lock(&sock->lock);
-
-            if (me) timer_sleep_dequeue(me);
+            tcb = (tcp_cb_t*) sock->inet_data;
+            if (!tcb || tcb->state != TCP_STATE_ESTABLISHED) {
+                kmutex_unlock(&sock->lock);
+                return -ENOTCONN;
+            }
         }
 
         ptr += chunk;
@@ -442,8 +527,16 @@ static int tcp_recv(socket_t* sock, void* buf, uint32_t len, int flags) {
     uint32_t start_time = timer_get_ticks();
     uint32_t timeout_ticks = sock->rcvtimeo_ms ? (sock->rcvtimeo_ms / 10 + 1) : 0;
 
-    while (tcb->rx_count == 0) {
-        if (tcb->state == TCP_STATE_CLOSE_WAIT || tcb->state == TCP_STATE_CLOSED || sock->shutdown_rd) {
+    for (;;) {
+        uint64_t rf = irq_save();
+        uint32_t avail = tcb->rx_count;
+        int cur_state = tcb->state;
+        int shut = sock->shutdown_rd;
+        irq_restore(rf);
+
+        if (avail > 0) break;
+
+        if (cur_state == TCP_STATE_CLOSE_WAIT || cur_state == TCP_STATE_CLOSED || shut) {
             kmutex_unlock(&sock->lock);
             return 0; /* EOF */
         }
@@ -456,29 +549,59 @@ static int tcp_recv(socket_t* sock, void* buf, uint32_t len, int flags) {
             return -ETIMEDOUT;
         }
 
-        process_t* me = scheduler_current();
         uint32_t wait_ticks = (timeout_ticks > 0) ? (timeout_ticks - (timer_get_ticks() - start_time)) : 50;
         if (wait_ticks > 50) wait_ticks = 50;
         if (wait_ticks == 0) wait_ticks = 1;
-        if (me) timer_sleep_enqueue(me, timer_get_ticks() + wait_ticks);
 
         kmutex_unlock(&sock->lock);
-        scheduler_wait_channel(&sock->rx_ring.read_wait);
+        uint64_t wait_f = irq_save();
+        if (sock->inet_data == tcb &&
+            tcb->rx_count == 0 &&
+            tcb->state != TCP_STATE_CLOSE_WAIT &&
+            tcb->state != TCP_STATE_CLOSED &&
+            !sock->shutdown_rd) {
+            process_t* me = scheduler_current();
+            if (me) {
+                me->state = PROC_WAITING;
+                me->wait_channel = &sock->rx_ring.read_wait;
+                timer_sleep_enqueue(me, timer_get_ticks() + wait_ticks);
+                scheduler_wait_or_idle(me);
+                timer_sleep_dequeue(me);
+                me->wait_channel = 0;
+                me->num_poll_channels = 0;
+            }
+        }
+        irq_restore(wait_f);
         kmutex_lock(&sock->lock);
-
-        if (me) timer_sleep_dequeue(me);
+        tcb = (tcp_cb_t*) sock->inet_data;
+        if (!tcb) {
+            kmutex_unlock(&sock->lock);
+            return 0;
+        }
     }
 
-    uint32_t to_copy = (tcb->rx_count < len) ? tcb->rx_count : len;
+    uint64_t rf = irq_save();
+    uint32_t avail = tcb->rx_count;
+    irq_restore(rf);
+
+    uint32_t to_copy = (avail < len) ? avail : len;
+    uint32_t head = tcb->rx_head;
     for (uint32_t i = 0; i < to_copy; i++) {
-        ((uint8_t*)buf)[i] = tcb->rx_buf[tcb->rx_head];
-        tcb->rx_head = (tcb->rx_head + 1) % TCP_RX_BUF_SIZE;
+        ((uint8_t*)buf)[i] = tcb->rx_buf[head];
+        head = (head + 1) % TCP_RX_BUF_SIZE;
     }
+
+    rf = irq_save();
+    tcb->rx_head = head;
     tcb->rx_count -= to_copy;
+    int send_win_ack = (tcb->state == TCP_STATE_ESTABLISHED && (TCP_RX_BUF_SIZE - tcb->rx_count >= TCP_MSS));
+    uint32_t win_seq = tcb->snd_nxt;
+    uint32_t win_ack = tcb->rcv_nxt;
+    irq_restore(rf);
 
     /* If window was small and now opened, send an update ACK */
-    if (tcb->state == TCP_STATE_ESTABLISHED && (TCP_RX_BUF_SIZE - tcb->rx_count >= TCP_MSS)) {
-        tcp_send_segment(sock, TCP_ACK, tcb->snd_nxt, tcb->rcv_nxt, NULL, 0);
+    if (send_win_ack) {
+        tcp_send_segment(sock, TCP_ACK, win_seq, win_ack, NULL, 0);
     }
 
     kmutex_unlock(&sock->lock);
@@ -574,15 +697,20 @@ static void tcp_close(socket_t* sock) {
 
     for (int i = 0; i < TCP_MAX_SOCKETS; i++) {
         if (s_tcp_sockets[i] == sock) {
+            uint64_t cf = irq_save();
             s_tcp_sockets[i] = NULL;
+            irq_restore(cf);
             break;
         }
     }
 
     if (tcb) {
-        if (tcb->rx_buf) kfree(tcb->rx_buf);
-        kfree(tcb);
+        uint64_t cf = irq_save();
+        void* rbuf = tcb->rx_buf;
         sock->inet_data = NULL;
+        irq_restore(cf);
+        if (rbuf) kfree(rbuf);
+        kfree(tcb);
     }
     kmutex_unlock(&sock->lock);
 }
@@ -885,11 +1013,11 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
 
     /* Data and ACK processing in ESTABLISHED or teardown */
     if (flags & TCP_ACK) {
-        if (ack > tcb->snd_una) {
+        if ((int32_t)(ack - tcb->snd_una) > 0 && (int32_t)(ack - tcb->snd_nxt) <= 0) {
             tcb->snd_una = ack;
 
             /* Update RTT estimation */
-            if (tcb->rtt_seq && ack >= tcb->rtt_seq) {
+            if (tcb->rtt_seq && (int32_t)(ack - tcb->rtt_seq) >= 0) {
                 uint32_t m = timer_get_ticks() - tcb->rtt_start_tick;
                 if (tcb->srtt == 0) {
                     tcb->srtt = m;
@@ -922,15 +1050,19 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
     if (tcb->state == TCP_STATE_ESTABLISHED || tcb->state == TCP_STATE_FIN_WAIT_1 || tcb->state == TCP_STATE_FIN_WAIT_2) {
         if (payload_len > 0) {
             if (seq == tcb->rcv_nxt) {
+                uint32_t accepted = 0;
                 for (uint32_t i = 0; i < payload_len; i++) {
                     if (tcb->rx_count < TCP_RX_BUF_SIZE) {
                         tcb->rx_buf[tcb->rx_tail] = payload[i];
                         tcb->rx_tail = (tcb->rx_tail + 1) % TCP_RX_BUF_SIZE;
                         tcb->rx_count++;
+                        accepted++;
                     }
                 }
-                tcb->rcv_nxt += payload_len;
-                scheduler_wake_channel(&sock->rx_ring.read_wait);
+                tcb->rcv_nxt += accepted;
+                if (accepted > 0) {
+                    scheduler_wake_channel(&sock->rx_ring.read_wait);
+                }
                 /* Send ACK */
                 uint32_t ack_seq = tcb->snd_nxt;
                 uint32_t ack_nxt = tcb->rcv_nxt;
