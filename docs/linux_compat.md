@@ -18,8 +18,8 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 |---|---|---|---|
 | **Total Linux 6.1 Syscalls** | **451** | **100.0%** | Full Linux 6.1 x86-64 table (`sys_call_table`, 0..450) |
 | **Implemented / Stubbed** | **165** | **36.6%** | Native Linux semantics or conformant stubs (including Stage B epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) |
-| **Unimplemented (`-ENOSYS`)** | **286** | **63.4%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
-| **MyOS-Specific Syscalls (1000+)** | **22** | — | Ring 0 agent capability, intent bus, audit, and model extensions |
+- **Unimplemented (`-ENOSYS`)** | **281** | **62.3%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
+| **MyOS-Specific Syscalls (1000+)** | **22** | — | Ring 0 agent capability, intent bus, audit, and model extensions (total **192** policy-classified dispatch entries in `src/syscall_table.c`, audited 0 gaps by `tools/syscall_policy_audit.py`) |
 
 > [!NOTE]
 > **Honest Labeling Note**: MyOS does *not* implement the full Linux kernel (which spans over 450 syscalls including namespaces, cgroups, bpf, io_uring, and kvm). Instead, MyOS implements **165 Linux x86-64 syscalls (36.6% of Linux 6.1)**. This 165-syscall subset covers static and dynamic musl libc (`ld-musl-x86_64.so.1` + `dlopen`), BusyBox 1.36.1 (static & dynamic), Lua 5.4.6, MicroPython 3.4.0, Tiny C Compiler (TCC), POSIX threads (`clone`/`futex`), and full `epoll` event loops.
@@ -128,7 +128,7 @@ During regression test suite execution (Session 23, `musltest.elf`, `busybox`, `
 | 59 | `execve` | Musl libc, BusyBox sh | Executing ELF64 and #! scripts |
 | 60 | `exit` | Musl libc | Task termination |
 | 61 | `wait4` | Musl libc, BusyBox sh | Child process reaping |
-| 63 | `uname` | BusyBox uname | Returning `6.1.0-myos x86_64` |
+| 63 | `uname` | BusyBox uname | Returning `MyOS 6.1.0-myos #1 UP PREEMPT <build-date> x86_64` (honest single-CPU reporting; no `SMP` or `PREEMPT_DYNAMIC`) |
 | 72 | `fcntl` | Musl libc, BusyBox | File descriptor flags (F_GETFL, F_SETFL, FD_CLOEXEC) |
 | 74 | `fsync` | Musl libc, BusyBox | Flushing buffer cache to block device |
 | 76 | `truncate` | Musl libc, sysfuzz | File truncation |
@@ -194,7 +194,10 @@ MyOS implements a 64-bucket hashed waitqueue futex subsystem supporting:
 - **Impact on Runtimes**:
   - `pthread_cond_timedwait`: Any sub-10ms timeout requested by userland will round up to a minimum of 1 tick (10ms). Deadlines are guaranteed to not fire early, but may experience up to 10ms jitter.
   - **Go Runtime (`time.Sleep` / channel timeouts)**: Go's timer wheel uses nanotime readings from `clock_gettime(CLOCK_MONOTONIC)` which reads hardware TSC cycles and is nanosecond-accurate. However, when Go blocks in the kernel via `futex(..., timeout)`, wakeups occur on 10ms tick boundaries unless woken by an explicit waker thread.
-  - Future improvement: An APIC one-shot high-resolution timer path will be introduced with SMP (Phase 11) to provide sub-millisecond sleeping wait resolution.
+  ### Honest Single-CPU (`UP`) Topology & Build Metadata
+- **`uname` / `/proc/version`**: Reports `#1 UP PREEMPT` with real compile timestamp (`__DATE__ " " __TIME__`), matching MyOS's actual single-core preemptive Ring 0 scheduler (never claims `SMP` or `PREEMPT_DYNAMIC`).
+- **`/proc/cpuinfo` & `/proc/stat`**: Reports a single logical processor (`processor : 0`, `cpu cores : 1`, `siblings : 1`, `apicid : 0`) and single-CPU `cpu0` counter row.
+- **`sched_getaffinity` / `sched_setaffinity`**: Enforces single-CPU affinity mask (`0x1` / CPU 0 only) and enforces `agent_id` visibility isolation across processes.
 
 ---
 
