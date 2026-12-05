@@ -78,6 +78,7 @@ int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
     uint64_t as_pml4 = (uint64_t)(uintptr_t)cur->as.pml4;
     uint64_t phys_addr = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
 
+    uint64_t wf = irq_save();
     uint32_t h = futex_hash(uaddr, as_pml4, phys_addr);
     futex_waiter_t** curr = &futex_buckets[h];
     int woken_count = 0;
@@ -92,6 +93,7 @@ int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
         }
         if (match && (w->bitset & bitset)) {
             *curr = w->next;
+            w->next = 0;
             w->woken = 1;
             if (w->task) {
                 timer_sleep_dequeue(w->task);
@@ -103,6 +105,7 @@ int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
             curr = &(*curr)->next;
         }
     }
+    irq_restore(wf);
 
     return woken_count;
 }
@@ -130,6 +133,36 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         }
         if (cur_val != val) {
             return -EAGAIN;
+        }
+
+        int has_timeout = 0;
+        uint32_t deadline = 0;
+        if (timeout != 0) {
+            struct timespec ts;
+            if (copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
+                return -EFAULT;
+            }
+            if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L || ts.tv_sec < 0) {
+                return -EINVAL;
+            }
+            if (op & FUTEX_CLOCK_REALTIME) {
+                uint64_t boot_epoch = rtc_get_boot_epoch();
+                if ((uint64_t)ts.tv_sec < boot_epoch) {
+                    deadline = timer_get_ticks();
+                } else {
+                    uint64_t diff_sec = (uint64_t)ts.tv_sec - boot_epoch;
+                    deadline = (uint32_t)(diff_sec * 100ULL + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
+                }
+            } else if (cmd == FUTEX_WAIT_BITSET) {
+                deadline = (uint32_t)((ts.tv_sec * 100ULL) + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
+            } else {
+                uint32_t delta_ticks = (uint32_t)(ts.tv_sec * 100 + (ts.tv_nsec + 9999999L) / 10000000L);
+                deadline = timer_get_ticks() + delta_ticks;
+            }
+            if ((int32_t)(deadline - timer_get_ticks()) <= 0) {
+                return -ETIMEDOUT;
+            }
+            has_timeout = 1;
         }
 
         uint64_t fq_flags = irq_save();
@@ -162,64 +195,14 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
 
         cur->state = PROC_WAITING;
         cur->wait_channel = uaddr;
-        irq_restore(fq_flags);
-
-        int has_timeout = 0;
-        uint32_t deadline = 0;
-        if (timeout != 0) {
-            struct timespec ts;
-            if (copy_from_user(&ts, timeout, sizeof(ts)) == 0) {
-                if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
-                    /* Remove from bucket and free */
-                    futex_waiter_t** pcur = &futex_buckets[h];
-                    while (*pcur) {
-                        if (*pcur == w) { *pcur = w->next; break; }
-                        pcur = &(*pcur)->next;
-                    }
-                    free_waiter(w);
-                    cur->state = PROC_READY;
-                    cur->wait_channel = 0;
-                    return -EINVAL;
-                }
-                if (op & FUTEX_CLOCK_REALTIME) {
-                    /* Absolute timeout in CLOCK_REALTIME */
-                    uint64_t boot_epoch = rtc_get_boot_epoch();
-                    if ((uint64_t)ts.tv_sec < boot_epoch) {
-                        deadline = timer_get_ticks();
-                    } else {
-                        uint64_t diff_sec = (uint64_t)ts.tv_sec - boot_epoch;
-                        deadline = (uint32_t)(diff_sec * 100ULL + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
-                    }
-                } else if (cmd == FUTEX_WAIT_BITSET) {
-                    /* Absolute timeout in CLOCK_MONOTONIC */
-                    deadline = (uint32_t)((ts.tv_sec * 100ULL) + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
-                } else {
-                    /* Relative timeout */
-                    uint32_t delta_ticks = (uint32_t)(ts.tv_sec * 100 + (ts.tv_nsec + 9999999L) / 10000000L);
-                    deadline = timer_get_ticks() + delta_ticks;
-                }
-
-                if (deadline <= timer_get_ticks()) {
-                    /* Timeout already expired in the past */
-                    futex_waiter_t** pcur = &futex_buckets[h];
-                    while (*pcur) {
-                        if (*pcur == w) { *pcur = w->next; break; }
-                        pcur = &(*pcur)->next;
-                    }
-                    free_waiter(w);
-                    cur->state = PROC_READY;
-                    cur->wait_channel = 0;
-                    return -ETIMEDOUT;
-                }
-
-                has_timeout = 1;
-                timer_sleep_enqueue(cur, deadline);
-            }
+        if (has_timeout) {
+            timer_sleep_enqueue(cur, deadline);
         }
+        irq_restore(fq_flags);
 
         MIGHT_SLEEP("futex_wait");
         while (!w->woken) {
-            if (has_timeout && timer_get_ticks() >= deadline) {
+            if (has_timeout && (int32_t)(timer_get_ticks() - deadline) >= 0) {
                 break;
             }
             if (cur->sig_pending & ~cur->sig_blocked) {
@@ -234,6 +217,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         }
 
         /* Unlink if still present in bucket */
+        uint64_t uf = irq_save();
         uint32_t cur_h = futex_hash(w->uaddr, w->as_pml4, w->phys_addr);
         futex_waiter_t** pcur = &futex_buckets[cur_h];
         while (*pcur) {
@@ -247,7 +231,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         int ret = 0;
         if (w->woken) {
             ret = 0;
-        } else if (has_timeout && timer_get_ticks() >= deadline) {
+        } else if (has_timeout && (int32_t)(timer_get_ticks() - deadline) >= 0) {
             ret = -ETIMEDOUT;
         } else if (cur->sig_pending & ~cur->sig_blocked) {
             ret = -EINTR;
@@ -256,6 +240,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         free_waiter(w);
         cur->state = PROC_READY;
         cur->wait_channel = 0;
+        irq_restore(uf);
         return ret;
     }
 
@@ -287,6 +272,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         uint32_t max_requeue = (uint32_t)(uintptr_t)timeout;
         uint32_t requeued = 0;
 
+        uint64_t rf = irq_save();
         uint64_t phys1 = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
         uint64_t phys2 = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr2);
         uint32_t h1 = futex_hash(uaddr, as_pml4, phys1);
@@ -313,6 +299,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
                 curr = &(*curr)->next;
             }
         }
+        irq_restore(rf);
 
         return (int)(woken + requeued);
     }
@@ -332,6 +319,7 @@ struct robust_list_head {
 
 void futex_remove_waiters_for_task(process_t* p) {
     if (!p) return;
+    uint64_t f = irq_save();
     for (int b = 0; b < FUTEX_HASH_SIZE; b++) {
         futex_waiter_t** curr = &futex_buckets[b];
         while (*curr) {
@@ -350,6 +338,7 @@ void futex_remove_waiters_for_task(process_t* p) {
             free_waiter(&waiter_pool[i]);
         }
     }
+    irq_restore(f);
 }
 
 int futex_get_active_waiter_count(void) {
