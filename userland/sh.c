@@ -554,6 +554,15 @@ static int atoi_custom(const char* s) {
     return res;
 }
 
+static void sh_print_job_line(unsigned int jid, const char* mid, const char* cmd, const char* tail) {
+    char buf[320];
+    int pos = snprintf(buf, sizeof(buf), "[%u%s%s%s", jid, mid, cmd ? cmd : "", tail ? tail : "\n");
+    if (pos > 0) {
+        if (pos > (int)sizeof(buf)) pos = (int)sizeof(buf);
+        write(1, buf, (size_t)pos);
+    }
+}
+
 static void reap_background_jobs(void) {
     int bg_status = 0;
     int wp;
@@ -569,26 +578,14 @@ static void reap_background_jobs(void) {
         }
         if (j) {
             if (WIFSIGNALED(bg_status)) {
-                write(1, "[", 1);
-                print_uint((unsigned int) j->jid);
-                write(1, "]+ Terminated  ", 15);
-                write(1, j->cmd, strlen(j->cmd));
-                write(1, "\n", 1);
+                sh_print_job_line((unsigned int) j->jid, "]+ Terminated  ", j->cmd, "\n");
                 job_remove(j->pgid);
             } else if (WIFEXITED(bg_status)) {
-                write(1, "[", 1);
-                print_uint((unsigned int) j->jid);
-                write(1, "]+ Done        ", 15);
-                write(1, j->cmd, strlen(j->cmd));
-                write(1, "\n", 1);
+                sh_print_job_line((unsigned int) j->jid, "]+ Done        ", j->cmd, "\n");
                 job_remove(j->pgid);
             } else if (WIFSTOPPED(bg_status)) {
                 j->status = JOB_STOPPED;
-                write(1, "[", 1);
-                print_uint((unsigned int) j->jid);
-                write(1, "]+ Stopped     ", 15);
-                write(1, j->cmd, strlen(j->cmd));
-                write(1, "\n", 1);
+                sh_print_job_line((unsigned int) j->jid, "]+ Stopped     ", j->cmd, "\n");
             }
         }
     }
@@ -598,16 +595,8 @@ static void builtin_jobs(void) {
     reap_background_jobs();
     for (int i = 0; i < MAX_JOBS; i++) {
         if (job_table[i].status != JOB_EMPTY) {
-            write(1, "[", 1);
-            print_uint((unsigned int) job_table[i].jid);
-            write(1, "] ", 2);
-            if (job_table[i].status == JOB_STOPPED) {
-                write(1, "+ Stopped  ", 11);
-            } else {
-                write(1, "  Running  ", 11);
-            }
-            write(1, job_table[i].cmd, strlen(job_table[i].cmd));
-            write(1, "\n", 1);
+            const char* st = (job_table[i].status == JOB_STOPPED) ? "] + Stopped  " : "]   Running  ";
+            sh_print_job_line((unsigned int) job_table[i].jid, st, job_table[i].cmd, "\n");
         }
     }
 }
@@ -662,11 +651,8 @@ static int builtin_fg(const command_t* cmd, int* last_status) {
 
     if (stopped) {
         job->status = JOB_STOPPED;
-        write(1, "\n[", 2);
-        print_uint((unsigned int) job->jid);
-        write(1, "]+ Stopped  ", 12);
-        write(1, job->cmd, strlen(job->cmd));
         write(1, "\n", 1);
+        sh_print_job_line((unsigned int) job->jid, "]+ Stopped  ", job->cmd, "\n");
         *last_status = 128 + SIGTSTP;
     } else {
         job_remove(pgid);
@@ -704,11 +690,51 @@ static int builtin_bg(const command_t* cmd, int* last_status) {
 
     kill(-job->pgid, SIGCONT);
     job->status = JOB_RUNNING;
-    write(1, "[", 1);
-    print_uint((unsigned int) job->jid);
-    write(1, "]+ ", 3);
-    write(1, job->cmd, strlen(job->cmd));
-    write(1, " &\n", 3);
+    sh_print_job_line((unsigned int) job->jid, "]+ ", job->cmd, " &\n");
+    *last_status = 0;
+    return 1;
+}
+
+static int builtin_wait(const command_t* cmd, int* last_status) {
+    if (cmd->argc >= 2) {
+        const char* arg = cmd->argv[1];
+        if (arg[0] == '%') {
+            int jid = atoi_custom(arg + 1);
+            job_t* job = job_find_by_jid(jid);
+            if (!job) {
+                *last_status = 127;
+                return 1;
+            }
+            int st = 0;
+            while (waitpid(job->pgid, &st, 0) > 0) {
+                if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                    if (WIFSIGNALED(st)) {
+                        sh_print_job_line((unsigned int) job->jid, "]+ Terminated  ", job->cmd, "\n");
+                    } else {
+                        sh_print_job_line((unsigned int) job->jid, "]+ Done        ", job->cmd, "\n");
+                    }
+                    *last_status = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+                    job_remove(job->pgid);
+                    break;
+                }
+            }
+            return 1;
+        }
+        int pid = atoi_custom(arg);
+        int st = 0;
+        if (waitpid(pid, &st, 0) > 0) {
+            job_t* job = job_find_by_pgid(pid);
+            if (job) job_remove(job->pgid);
+            *last_status = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+        } else {
+            *last_status = 127;
+        }
+        return 1;
+    }
+    int st = 0;
+    while (waitpid(-1, &st, 0) > 0) {
+        reap_background_jobs();
+    }
     *last_status = 0;
     return 1;
 }
@@ -931,7 +957,7 @@ static int run_builtin(const command_t* cmd, int* last_status) {
         const char* name = cmd->argv[1];
         if (strcmp(name, "cd") == 0 || strcmp(name, "exit") == 0 || strcmp(name, "help") == 0 ||
             strcmp(name, "status") == 0 || strcmp(name, "jobs") == 0 || strcmp(name, "fg") == 0 ||
-            strcmp(name, "bg") == 0 || strcmp(name, "kill") == 0 || strcmp(name, "export") == 0 ||
+            strcmp(name, "bg") == 0 || strcmp(name, "wait") == 0 || strcmp(name, "kill") == 0 || strcmp(name, "export") == 0 ||
             strcmp(name, "env") == 0 || strcmp(name, "unset") == 0 || strcmp(name, "shinfo") == 0 ||
             strcmp(name, "frames") == 0 || strcmp(name, "clear") == 0 || strcmp(name, "version") == 0 ||
             strcmp(name, "which") == 0) {
@@ -974,6 +1000,10 @@ static int run_builtin(const command_t* cmd, int* last_status) {
 
     if (strcmp(cmd->argv[0], "bg") == 0) {
         return builtin_bg(cmd, last_status);
+    }
+
+    if (strcmp(cmd->argv[0], "wait") == 0) {
+        return builtin_wait(cmd, last_status);
     }
 
     if (strcmp(cmd->argv[0], "kill") == 0) {
@@ -1206,11 +1236,8 @@ static void execute_pipeline(char* tokens[], int ntok, int* last_status) {
 
         if (stopped) {
             int jid = job_add(pids[0], JOB_STOPPED, cmd_str);
-            write(1, "\n[", 2);
-            print_uint((unsigned int) (jid > 0 ? jid : 1));
-            write(1, "]+ Stopped  ", 12);
-            write(1, cmd_str, strlen(cmd_str));
             write(1, "\n", 1);
+            sh_print_job_line((unsigned int) (jid > 0 ? jid : 1), "]+ Stopped  ", cmd_str, "\n");
             *last_status = 128 + SIGTSTP;
         } else {
             *last_status = last_st;
