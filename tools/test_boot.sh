@@ -596,10 +596,11 @@ EOF
     [ "$DIFF" -le 64 ] || { echo "FAIL: S15 frame leak: $BASELINE vs $FINAL"; return 1; }
 
     "$FSCK_CMD" -v -n "$DISK" || { echo "FAIL: S15 fsck.fat"; return 1; }
-    local MDIR_OUT MODEL_COUNT MDIR_BRIEF_COUNT
-    MDIR_OUT=$(mdir -/ -i "$DISK" ::)
+    local MDIR_FILE="$WORKDIR/s15_mdir.txt"
+    local MODEL_COUNT MDIR_BRIEF_COUNT
+    mdir -/ -i "$DISK" :: > "$MDIR_FILE"
     while read -r _ tag entry_name; do
-        echo "$MDIR_OUT" | grep -F -q "$entry_name" || { echo "FAIL: S15 missing '$entry_name' in mdir"; return 1; }
+        grep -F -q "$entry_name" "$MDIR_FILE" || { echo "FAIL: S15 missing '$entry_name' in mdir"; return 1; }
     done < <(grep "\[MODEL_ENTRY\]" "$LOG")
     MODEL_COUNT=$(grep -c "\[MODEL_ENTRY\]" "$LOG")
     MDIR_BRIEF_COUNT=$(mdir -b -/ -i "$DISK" ::/lfn_stress | wc -l)
