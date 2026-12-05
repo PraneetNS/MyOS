@@ -41,20 +41,20 @@ POWEROFF 15
 EOF
     then
         tr -d '\r' < "$F_LOG" > "${F_LOG}.tmp" && mv "${F_LOG}.tmp" "$F_LOG"
-        if grep -q "PASS: SYSFUZZ PASSED WITH ZERO CRASHES, LEAKS, OR ESCAPES" "$F_LOG" \
-           && grep -q "lockdep_inversions: 0" "$F_LOG" \
-           && grep -q "slept_cond_true: 0" "$F_LOG" \
-           && grep -q "seed: $SEED" "$F_LOG"; then
+        if grep -a -q "PASS: SYSFUZZ PASSED WITH ZERO CRASHES, LEAKS, OR ESCAPES" "$F_LOG" \
+           && grep -a -q "lockdep_inversions: 0" "$F_LOG" \
+           && grep -a -q "slept_cond_true: 0" "$F_LOG" \
+           && grep -a -q "seed: $SEED" "$F_LOG"; then
             FUZZ_OK=1
         fi
     fi
     rm -f "$F_DISK"
 
-    PREEMPT=$(grep "preempt_injections:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
-    MIGHT=$(grep "might_sleep_checks:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
-    LCHK=$(grep "lockdep_checks:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
-    LINV=$(grep "lockdep_inversions:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
-    SLEPT=$(grep "slept_cond_true:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
+    PREEMPT=$(grep -a "preempt_injections:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
+    MIGHT=$(grep -a "might_sleep_checks:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
+    LCHK=$(grep -a "lockdep_checks:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
+    LINV=$(grep -a "lockdep_inversions:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
+    SLEPT=$(grep -a "slept_cond_true:" "$F_LOG" | tail -n 1 | awk '{print $2}' || echo "?")
     SDUR=$(( $(date +%s) - ST0 ))
 
     if [ "$SUITE_OK" -eq 1 ] && [ "$FUZZ_OK" -eq 1 ]; then

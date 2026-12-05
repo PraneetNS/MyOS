@@ -26,7 +26,7 @@ try:
     vm.send_line(cmd)
     if vm.wait_for("Target iterations:", timeout=20) is not None:
         start_fuzz = time.monotonic()
-    res = vm.wait_for(r"(PASS|FAIL): SYSFUZZ[^\r\n]*", timeout=args.timeout, regex=True)
+    res = vm.wait_for(r"(PASS|FAIL): SYSFUZZ[^\r\n]*[\r\n]", timeout=args.timeout, regex=True)
     end_fuzz = time.monotonic()
     ok = (res is not None and "PASS: SYSFUZZ PASSED WITH ZERO CRASHES, LEAKS, OR ESCAPES" in res)
     vm.wait_prompt(timeout=15)

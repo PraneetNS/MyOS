@@ -276,7 +276,11 @@ def run_script_directives(vm: VMSession, script_text: str, default_timeout: floa
             parts = line.split()
             t = float(parts[1]) if len(parts) > 1 else 45.0
             if not vm.wait_boot_ready(timeout=t, wait_daemons=True):
-                raise TimeoutError(f"VM did not reach boot+daemons ready within {t}s")
+                req = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status"]
+                has_p = PROMPT_RE.search(vm.accum) is not None
+                miss = [m for m in req if m not in vm.accum]
+                tail = vm.accum[-800:].replace("\r", "\\r")
+                raise TimeoutError(f"VM did not reach boot+daemons ready within {t}s (has_prompt={has_p}, missing={miss})\nTAIL:\n{tail}")
             booted = True
             continue
         if line == "BOOT_SHELL" or line.startswith("BOOT_SHELL "):

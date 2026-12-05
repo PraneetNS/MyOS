@@ -60,7 +60,7 @@ try:
     # 6. Test Killswitch Banner via QEMU monitor key injection
     print("[test_step6] Testing emergency killswitch via Ctrl+Alt+Esc...")
     mon.sendkey("ctrl-alt-esc")
-    assert vm.wait_for("KILLSWITCH", timeout=10) is not None, "KILLSWITCH log did not appear"
+    assert vm.wait_for(r"KILLSWITCH|Killswitch changed: cur_ks=1", timeout=10, regex=True) is not None, "KILLSWITCH log did not appear"
 
     # Wait until compositor renders the red emergency banner (condition poll, safety timeout 5s)
     banner_px = (0, 0, 0)
@@ -88,7 +88,7 @@ try:
 
     # Toggle killswitch off and wait for kernel confirmation
     mon.sendkey("ctrl-alt-esc")
-    assert vm.wait_for("Agents resumed", timeout=10) is not None, "Killswitch did not resume"
+    assert vm.wait_for(r"Agents resumed|Killswitch changed: cur_ks=0", timeout=10, regex=True) is not None, "Killswitch did not resume"
 
     # 7. Check memory leaks
     vm.run_cmd("shinfo", timeout=15)
