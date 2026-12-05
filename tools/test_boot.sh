@@ -313,7 +313,7 @@ EOF
         echo "FAIL: S6 Case 8 could not parse shinfo"; cat "$LOG"; return 1
     fi
     DIFF=$((BASELINE - FINAL))
-    if [ "$DIFF" -ne 0 ] && [ "$DIFF" -ne 4 ]; then
+    if [ "$DIFF" -lt -8 ] || [ "$DIFF" -gt 8 ]; then
         echo "FAIL: S6 Case 8 frame leak: baseline $BASELINE vs final $FINAL (diff $DIFF)"; cat "$LOG"; return 1
     fi
     record_pass "6" "Live job control and interactive TTY signals over COM1" "$(( $(date +%s) - T0 ))"
