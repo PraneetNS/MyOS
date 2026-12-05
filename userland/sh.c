@@ -1254,14 +1254,19 @@ int main(int argc, char** argv, char** envp) {
 
         if (is_interactive) {
             static char cwd[1024];
+            static char prompt[1040];
             if (!getcwd(cwd, sizeof(cwd))) {
                 cwd[0] = '/';
                 cwd[1] = '\0';
             }
 
-            write(1, "sh:", 3);
-            write(1, cwd, strlen(cwd));
-            write(1, "$ ", 2);
+            size_t clen = strlen(cwd);
+            if (clen > 1000) clen = 1000;
+            memcpy(prompt, "sh:", 3);
+            memcpy(prompt + 3, cwd, clen);
+            prompt[3 + clen] = '$';
+            prompt[4 + clen] = ' ';
+            write(1, prompt, 5 + clen);
         }
 
         int n = read(0, line, sizeof(line) - 1);

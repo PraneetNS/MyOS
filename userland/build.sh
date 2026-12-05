@@ -46,7 +46,7 @@ for src in *.c; do
         fi
         continue
     fi
-    if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ] || [ "../libmyos/libmyos.a" -nt "$name.elf" ] || [ "../libmyos/crt0.o" -nt "$name.elf" ] || [ "libintent/libintent.a" -nt "$name.elf" ] || [ "libtls/libtls.a" -nt "$name.elf" ] || [ "llm/libllm.a" -nt "$name.elf" ] || [ "libui/libui.a" -nt "$name.elf" ]; then
+    if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ] || [ "../libmyos/include/agent.h" -nt "$name.elf" ] || [ "../libmyos/libmyos.a" -nt "$name.elf" ] || [ "../libmyos/crt0.o" -nt "$name.elf" ] || [ "libintent/libintent.a" -nt "$name.elf" ] || [ "libtls/libtls.a" -nt "$name.elf" ] || [ "llm/libllm.a" -nt "$name.elf" ] || [ "libui/libui.a" -nt "$name.elf" ]; then
         if [ -x "$PREFIX/bin/x86_64-elf-gcc" ]; then
             "$MYOS_GCC" -O2 "$src" -o "$name.elf"
             echo "Built userland/$name.elf"

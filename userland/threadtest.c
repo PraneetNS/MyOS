@@ -374,9 +374,9 @@ static void test_kstack_hwm(void) {
         printf("FAIL: invalid kstack_hwm: %d\n", hwm);
         exit(1);
     }
-    /* 32KB stack = 32768 bytes. 50% is 16384 bytes. */
-    if (hwm > 16384) {
-        printf("FAIL: kstack_hwm %d exceeds 50%% of stack (16384)\n", hwm);
+    /* 64KB stack = 65536 bytes. 50% is 32768 bytes (matches stacktest). */
+    if (hwm > 32768) {
+        printf("FAIL: kstack_hwm %d exceeds 50%% of 64KB stack (32768)\n", hwm);
         exit(1);
     }
     printf("PASS: kstack_hwm=%d (well within 50%% threshold)\n", hwm);

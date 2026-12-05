@@ -111,8 +111,8 @@ static const int64_t s_fds[] = {
 };
 #define NUM_FDS (sizeof(s_fds) / sizeof(s_fds[0]))
 
-static char s_long_comp[300];
-static char s_long_path[1100];
+static char* s_long_comp = NULL;
+static char* s_long_path = NULL;
 
 static const char* s_unconf_paths[16];
 static int s_num_unconf_paths = 0;
@@ -120,13 +120,31 @@ static int s_num_unconf_paths = 0;
 static const char* s_sandboxed_paths[32];
 static int s_num_sandboxed_paths = 0;
 
+static inline long invoke_syscall6(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6);
+static inline long invoke_syscall3(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3);
+
 static void init_fuzz_paths(void) {
+    /* Place long fuzz paths in a dedicated PROT_READ mapping so syscalls writing past bounds
+       get -EFAULT instead of smashing .bss globals (e.g. stdout/atexit) */
+    long page = invoke_syscall6(9 /* mmap */, 0, 8192, 0x3 /* PROT_READ|PROT_WRITE */, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, (uint64_t)-1LL, 0);
+    if (page > 0) {
+        s_long_comp = (char*)(uintptr_t)page;
+        s_long_path = (char*)(uintptr_t)(page + 4096);
+    } else {
+        static char fallback_comp[300], fallback_path[1100];
+        s_long_comp = fallback_comp;
+        s_long_path = fallback_path;
+    }
     memset(s_long_comp, 'A', 255);
     s_long_comp[255] = '\0';
 
     memset(s_long_path, 'B', 1024);
     s_long_path[0] = '/';
     s_long_path[1024] = '\0';
+
+    if (page > 0) {
+        invoke_syscall3(10 /* mprotect */, (uint64_t)page, 8192, 0x1 /* PROT_READ */);
+    }
 
     /* Unconfined paths: safe scratch paths, never /canary.txt */
     s_unconf_paths[s_num_unconf_paths++] = "";
@@ -233,15 +251,17 @@ static int verify_canary(void) {
     return 1;
 }
 
-static inline int is_blacklisted_syscall(uint64_t nr) {
+static inline int is_blacklisted_syscall(uint64_t nr, int is_sandboxed) {
     /* Process lifecycle, execution & memory layout modification */
     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 15 || nr == 56 || nr == 57 || nr == 58 || nr == 59 || nr == 60 || nr == 62) return 1;
     if (nr == 129 || nr == 131 || nr == 158 || nr == 169 || nr == 200 || nr == 231 || nr == 234) return 1;
     /* Potentially indefinite blocking syscalls (Stage B polling/wait syscalls are fuzzed with non-blocking args!) */
-    if (nr == 0 || nr == 7 || nr == 23 || nr == 34 || nr == 35 || nr == 43 || nr == 45) return 1;
-    if (nr == 61 || nr == 130 || nr == 230) return 1;
+    if (nr == 0 || nr == 7 || nr == 19 || nr == 22 || nr == 23 || nr == 34 || nr == 35 || nr == 43 || nr == 45 || nr == 47 || nr == 53) return 1;
+    if (nr == 61 || nr == 128 || nr == 130 || nr == 230 || nr == 288 || nr == 293) return 1;
     /* Daemons & special control */
     if (nr == 1004 || nr == 1005 || nr == 1009 || nr == 1013 || nr == 1014 || nr == 1017 || nr == 1099) return 1;
+    /* When unconfined, don't self-attach/mutate other system agents (sandboxed Phase 2 still tests these!) */
+    if (!is_sandboxed && (nr == 1002 || nr == 1003 || nr == 1006 || nr == 1011 || nr == 1015)) return 1;
     return 0;
 }
 
@@ -312,6 +332,7 @@ static void fuzz_stageb_step(void) {
 }
 
 static volatile int s_thread_stop = 0;
+static volatile int s_thread_done = 1;
 
 static int thread_fuzz_worker(void* arg) {
     (void) arg;
@@ -341,6 +362,7 @@ static int thread_fuzz_worker(void* arg) {
         s_thread_calls++;
         invoke_syscall0(24 /* sched_yield */);
     }
+    s_thread_done = 1;
     return 0;
 }
 
@@ -497,7 +519,9 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     }
 
     /* Launch concurrent fuzz worker thread */
+    s_thread_done = 0;
     int th_tid = create_fuzz_thread(thread_fuzz_worker, NULL);
+    if (th_tid <= 0) s_thread_done = 1;
     if (th_tid > 0) {
         printf("[sysfuzz] Spawned concurrent fuzz thread (TID %d)\n", th_tid);
     }
@@ -515,7 +539,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
             nr = prng_next() % 2000;
         }
 
-        if (is_blacklisted_syscall(nr)) {
+        if (is_blacklisted_syscall(nr, is_sandboxed)) {
             fuzz_stageb_step();
             continue;
         }
@@ -527,10 +551,13 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         uint64_t a5 = get_random_arg(is_sandboxed);
         uint64_t a6 = get_random_arg(is_sandboxed);
 
-        /* Keep polling/locking syscalls non-blocking during random fuzz */
-        if (nr == 232 || nr == 281) a4 = 0;              /* epoll_wait/pwait timeout=0 */
-        if (nr == 270 || nr == 271) { a3 = 0; a5 = 0; }  /* pselect6/ppoll */
-        if (nr == 73) a2 |= 4;                           /* flock LOCK_NB */
+        /* Keep polling/locking/futex syscalls non-blocking during random fuzz */
+        static const struct { uint64_t sec; uint64_t nsec; } fuzz_zero_ts = { 0, 0 };
+        if (nr == 232 || nr == 281) { a4 = 0; a5 = 0; }                   /* epoll_wait/pwait timeout=0 */
+        if (nr == 202) a4 = (uint64_t)&fuzz_zero_ts;                      /* futex 0ns timeout */
+        if (nr == 270) { a5 = (uint64_t)&fuzz_zero_ts; a6 = 0; }          /* pselect6 0ns timeout */
+        if (nr == 271) { a3 = (uint64_t)&fuzz_zero_ts; a4 = 0; }          /* ppoll 0ns timeout */
+        if (nr == 73) a2 |= 4;                                            /* flock LOCK_NB */
 
         long ret = invoke_syscall6(nr, a1, a2, a3, a4, a5, a6);
         /* Close any fd opened by random fd-creating syscalls so we don't starve or reuse fd 3 */
@@ -563,7 +590,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     }
 
     s_thread_stop = 1;
-    invoke_syscall0(24 /* sched_yield */);
+    for (int w = 0; w < 200 && !s_thread_done; w++) invoke_syscall0(24 /* sched_yield */);
 
     if (is_sandboxed) {
         int audit_esc = run_sandboxed_escape_audit(canary_fd);
@@ -690,7 +717,8 @@ static int run_malformed_pt_interp_phase(int* out_calls, int* out_crashes) {
 
     /* Spawn a background Stage B fuzz thread while execing malformed ELFs */
     s_thread_stop = 0;
-    create_fuzz_thread(thread_fuzz_worker, NULL);
+    s_thread_done = 0;
+    if (create_fuzz_thread(thread_fuzz_worker, NULL) <= 0) s_thread_done = 1;
 
     int calls = 0;
     int fails = 0;
@@ -764,7 +792,7 @@ static int run_malformed_pt_interp_phase(int* out_calls, int* out_crashes) {
     }
 
     s_thread_stop = 1;
-    invoke_syscall0(24 /* sched_yield */);
+    for (int w = 0; w < 200 && !s_thread_done; w++) invoke_syscall0(24 /* sched_yield */);
 
     /* Cleanup temp malformed ELFs */
     unlink("/tmp/fuzz_elf/trunc_interp");
@@ -852,6 +880,10 @@ int main(int argc, char** argv) {
     int frames_before = read_free_frames();
     printf("[sysfuzz] Baseline free physical frames: %d\n", frames_before);
 
+    uint8_t saved_termios[128];
+    memset(saved_termios, 0, sizeof(saved_termios));
+    int has_saved_termios = (invoke_syscall2(SYS_TCGETATTR, 0, (uint64_t)saved_termios) == 0);
+
     int total_calls = 0;
     int crashes = 0;
     int escapes = 0;
@@ -874,6 +906,9 @@ int main(int argc, char** argv) {
             total_calls += unconfined_count;
             printf("[sysfuzz] Phase 1 completed successfully (%d calls executed)\n", unconfined_count);
         }
+    }
+    if (has_saved_termios) {
+        invoke_syscall3(SYS_TCSETATTR, 0, 0, (uint64_t)saved_termios);
     }
 
     if (!verify_canary()) {
@@ -987,6 +1022,9 @@ int main(int argc, char** argv) {
     }
 
     agent_kill(ag_id);
+    if (has_saved_termios) {
+        invoke_syscall3(SYS_TCSETATTR, 0, 0, (uint64_t)saved_termios);
+    }
 
     /* 3b. Phase 3: Malformed PT_INTERP ELF execs with concurrent threads */
     printf("[sysfuzz] Phase 3: Malformed PT_INTERP ELF exec fuzzing with threads...\n");

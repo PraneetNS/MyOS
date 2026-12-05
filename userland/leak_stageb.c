@@ -89,7 +89,7 @@ static int g_pass = 0, g_fail = 0;
     else { g_fail++; printf("[leak_stageb] FAIL: %s\n", msg); } \
 } while (0)
 
-static int check_no_leaks(const mem_snap_t* base, const mem_snap_t* cur, const char* label) {
+static int check_no_leaks_impl(const mem_snap_t* base, const mem_snap_t* cur, const char* label, int verbose) {
     long fdiff = base->frames_free - cur->frames_free;
     if (fdiff < 0) fdiff = -fdiff;
     int ok = (fdiff <= 12) &&
@@ -104,11 +104,20 @@ static int check_no_leaks(const mem_snap_t* base, const mem_snap_t* cur, const c
              (cur->futex_waiters  == base->futex_waiters) &&
              (cur->sleep_timers   <= base->sleep_timers + 1) &&
              (cur->vnodes         <= base->vnodes + 2);
-    if (!ok) {
+    if (!ok && verbose) {
         print_snap("BASE", base);
         print_snap(label, cur);
     }
     return ok;
+}
+
+static int wait_settled_check_no_leaks(const mem_snap_t* base, mem_snap_t* out, const char* label) {
+    for (int retry = 0; retry < 4; retry++) {
+        take_snap(out);
+        if (check_no_leaks_impl(base, out, label, 0)) return 1;
+        usleep(100000);
+    }
+    return check_no_leaks_impl(base, out, label, 1);
 }
 
 /* Worker thread helpers for armed-resource child */
@@ -253,8 +262,7 @@ static void run_kill_scenario(const char* name, int mode, const mem_snap_t* base
     unlink(lock_path);
 
     mem_snap_t after;
-    take_snap(&after);
-    int no_leak = check_no_leaks(base, &after, name);
+    int no_leak = wait_settled_check_no_leaks(base, &after, name);
     char msg[128];
     snprintf(msg, sizeof(msg), "kill path [%s]: flock_released=%d zero_leaks=%d", name, fl_ok, no_leak);
     CHECK(fl_ok && no_leak, msg);
@@ -309,9 +317,9 @@ static void run_500_cycles(const mem_snap_t* base) {
     unlink("/tmp/cycle_flock.dat");
 
     mem_snap_t after;
-    take_snap(&after);
+    int ok500 = wait_settled_check_no_leaks(base, &after, "AFTER_500_CYCLES");
     print_snap("AFTER_500_CYCLES", &after);
-    CHECK(check_no_leaks(base, &after, "AFTER_500_CYCLES"),
+    CHECK(ok500,
           "500 create/destroy cycles (epoll+watches, eventfd, armed timerfd, signalfd, flock, futex) zero leaks & zero UAF");
 }
 
