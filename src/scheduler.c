@@ -140,7 +140,7 @@ void scheduler_yield(void) {
 }
 
 void scheduler_tick(void) {
-    if (!started) return;
+    if (!started || !current) return;
     /* Never preempt a task that is mid-exit (exiting/PROC_ZOMBIE) or mid-sleep (PROC_WAITING) */
     if (current && (current->state != PROC_READY || current->exiting)) return;
 
@@ -193,12 +193,13 @@ void scheduler_tick(void) {
 }
 
 void scheduler_start(void) {
-    started = 1;
+    asm volatile ("cli");
     process_t* first = pick_next_from(0);
     if (!first) first = process_get_shell();
     current = first;
     enter_process(first);
     fpu_switch(NULL, first);
+    started = 1;
     switch_task(&discard_rsp, first->rsp); /* never returns */
 
     for (;;) asm volatile ("hlt"); /* unreachable */
