@@ -167,7 +167,42 @@ The MyOS kernel reserves the `1000+` syscall range for operating system extensio
 4. **`GNU_RELRO` Enforcement**: After `ld-musl` finishes relocations and invokes `mprotect(relro_addr, len, PROT_READ)`, MyOS updates both VMA permissions and hardware x86-64 PTEs (`~PAGE_RW` + `invlpg`). Any subsequent write to the GOT/RELRO page triggers a hardware `#PF` protection violation and terminates the process with `SIGSEGV` (`wait_status=0x0b`, `WIFSIGNALED=1`, `WTERMSIG=11`).
 5. **W^X Policy (`mmap` / `mprotect`)**: Confined agents are strictly forbidden from creating or transitioning any mapping to simultaneous `PROT_WRITE | PROT_EXEC` (`-EACCES` + `AUDIT_EVENT_DENIED`). Clean W^X transitions (`PROT_READ|PROT_WRITE` → `PROT_READ|PROT_EXEC`) remain permitted for compliant JIT/loader code.
 6. **Per-Agent FD & Event-Loop Resource Caps**: In addition to per-process `RLIMIT_NOFILE` (`-EMFILE`), `agent_budget_t` enforces per-agent ceilings on `max_open_fds` (`-EMFILE`), `max_epoll_watches` (`-ENOSPC`), `max_eventfds` (`-EDQUOT`), `max_timerfds` (`-EDQUOT`), and `max_signalfds` (`-EDQUOT`), each emitting `AUDIT_EVENT_BUDGET_EXCEEDED` on exhaustion.
-7. **Mutation-Verified Security Checks (`tools/mutation_check.sh`)**: All 10 escape-matrix security gates — `SYMLINK`, `DOTDOT`, `SHEBANG`, `PT_INTERP`, `DLOPEN`, `OPENAT_DIRFD`, `CAPS`, `RENAME_LINK`, `PROCFS_VIS`, and `1000_CALLER` — are verified 1-to-1: disabling each check fails *only* its matching row in `escape_test.elf`. Note on `1000_CALLER`: five 1000-range handlers (`SYS_BUS_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_TOKENS`, `SYS_MODEL_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_NET`, `SYS_NET_DAEMON_REGISTER`) also carry independent defense-in-depth caller checks inside `src/agent.c` (`lines 870, 888, 906, 934, 993`); `MYOS_MUTATE_1000_CALLER` is scoped to `SYS_AGENT_ATTACH (1003)` so that mutating it cleanly isolates the syscall-layer check without killing/suspending the test agent (`1004`/`1005`/`1014`) or panicking the kernel (`1099`), while `escape_test.elf` verifies `-EPERM` + audit logging on all 15 1000-range syscalls.
+7. **Mutation-Verified Security Checks (`tools/mutation_check.sh`)**: All 10 escape-matrix security gates — `SYMLINK`, `DOTDOT`, `SHEBANG`, `PT_INTERP`, `DLOPEN`, `OPENAT_DIRFD`, `CAPS`, `RENAME_LINK`, `PROCFS_VIS`, and `1000_CALLER` — plus the `SYSCALL_ALLOWLIST` mutant are verified 1-to-1: disabling each check fails *only* its matching row in `escape_test.elf` / `scallow_test.elf`. Note on `1000_CALLER`: five 1000-range handlers (`SYS_BUS_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_TOKENS`, `SYS_MODEL_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_NET`, `SYS_NET_DAEMON_REGISTER`) also carry independent defense-in-depth caller checks inside `src/agent.c` (`lines 870, 888, 906, 934, 993`); `MYOS_MUTATE_1000_CALLER` is scoped to `SYS_AGENT_ATTACH (1003)` so that mutating it cleanly isolates the syscall-layer check without killing/suspending the test agent (`1004`/`1005`/`1014`) or panicking the kernel (`1099`), while `escape_test.elf` verifies `-EPERM` + audit logging on all 15 1000-range syscalls.
+
+---
+
+## 8. Central Syscall Policy Table & Per-Agent Allowlist Profiles
+
+### Central Syscall Policy Table (`src/syscall_table.c` & `tools/syscall_policy_audit.py`)
+Every implemented syscall entry in the Ring 0 dispatcher (`src/syscall_table.c`) is declared as `{nr, name, handler, policy_class, required_hooks, profile_group}` across **11 mandatory policy classes**:
+`SC_CLASS_FS_PATH`, `SC_CLASS_FS_FD`, `SC_CLASS_PROC`, `SC_CLASS_SIGNAL`, `SC_CLASS_MEM`, `SC_CLASS_NET`, `SC_CLASS_TIME`, `SC_CLASS_INFO`, `SC_CLASS_SCHED`, `SC_CLASS_EVENT`, and `SC_CLASS_MYOS_PRIV`.
+- **Fail-Closed Dispatch**: Both build/boot verification (`[syscall_table] Verified 192 classified syscall policy entries across 11 classes (fail-closed)`) and static CI auditing (`tools/syscall_policy_audit.py`) fail closed on any unclassified `syscall.c` switch case or missing required class hook (`SC_HOOK_FS_CANON`/`SC_HOOK_FS_CAP` for `FS_PATH`, `SC_HOOK_SANDBOX_VIS` for `PROC`/`SIGNAL`/`SCHED`, `SC_HOOK_NET_CAP` for `NET`, etc.).
+- **Audit Gaps Remediated**: The initial table-driven audit uncovered and fixed missing enforcement in `rt_sigqueueinfo`, `SYS_AGENT_INFO`, `ftruncate`, `chdir` (logical + canonical path checks), `statfs`, `get_robust_list`, `sched_getaffinity`/`sched_setaffinity`, `getpgid`/`getsid`, `nice`/`setpriority` (priority boost `< 0`), `reboot`, `sendto` (AF_UNIX path prefix + AF_INET cap check), `tty_ioctl` (`global_tty` console mutation denied `-EPERM` for agents), and `agent_resume_kernel`/`agent_suspend_kernel` (refusing revival of `AGENT_STATE_KILLED` agents).
+
+### Per-Agent Syscall Allowlist (`seccomp`-Style Profiles)
+At agent creation (`agentctl` / `SYS_AGENT_CREATE`), humans assign one of 5 narrowing-only kernel-enforced syscall profiles (exposed via `/proc/agents/<id>/caps` and `agentpanel`):
+1. **`standard`** (default): All implemented Linux syscalls permitted subject to capability checks; blocks dangerous/privileged syscalls (`reboot`, `MYOS_PRIV` host-only controls, unsupported `clone` namespace flags, raw `AF_INET` without `CAP_NET_RAW_INET`).
+2. **`readonly-research`**: Permits filesystem reads and runtime essentials while blocking filesystem mutations (`write` to regular files, `mkdir`/`unlink`/`rename`/`chmod`/`truncate`/`ftruncate`), execution, and network socket creation (`-EPERM` + `AUDIT_EVENT_DENIED`).
+3. **`no-network`**: Denies `AF_INET`/`AF_INET6` sockets and outbound network calls while preserving `AF_UNIX` IPC (`socket(AF_UNIX, ...)`) for local daemon communication.
+4. **`no-exec`**: Blocks `execve` and `PROT_EXEC` memory mappings after spawn.
+5. **`strict`**: Restricts the agent to a minimal runtime subset (`read`/`write`/`close`/`exit`/`brk`/`mmap`/`mprotect`/`futex`/time); any disallowed syscall logs `AUDIT_EVENT_DENIED` and immediately terminates the violating process via `SIGKILL`.
+- **Monotonic Narrowing**: Child agent delegation enforces `agent_sc_profile_is_subset(child, parent)` so a sandboxed child can never widen its parent's syscall profile (`scallow_test.elf` 12/12 + per-profile `sysfuzz` verified).
+
+---
+
+## 9. Bounded `uninterruptible_wait` & Lock Ordering
+
+- `uninterruptible_wait` is restricted strictly to `kmutex_lock` contention and `scheduler_wait_until` short kernel condition waits (`unint_test.elf` + `/proc/kmutex`).
+- **Hold-Time Accounting**: Every `kmutex_t` tracks acquisition count, contentions, max hold time (ms), and threshold warnings (`kmutex_begin_long_op`/`kmutex_end_long_op` annotates intentional long disk formatting/sync ops); full regression runs complete with **0 hold-time warnings**.
+- **Termination & Freeze Safety**: Contended processes blocked in `kmutex_lock` or `scheduler_wait_until` still terminate cleanly on `SIGKILL`, `agent_kill`, and sibling `exit_group`, and freeze/resume cleanly under emergency killswitch and CPU budget suspension without deadlocking host FAT16/bcache I/O (`unint_test.elf` 6/6).
+
+---
+
+## 10. Kernel Race-Hunting Mode (`MYOS_STRESS=1`)
+
+- **Instrumentation**: Optional compile-time `MYOS_STRESS=1` flag (`src/stress.c`, off in default builds) injects PRNG-seeded preemptions at syscall entry/exit, mutex unlock, and wait/wake boundaries, randomizes PIT timeslices, asserts `MIGHT_SLEEP()` is never called in ISR or IRQ-disabled critical sections, tracks `kmutex` lock acquisition order pairs (`lockdep`-lite), and detects spurious sleeps with condition already true (`slept_cond_true`).
+- **20-Seed Campaign Results (`tools/run_stress_seeds.sh`)**: **20/20 seeds (`1001..1020`) PASSED** across Sessions 3, 10B, 16–21, 24, 25 and 2,000-iter `sysfuzz`, with **`lockdep_inversions: 0`** and **`slept_cond_true: 0`** on every seed.
+- **Races Uncovered & Fixed**: Pipe close/free UAF (`src/pipe.c`), `tmpfs` refcount race (`src/tmpfs.c`), COW/demand-page/PMM frame refcount races + `SYS_TEST_HARDENING` validation (`src/pmm.c`, `src/vmm.c`, `src/paging.c`), atomic `PROC_EMBRYO` process slot allocation (`src/process.c`), `futex` bucket/bad-timeout handling (`src/futex.c`), non-reentrant static `agent_create` caps buffer & `fd_get_ref` `ioctl` (`src/syscall.c`), TCP `tcp_send`/`tcp_recv`/`tcp_rx` lost wakeups & ring-count IRQ race (`src/net/tcp.c`), `KILLED` agent resumption guard (`src/agent.c`), and IRQ-safe `serial_printf`/`ksnprintf` (`src/serial.c`).
 
 
 
