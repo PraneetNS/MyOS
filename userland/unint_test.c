@@ -206,8 +206,20 @@ static void test_exit_group_from_sibling_thread(void) {
           "exit_group from sibling thread cleanly terminates threads in kmutex_lock/scheduler_wait_until");
 }
 
+static int read_ks_cnt(void) {
+    int val = -1;
+    FILE* f = fopen("/tmp/unint_ks_cnt.txt", "r");
+    if (f) {
+        if (fscanf(f, "%d", &val) != 1) val = -1;
+        fclose(f);
+    }
+    return val;
+}
+
 static void test_killswitch_freeze_no_deadlock(void) {
     /* Use /tmp file counter so parent & child share without requiring MAP_SHARED */
+    unlink("/tmp/unint_ks_cnt.txt");
+    unlink("/tmp/unint_ks_tmp.txt");
     myos_agent_caps_t caps;
     myos_agent_budget_t bud;
     memset(&caps, 0, sizeof(caps));
@@ -220,18 +232,24 @@ static void test_killswitch_freeze_no_deadlock(void) {
     if (pid == 0) {
         sc3(MYOS_NR_AGENT_ATTACH, aid, 0, 0);
         for (int i = 0; ; i++) {
-            int fd = open("/tmp/unint_ks_cnt.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+            int fd = open("/tmp/unint_ks_tmp.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
             if (fd >= 0) {
                 char b[32];
                 int n = snprintf(b, sizeof(b), "%d\n", i);
                 write(fd, b, n);
                 close(fd);
+                rename("/tmp/unint_ks_tmp.txt", "/tmp/unint_ks_cnt.txt");
             }
             if ((i & 3) == 0) sync();
         }
     }
-    usleep(80000);
-    /* Engage killswitch while agent is hammering FAT16/virtio-blk */
+    /* Wait until agent has definitely started running and produced initial count */
+    for (int w = 0; w < 100; w++) {
+        if (read_ks_cnt() >= 1) break;
+        usleep(10000);
+    }
+    usleep(40000);
+    /* Engage killswitch while agent is hammering tmpfs/sync/virtio-blk */
     sc3(MYOS_NR_KILLSWITCH, 1, 0, 0);
     usleep(40000);
     /* Verify host can still perform FAT16 I/O with ZERO deadlock on fat_mutex/bcache_mutex! */
@@ -243,21 +261,19 @@ static void test_killswitch_freeze_no_deadlock(void) {
         unlink("/tmp/unint_host_probe.txt");
     }
     /* Read agent counter twice across 100ms while killswitch is ON -> must stay frozen */
-    int c1 = -1, c2 = -1;
-    FILE* f = fopen("/tmp/unint_ks_cnt.txt", "r");
-    if (f) { fscanf(f, "%d", &c1); fclose(f); }
+    int c1 = read_ks_cnt();
     usleep(120000);
-    f = fopen("/tmp/unint_ks_cnt.txt", "r");
-    if (f) { fscanf(f, "%d", &c2); fclose(f); }
+    int c2 = read_ks_cnt();
     /* Resume killswitch (arg1=1 toggles off) and verify agent resumes */
     sc3(MYOS_NR_KILLSWITCH, 1, 0, 0);
     usleep(120000);
-    int c3 = -1;
-    f = fopen("/tmp/unint_ks_cnt.txt", "r");
-    if (f) { fscanf(f, "%d", &c3); fclose(f); }
+    int c3 = read_ks_cnt();
     sc3(MYOS_NR_AGENT_KILL, aid, 0, 0);
     waitpid(pid, NULL, 0);
+    CHECK(sc3(1006 /* SYS_AGENT_RESUME */, aid, 0, 0) < 0,
+          "killed agent cannot be resumed via SYS_AGENT_RESUME");
     unlink("/tmp/unint_ks_cnt.txt");
+    unlink("/tmp/unint_ks_tmp.txt");
     printf("  [unint] killswitch freeze counters: c1=%d c2=%d (frozen) c3=%d (resumed), host_io=%d\n", c1, c2, c3, host_io_ok);
     CHECK(host_io_ok && c1 >= 0 && c1 == c2 && c3 > c2,
           "killswitch freezes agent without deadlocking global FAT/bcache mutexes, then resumes cleanly");

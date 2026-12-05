@@ -567,7 +567,7 @@ int agent_kill_kernel(int agent_id) {
 int agent_suspend_kernel(int agent_id) {
     kmutex_lock(&s_agent_lock);
     agent_t* ag = agent_get_by_id(agent_id);
-    if (!ag) {
+    if (!ag || !ag->in_use || ag->state == AGENT_STATE_KILLED) {
         kmutex_unlock(&s_agent_lock);
         return -EINVAL;
     }
@@ -583,7 +583,7 @@ int agent_suspend_kernel(int agent_id) {
 int agent_resume_kernel(int agent_id) {
     kmutex_lock(&s_agent_lock);
     agent_t* ag = agent_get_by_id(agent_id);
-    if (!ag) {
+    if (!ag || !ag->in_use || ag->state == AGENT_STATE_KILLED) {
         kmutex_unlock(&s_agent_lock);
         return -EINVAL;
     }
