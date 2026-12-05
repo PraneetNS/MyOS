@@ -139,6 +139,11 @@ if [ -f "userland/busybox.elf" ]; then
     mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/sh"
 fi
 
+if [ -f "userland/micropython.elf" ]; then
+    mcopy -o -i "$IMAGE" userland/micropython.elf "::/bin/python"
+    mcopy -o -i "$IMAGE" userland/micropython.elf "::/python"
+fi
+
 echo "Installing dynamic musl loader (/lib/ld-musl-x86_64.so.1), busybox_dyn, hello_dyn, and test .so libs..."
 mmd -i "$IMAGE" "::/lib" || true
 if [ -f "/usr/lib/x86_64-linux-musl/libc.so" ]; then
