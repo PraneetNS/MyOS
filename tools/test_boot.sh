@@ -794,10 +794,11 @@ run_session_21() {
     local LOG="$WORKDIR/s21.log"
     echo "[TEST] Session 21: Real networking, VirtIO net, TLS, and Agent-Safe Network Gateway..."
 
+    python3 tools/testnet_server.py --cert-only > "$WORKDIR/testnet_cert.log" 2>&1 || { cat "$WORKDIR/testnet_cert.log"; echo "FAIL: S21 testnet cert-only"; return 1; }
     python3 tools/testnet_server.py > "$WORKDIR/testnet.log" 2>&1 &
     local TN_PID=$!
-    python3 tools/vm_expect.py --wait-port "127.0.0.1:8080" --timeout 15 || { kill -9 "$TN_PID" 2>/dev/null || true; echo "FAIL: S21 testnet_server 8080"; return 1; }
-    python3 tools/vm_expect.py --wait-port "127.0.0.1:8443" --timeout 15 || { kill -9 "$TN_PID" 2>/dev/null || true; echo "FAIL: S21 testnet_server 8443"; return 1; }
+    python3 tools/vm_expect.py --wait-port "127.0.0.1:8080" --timeout 45 || { kill -9 "$TN_PID" 2>/dev/null || true; echo "FAIL: S21 testnet_server 8080"; cat "$WORKDIR/testnet.log" 2>/dev/null || true; return 1; }
+    python3 tools/vm_expect.py --wait-port "127.0.0.1:8443" --timeout 45 || { kill -9 "$TN_PID" 2>/dev/null || true; echo "FAIL: S21 testnet_server 8443"; cat "$WORKDIR/testnet.log" 2>/dev/null || true; return 1; }
 
     if [ -f "build/ssl/test_ca.crt" ]; then
         mcopy -o -i "$DISK" build/ssl/test_ca.crt "::/etc/ssl/anchors.pem"
