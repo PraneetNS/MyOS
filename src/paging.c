@@ -63,8 +63,9 @@ static void page_fault_handler(struct registers* regs) {
     int in_uaccess = ((uint64_t)regs->rip >= (uint64_t)copy_user_start && (uint64_t)regs->rip < (uint64_t)copy_user_end) ||
                      ((uint64_t)regs->rip >= (uint64_t)copy_user_start2 && (uint64_t)regs->rip < (uint64_t)copy_user_end2);
 
-    /* 1. COW write fault */
+    /* 1. COW write fault (atomic against sibling threads sharing proc->as) */
     if ((err & 1) && (err & 2) && proc && !proc->is_kernel_task && faulting_addr < 0x0000800000000000ULL) {
+        uint64_t cow_flags = irq_save();
         uint64_t pml4_idx = (faulting_addr >> 39) & 0x1FFULL;
         uint64_t pdpt_idx = (faulting_addr >> 30) & 0x1FFULL;
         uint64_t pd_idx   = (faulting_addr >> 21) & 0x1FFULL;
@@ -89,6 +90,7 @@ static void page_fault_handler(struct registers* regs) {
                         } else {
                             uint64_t new_frame = pmm_alloc_frame();
                             if (!new_frame) {
+                                irq_restore(cow_flags);
                                 serial_printf("[pf] OOM during COW write fault for PID %d\n", proc->pid);
                                 scheduler_exit_current(139);
                             }
@@ -101,11 +103,18 @@ static void page_fault_handler(struct registers* regs) {
                         }
 
                         invlpg_page(faulting_addr & ~0xFFFULL);
+                        irq_restore(cow_flags);
                         return; /* Handled COW */
+                    } else if ((pte & PAGE_PRESENT) && (pte & PAGE_WRITE)) {
+                        /* Sibling thread already resolved COW fault */
+                        invlpg_page(faulting_addr & ~0xFFFULL);
+                        irq_restore(cow_flags);
+                        return;
                     }
                 }
             }
         }
+        irq_restore(cow_flags);
     }
 
     /* 2. Demand Paging & Stack Growth */
@@ -212,12 +221,22 @@ static void page_fault_handler(struct registers* regs) {
                 if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
                 if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
 
+                uint64_t mf = irq_save();
+                if (vmm_virt_to_phys(&proc->as, page_va) != 0) {
+                    /* Racing sibling thread mapped this page while we were reading from disk */
+                    irq_restore(mf);
+                    pmm_unref(frame_phys);
+                    invlpg_page(page_va);
+                    return;
+                }
                 if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
+                    irq_restore(mf);
                     pmm_unref(frame_phys);
                     scheduler_exit_current(139);
                 }
 
                 invlpg_page(page_va);
+                irq_restore(mf);
 
                 uint64_t pf_bh_after = 0, pf_bm_after = 0;
                 bcache_get_stats(&pf_bh_after, &pf_bm_after);
@@ -306,6 +325,10 @@ int test_smap_behavior(void* user_ptr) {
         serial_printf("[cpu-harden-test] SMAP not supported by CPU, skipping behavioral fault test\n");
         return 2; /* 2 = SKIPPED */
     }
+    if (!user_ptr || (uint64_t)user_ptr < 0x1000 || (uint64_t)user_ptr >= 0x0000800000000000ULL) {
+        return -EFAULT;
+    }
+    uint64_t f = irq_save();
     test_smap_fault_occurred = 0;
     test_smap_active = 1;
 
@@ -324,7 +347,9 @@ int test_smap_behavior(void* user_ptr) {
     );
 
     test_smap_active = 0;
-    if (test_smap_fault_occurred) {
+    int faulted = test_smap_fault_occurred;
+    irq_restore(f);
+    if (faulted) {
         serial_printf("[cpu-harden-test] PASSED: SMAP hardware fault caught and verified\n");
         return 0;
     } else {
@@ -338,6 +363,10 @@ int test_smep_behavior(void* user_func) {
         serial_printf("[cpu-harden-test] SMEP not supported by CPU, skipping behavioral fault test\n");
         return 2; /* 2 = SKIPPED */
     }
+    if (!user_func || (uint64_t)user_func < 0x1000 || (uint64_t)user_func >= 0x0000800000000000ULL) {
+        return -EFAULT;
+    }
+    uint64_t f = irq_save();
     test_smep_fault_occurred = 0;
     test_smep_active = 1;
 
@@ -353,7 +382,9 @@ int test_smep_behavior(void* user_func) {
     );
 
     test_smep_active = 0;
-    if (test_smep_fault_occurred) {
+    int faulted = test_smep_fault_occurred;
+    irq_restore(f);
+    if (faulted) {
         serial_printf("[cpu-harden-test] PASSED: SMEP hardware fault caught and verified\n");
         return 0;
     } else {

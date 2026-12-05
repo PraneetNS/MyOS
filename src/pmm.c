@@ -3,6 +3,7 @@
 #include "vga.h"
 #include "serial.h"
 #include "paging.h"
+#include "io.h"
 
 /* Support up to 16GB of physical RAM in x86-64 long mode:
    16GB / 4096 = 4,194,304 frames.
@@ -166,19 +167,23 @@ void pmm_init(uint64_t mb_info_addr) {
 }
 
 uint64_t pmm_alloc_frame(void) {
+    uint64_t flags = irq_save();
     for (uint64_t frame = 0; frame <= highest_frame; frame++) {
         if (!bitmap_test(frame)) {
             bitmap_set(frame);
             if (frame_refcount) frame_refcount[frame] = 1;
             free_frames--;
+            irq_restore(flags);
             return frame * FRAME_SIZE;
         }
     }
+    irq_restore(flags);
     return 0; /* out of memory */
 }
 
 /* Allocate a frame strictly below 4GB (0x100000000) for legacy 32-bit DMA (virtio-net, ATA) */
 uint64_t pmm_alloc_frame_low(void) {
+    uint64_t flags = irq_save();
     uint64_t limit_frame = (4ULL * 1024ULL * 1024ULL * 1024ULL) / FRAME_SIZE;
     if (limit_frame > highest_frame) limit_frame = highest_frame;
 
@@ -187,16 +192,22 @@ uint64_t pmm_alloc_frame_low(void) {
             bitmap_set(frame);
             if (frame_refcount) frame_refcount[frame] = 1;
             free_frames--;
+            irq_restore(flags);
             return frame * FRAME_SIZE;
         }
     }
+    irq_restore(flags);
     return 0;
 }
 
 uint64_t pmm_alloc_contiguous_frames(size_t count) {
     if (count == 0) return 0;
     if (count == 1) return pmm_alloc_frame();
-    if (free_frames < count) return 0;
+    uint64_t flags = irq_save();
+    if (free_frames < count) {
+        irq_restore(flags);
+        return 0;
+    }
 
     uint64_t consecutive = 0;
     uint64_t start_frame = 0;
@@ -213,12 +224,14 @@ uint64_t pmm_alloc_contiguous_frames(size_t count) {
                     if (frame_refcount) frame_refcount[start_frame + i] = 1;
                 }
                 free_frames -= count;
+                irq_restore(flags);
                 return start_frame * FRAME_SIZE;
             }
         } else {
             consecutive = 0;
         }
     }
+    irq_restore(flags);
     return 0;
 }
 
@@ -229,17 +242,24 @@ void pmm_free_contiguous_frames(uint64_t phys_addr, size_t count) {
 }
 
 void pmm_ref(uint64_t phys_addr) {
+    uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
     if (frame < MAX_FRAMES && frame_refcount) {
         frame_refcount[frame]++;
     }
+    irq_restore(flags);
 }
 
 void pmm_unref(uint64_t phys_addr) {
+    uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
-    if (frame >= MAX_FRAMES || !frame_refcount) return;
+    if (frame >= MAX_FRAMES || !frame_refcount) {
+        irq_restore(flags);
+        return;
+    }
 
     if (frame_refcount[frame] == 0) {
+        irq_restore(flags);
         serial_printf("[pmm] ASSERTION FAILED: unref on frame 0x%lx with refcount 0\n", (unsigned long)phys_addr);
         return;
     }
@@ -249,6 +269,7 @@ void pmm_unref(uint64_t phys_addr) {
         bitmap_clear(frame);
         free_frames++;
     }
+    irq_restore(flags);
 }
 
 void pmm_free_frame(uint64_t phys_addr) {

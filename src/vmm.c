@@ -3,6 +3,7 @@
 #include "paging.h"
 #include "serial.h"
 #include "vma.h"
+#include "io.h"
 
 /* 4-Level Paging Helpers on x86-64:
    Virtual Address 48-bit canonical:
@@ -170,6 +171,7 @@ void vmm_destroy_address_space(address_space_t* as) {
 }
 
 int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_list) {
+    uint64_t vf = irq_save();
     for (uint64_t pml4_idx = 0; pml4_idx < 256; pml4_idx++) {
         if (!(src->pml4[pml4_idx] & PAGE_PRESENT)) continue;
         uint64_t* pdpt = (uint64_t*) P2V(src->pml4[pml4_idx] & ~0xFFFULL);
@@ -201,20 +203,35 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_
                         int is_shared = (v && (v->flags & VMA_FLAG_SHARED));
 
                         if (is_shared) {
-                            if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) return -1;
+                            if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) {
+                                paging_flush(src->pml4_phys);
+                                irq_restore(vf);
+                                return -1;
+                            }
                             pmm_ref(frame_phys);
                         } else {
                             if (flags & PAGE_WRITE) {
                                 flags &= ~PAGE_WRITE;
                                 flags |= PTE_COW;
+                            }
+                            if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) {
+                                paging_flush(src->pml4_phys);
+                                irq_restore(vf);
+                                return -1;
+                            }
+                            /* Increment refcount BEFORE marking src PTE_COW so a sibling thread
+                               cannot observe PTE_COW with refcount == 1 */
+                            pmm_ref(frame_phys);
+                            if (flags & PTE_COW) {
                                 pt[pt_idx] = frame_phys | flags | nx;
                             }
-
-                            if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) return -1;
-                            pmm_ref(frame_phys);
                         }
                     } else {
-                        if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) return -1;
+                        if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) {
+                            paging_flush(src->pml4_phys);
+                            irq_restore(vf);
+                            return -1;
+                        }
                     }
                 }
             }
@@ -222,6 +239,7 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_
     }
 
     paging_flush(src->pml4_phys);
+    irq_restore(vf);
     return 0;
 }
 
