@@ -44,8 +44,11 @@ jobs:
           sudo ln -sf /opt/myos-cross /root/opt/myos-cross
           mkdir -p "$HOME/opt"
           ln -sf /opt/myos-cross "$HOME/opt/myos-cross"
-          sudo ln -sf /usr/include/linux /usr/include/x86_64-linux-musl/linux
-          sudo ln -sf /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic
+          for d in linux asm-generic mtd scsi rdma sound video drm xen; do
+            if [ -d "/usr/include/$d" ]; then
+              sudo ln -sf "/usr/include/$d" "/usr/include/x86_64-linux-musl/$d"
+            fi
+          done
           if [ -d /usr/include/x86_64-linux-gnu/asm ]; then
             sudo ln -sf /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm
           fi
@@ -175,8 +178,11 @@ jobs:
           sudo ln -sf /opt/myos-cross /root/opt/myos-cross
           mkdir -p "$HOME/opt"
           ln -sf /opt/myos-cross "$HOME/opt/myos-cross"
-          sudo ln -sf /usr/include/linux /usr/include/x86_64-linux-musl/linux
-          sudo ln -sf /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic
+          for d in linux asm-generic mtd scsi rdma sound video drm xen; do
+            if [ -d "/usr/include/$d" ]; then
+              sudo ln -sf "/usr/include/$d" "/usr/include/x86_64-linux-musl/$d"
+            fi
+          done
           if [ -d /usr/include/x86_64-linux-gnu/asm ]; then
             sudo ln -sf /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm
           fi
