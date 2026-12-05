@@ -10,11 +10,9 @@
 
 int main(int argc, char** argv) {
     (void) argc; (void) argv;
-    const char* m1 = "[forktest] pid ";
-    const char* m2 = ": about to fork()...\n";
-    sys_write(1, m1, strlen(m1));
-    print_uint((unsigned int) sys_getpid());
-    sys_write(1, m2, strlen(m2));
+    char line[160];
+    int n = snprintf(line, sizeof(line), "[forktest] pid %u: about to fork()...\n", (unsigned int) sys_getpid());
+    if (n > 0) sys_write(1, line, (size_t) n);
 
     int result = sys_fork();
 
@@ -22,31 +20,23 @@ int main(int argc, char** argv) {
         /* This code runs in the CHILD -- a completely separate process,
            with its own copy of every page, that happens to have started
            life mid-way through this same function. */
-        const char* mc1 = "[forktest] I am the CHILD, pid ";
-        const char* mc2 = ". My parent saw my pid as its return value.\n";
-        sys_write(1, mc1, strlen(mc1));
-        print_uint((unsigned int) sys_getpid());
-        sys_write(1, mc2, strlen(mc2));
+        n = snprintf(line, sizeof(line), "[forktest] I am the CHILD, pid %u. My parent saw my pid as its return value.\n",
+                     (unsigned int) sys_getpid());
+        if (n > 0) sys_write(1, line, (size_t) n);
     } else if (result > 0) {
         /* This code runs in the ORIGINAL (parent) process. */
-        const char* mp1 = "[forktest] I am the PARENT, pid ";
-        const char* mp2 = ". fork() gave me child pid ";
-        const char* mp3 = ".\n";
-        sys_write(1, mp1, strlen(mp1));
-        print_uint((unsigned int) sys_getpid());
-        sys_write(1, mp2, strlen(mp2));
-        print_uint((unsigned int) result);
-        sys_write(1, mp3, strlen(mp3));
+        n = snprintf(line, sizeof(line), "[forktest] I am the PARENT, pid %u. fork() gave me child pid %u.\n",
+                     (unsigned int) sys_getpid(), (unsigned int) result);
+        if (n > 0) sys_write(1, line, (size_t) n);
+        int st = 0;
+        waitpid(result, &st, 0);
     } else {
         const char* err = "[forktest] fork() failed!\n";
         sys_write(1, err, strlen(err));
     }
 
-    const char* me1 = "[forktest] pid ";
-    const char* me2 = " exiting.\n";
-    sys_write(1, me1, strlen(me1));
-    print_uint((unsigned int) sys_getpid());
-    sys_write(1, me2, strlen(me2));
+    n = snprintf(line, sizeof(line), "[forktest] pid %u exiting.\n", (unsigned int) sys_getpid());
+    if (n > 0) sys_write(1, line, (size_t) n);
     sys_exit();
 
     for (;;) { }
