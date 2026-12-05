@@ -83,11 +83,13 @@ void kmutex_init(kmutex_t* m, const char* name) {
 }
 
 void kmutex_begin_long_op(kmutex_t* m) {
-    if (m) m->allow_long_hold++;
+    if (m) m->allow_long_hold = 1;
 }
 
 void kmutex_end_long_op(kmutex_t* m) {
-    if (m && m->allow_long_hold > 0) m->allow_long_hold--;
+    /* allow_long_hold remains set for the active lock acquisition until kmutex_unlock()
+     * evaluates kmutex_record_release_duration() and clears it. */
+    (void)m;
 }
 
 static void kmutex_record_release_duration(kmutex_t* m, int owner_id) {
@@ -251,6 +253,7 @@ void kmutex_unlock(kmutex_t* m) {
     }
 
     kmutex_record_release_duration(m, my_id);
+    m->allow_long_hold = 0;
     if (me && me->kmutex_held_count > 0) me->kmutex_held_count--;
     STRESS_LOCKDEP_REL(m->name);
 

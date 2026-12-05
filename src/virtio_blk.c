@@ -210,7 +210,9 @@ static int virtio_blk_submit(uint32_t type, uint64_t lba, uint32_t count, void* 
 
     /* Interrupt-driven wait: sleep on wait queue (no busy polling!) */
     if (sched_up) {
+        kmutex_begin_long_op(&s_vblk_lock);
         scheduler_wait_until(&s_req_done, &s_vblk_wait_chan);
+        kmutex_end_long_op(&s_vblk_lock);
     } else {
         while (!s_req_done) {
             asm volatile ("sti; hlt");

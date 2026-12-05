@@ -204,6 +204,7 @@ static int32_t pick_victim(void) {
             flush_slots[run] = sl;
             run++;
         }
+        kmutex_begin_long_op(&bcache_mutex);
         if (blkdev_write(base_lba, run, s_evict_buf) != 0) {
             return -1;
         }
@@ -300,6 +301,7 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
             bcache_ra_sectors += (fetch_cnt - miss_cnt);
         }
 
+        kmutex_begin_long_op(&bcache_mutex);
         if (blkdev_read(cur_lba, fetch_cnt, s_io_buf) != 0) {
             kmutex_unlock(&bcache_mutex);
             return -1;
