@@ -22,6 +22,15 @@ Welcome to the MyOS project roadmap! This document outlines upcoming milestones 
 
 ---
 
+## ✅ Completed: Stage B & Stabilization Sprint
+
+- **Storage, I/O & Console Performance**: IRQ-driven `virtio-blk` PCI DMA driver (up to 128 KB multi-sector chaining + flush, ATA PIO fallback), configurable 2 MB `bcache` + read-ahead, shadow-RAM deferred framebuffer console flush, and BusyBox 1.36.1 upstream testsuite triaged in-VM (**892/936 PASS**).
+- **Dynamic Linking & Stage B Multiplexing**: `PT_INTERP` + `dlopen`/`GNU_RELRO`/W^X sandbox enforcement, `epoll`/`eventfd`/`timerfd`/`signalfd`/`flock`, per-agent FD/event resource caps, and 500-cycle zero-leak verification.
+- **Syscall Policy Table & Allowlists**: Fail-closed central syscall table (**192/192** entries audited via `tools/syscall_policy_audit.py`), 5 narrowing-only `seccomp`-like allowlist profiles (`standard`, `readonly-research`, `no-network`, `no-exec`, `strict`), and mutation checks.
+- **Concurrency & Zero-Flake Verification**: Event-driven parallel harness (`tools/test_boot.sh`, `MYOS_JOBS=4`), **20/20** `MYOS_STRESS=1` campaign (`inversions=0`, `slept_cond_true=0`), **3/3** consecutive full 1–25 release suite runs (~40s/run), and honest `UP PREEMPT` single-CPU reporting.
+
+---
+
 ## 🔮 Future Milestones (Phase 9: Hardware Realism & SMP)
 
 - **Symmetric Multiprocessing (SMP)**:
