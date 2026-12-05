@@ -17,7 +17,7 @@ static inline long invoke_syscall3(uint64_t nr, uint64_t a1, uint64_t a2, uint64
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--isr") == 0) {
         printf("[kheap_test] Triggering kmalloc from ISR context via syscall 1018 type 4...\n");
-        long r = invoke_syscall3(1018 /* SYS_TEST_HARDENING */, 4 /* ISR context */, 0, 0);
+        long r = invoke_syscall3(1018 /* SYS_TEST_HARDENING */, 4 /* ISR context */, 0x4B485034ULL, 0);
         printf("[kheap_test] Syscall returned %ld\n", r);
         return (int)r;
     }

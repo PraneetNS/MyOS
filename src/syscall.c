@@ -5582,7 +5582,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
             } else if (type == 3) {
                 regs->eax = (uint64_t) test_kmalloc_walk_bound();
             } else if (type == 4) {
-                regs->eax = (uint64_t) test_kmalloc_isr_context();
+                if ((uint64_t)ptr != 0x4B485034ULL) {
+                    regs->eax = (uint64_t) -EINVAL;
+                } else {
+                    regs->eax = (uint64_t) test_kmalloc_isr_context();
+                }
             } else if (type == 5) {
                 regs->eax = (uint64_t) blkdev_run_malformed_fuzz();
             } else if (type == 6 || type == 7) {
