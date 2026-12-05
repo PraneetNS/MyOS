@@ -3705,23 +3705,21 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* argp = (void*) regs->edx;
 
             process_t* me = scheduler_current();
-            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+            open_file_t* of = fd_get_ref(me, fd);
+            if (!of) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
-
-            open_file_t* of = me->fds[fd];
+            int ret;
             if (of->vnode && of->vnode->ops && of->vnode->ops->ioctl) {
-                regs->eax = (uint32_t) of->vnode->ops->ioctl(of->vnode, req, argp);
-                break;
+                ret = of->vnode->ops->ioctl(of->vnode, req, argp);
+            } else if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
+                ret = -ENOTTY;
+            } else {
+                ret = tty_ioctl(global_tty, req, argp);
             }
-
-            if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
-                regs->eax = (uint32_t) -ENOTTY;
-                break;
-            }
-
-            regs->eax = (uint32_t) tty_ioctl(global_tty, req, argp);
+            open_file_unref(of);
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -3730,22 +3728,21 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* argp = (void*) regs->ecx;
 
             process_t* me = scheduler_current();
-            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+            open_file_t* of = fd_get_ref(me, fd);
+            if (!of) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
-
-            open_file_t* of = me->fds[fd];
+            int ret;
             if (of->vnode && of->vnode->ops && of->vnode->ops->ioctl) {
-                regs->eax = (uint32_t) of->vnode->ops->ioctl(of->vnode, TCGETS, argp);
-                break;
+                ret = of->vnode->ops->ioctl(of->vnode, TCGETS, argp);
+            } else if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
+                ret = -ENOTTY;
+            } else {
+                ret = tty_ioctl(global_tty, TCGETS, argp);
             }
-            if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
-                regs->eax = (uint32_t) -ENOTTY;
-                break;
-            }
-
-            regs->eax = (uint32_t) tty_ioctl(global_tty, TCGETS, argp);
+            open_file_unref(of);
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -3755,23 +3752,22 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* argp = (void*) regs->edx;
 
             process_t* me = scheduler_current();
-            if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+            open_file_t* of = fd_get_ref(me, fd);
+            if (!of) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
-
-            open_file_t* of = me->fds[fd];
             unsigned long req = (opt == 0 ? TCSETS : (opt == 1 ? TCSETSW : TCSETSF));
+            int ret;
             if (of->vnode && of->vnode->ops && of->vnode->ops->ioctl) {
-                regs->eax = (uint32_t) of->vnode->ops->ioctl(of->vnode, req, argp);
-                break;
+                ret = of->vnode->ops->ioctl(of->vnode, req, argp);
+            } else if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
+                ret = -ENOTTY;
+            } else {
+                ret = tty_ioctl(global_tty, req, argp);
             }
-            if (of->type != OPEN_FILE_CONSOLE || !of->vnode || !devfs_is_tty_vnode(of->vnode)) {
-                regs->eax = (uint32_t) -ENOTTY;
-                break;
-            }
-
-            regs->eax = (uint32_t) tty_ioctl(global_tty, req, argp);
+            open_file_unref(of);
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -5213,8 +5209,15 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             kname[i] = '\0';
 
-            static agent_caps_t s_kcaps;
-            memset(&s_kcaps, 0, sizeof(s_kcaps));
+            agent_caps_t* kcaps = (agent_caps_t*) kmalloc(sizeof(agent_caps_t));
+            agent_budget_t* kbudget = (agent_budget_t*) kmalloc(sizeof(agent_budget_t));
+            if (!kcaps || !kbudget) {
+                if (kcaps) kfree(kcaps);
+                if (kbudget) kfree(kbudget);
+                regs->eax = (uint32_t) -ENOMEM;
+                break;
+            }
+            memset(kcaps, 0, sizeof(*kcaps));
             const agent_caps_v4_t* v4 = (const agent_caps_v4_t*) ucaps;
             uint32_t off4 = *(const uint32_t*)((const char*)ucaps + 4);
             int is_v4 = 0;
@@ -5236,24 +5239,29 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
             if (is_v4) {
-                s_kcaps.mask = v4->mask;
-                s_kcaps.principal[0] = '\0';
-                memcpy(&s_kcaps.num_fs_read, &v4->num_fs_read, sizeof(agent_caps_v4_t) - 4);
+                kcaps->mask = v4->mask;
+                kcaps->principal[0] = '\0';
+                memcpy(&kcaps->num_fs_read, &v4->num_fs_read, sizeof(agent_caps_v4_t) - 4);
             } else if (caps_len == sizeof(agent_caps_v3_t)) {
                 const agent_caps_v3_t* v3 = (const agent_caps_v3_t*) ucaps;
-                s_kcaps.mask = v3->mask;
-                s_kcaps.principal[0] = '\0';
-                memcpy(&s_kcaps.num_fs_read, &v3->num_fs_read, 3096);
+                kcaps->mask = v3->mask;
+                kcaps->principal[0] = '\0';
+                memcpy(&kcaps->num_fs_read, &v3->num_fs_read, 3096);
             } else {
-                memcpy(&s_kcaps, ucaps, caps_len);
+                memcpy(kcaps, ucaps, caps_len);
             }
 
-            static agent_budget_t s_kbudget;
-            memset(&s_kbudget, 0, sizeof(s_kbudget));
-            memcpy(&s_kbudget, ubudget, budget_len);
+            memset(kbudget, 0, sizeof(*kbudget));
+            memcpy(kbudget, ubudget, budget_len);
 
             process_t* me = scheduler_current();
-            int ret = agent_create_kernel(kname, &s_kcaps, &s_kbudget, me->pid, me->agent_id);
+            int ret = agent_create_kernel(kname, kcaps, kbudget, me->pid, me->agent_id);
+            kfree(kcaps);
+            kfree(kbudget);
+            if (ret < 0 && (!me || me->agent_id == 0)) {
+                serial_printf("[SYS_AGENT_CREATE] FAILED name='%s' ret=%d pid=%d parent=%d is_v4=%d caps_len=%u\n",
+                              kname, ret, me ? me->pid : -1, me ? me->agent_id : -1, is_v4, caps_len);
+            }
             regs->eax = (uint32_t) ret;
             break;
         }
@@ -5559,9 +5567,18 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int type = (int) regs->ebx;
             void* ptr = (void*) regs->ecx;
             if (type == 1) {
-                regs->eax = (uint64_t) test_smap_behavior(ptr);
+                if (!ptr || validate_user_buffer(ptr, 1, 0) != 0) {
+                    regs->eax = (uint64_t) -EFAULT;
+                } else {
+                    regs->eax = (uint64_t) test_smap_behavior(ptr);
+                }
             } else if (type == 2) {
-                regs->eax = (uint64_t) test_smep_behavior(ptr);
+                vma_t* pv = (ptr && validate_user_buffer(ptr, 1, 0) == 0) ? vma_find(me, (uint64_t)ptr) : NULL;
+                if (!pv || !(pv->prot & VMA_PROT_EXEC) || !vmm_virt_to_phys(&me->as, (uint64_t)ptr)) {
+                    regs->eax = (uint64_t) -EFAULT;
+                } else {
+                    regs->eax = (uint64_t) test_smep_behavior(ptr);
+                }
             } else if (type == 3) {
                 regs->eax = (uint64_t) test_kmalloc_walk_bound();
             } else if (type == 4) {

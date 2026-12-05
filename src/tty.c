@@ -9,6 +9,7 @@
 #include "signal.h"
 #include "io.h"
 #include "stress.h"
+#include "agent.h"
 
 static tty_t main_tty;
 tty_t* global_tty = &main_tty;
@@ -346,6 +347,14 @@ int tty_write(tty_t* tty, const char* buf, uint32_t count) {
 
 int tty_ioctl(tty_t* tty, unsigned long req, void* argp) {
     if (!tty) return -ENOTTY;
+    if (tty == global_tty && req != TCGETS && req != TIOCGWINSZ && req != TIOCGPGRP &&
+        req != KDGETMODE && req != KDGKBMODE) {
+        process_t* cur_a = scheduler_current();
+        if (cur_a && cur_a->agent_id > 0) {
+            agent_audit_log(cur_a->agent_id, AUDIT_EVENT_DENIED, "tty_ioctl: agent denied console mutation");
+            return -EPERM;
+        }
+    }
 
     switch (req) {
         case TCGETS: {
