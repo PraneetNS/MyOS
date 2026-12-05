@@ -1,4 +1,5 @@
 #include "tmpfs.h"
+#include "io.h"
 #include "kheap.h"
 #include "pmm.h"
 #include "paging.h"
@@ -54,14 +55,19 @@ static void tmpfs_free_page_blocks(tmpfs_node_t* node) {
 
 void tmpfs_node_ref(tmpfs_node_t* node) {
     if (node) {
+        uint64_t f = irq_save();
         node->refcount++;
+        irq_restore(f);
     }
 }
 
 void tmpfs_node_unref(tmpfs_node_t* node) {
     if (!node) return;
+    uint64_t f = irq_save();
     node->refcount--;
-    if (node->refcount <= 0) {
+    int free_now = (node->refcount <= 0);
+    irq_restore(f);
+    if (free_now) {
         if (node->type == TMPFS_NODE_REG) {
             tmpfs_free_page_blocks(node);
         } else if (node->type == TMPFS_NODE_DIR) {

@@ -134,31 +134,44 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
 void pipe_close_end(pipe_t* p, int flags) {
     if (!p) return;
 
+    uint64_t f = irq_save();
+    void* wake_chan = NULL;
+    int free_now = 0;
+
     if ((flags & 3) == O_WRONLY) {
         p->writer_count--;
         if (p->writer_count < 0) {
             serial_printf("[pipe] ASSERTION FAILED: pipe %p writer_count negative: %d\n", p, p->writer_count);
         }
         /* Wake any blocked readers so they see EOF or remaining data */
-        scheduler_wake_channel(&p->read_wait);
+        wake_chan = &p->read_wait;
     } else {
         p->reader_count--;
         if (p->reader_count < 0) {
             serial_printf("[pipe] ASSERTION FAILED: pipe %p reader_count negative: %d\n", p, p->reader_count);
         }
         /* Wake any blocked writers so they receive -EPIPE */
-        scheduler_wake_channel(&p->write_wait);
+        wake_chan = &p->write_wait;
     }
 
+    uint8_t* buf_to_free = NULL;
     if (p->reader_count <= 0 && p->writer_count <= 0) {
-        if (p->buffer) {
-            kfree(p->buffer);
-            p->buffer = 0;
-        }
-        kfree(p);
+        free_now = 1;
+        buf_to_free = p->buffer;
+        p->buffer = NULL;
         active_pipe_count--;
         if (active_pipe_count < 0) {
             serial_printf("[pipe] ASSERTION FAILED: active_pipe_count negative: %d\n", active_pipe_count);
         }
+    }
+    irq_restore(f);
+
+    if (wake_chan && !free_now) {
+        scheduler_wake_channel(wake_chan);
+    }
+
+    if (free_now) {
+        if (buf_to_free) kfree(buf_to_free);
+        kfree(p);
     }
 }
