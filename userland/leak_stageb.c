@@ -15,7 +15,12 @@
 #include <sys/timerfd.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
-#include <linux/futex.h>
+#ifndef FUTEX_WAIT
+#define FUTEX_WAIT 0
+#endif
+#ifndef FUTEX_WAKE
+#define FUTEX_WAKE 1
+#endif
 #include "../libmyos/include/agent.h"
 
 #define MYOS_NR_AGENT_CREATE     1002
