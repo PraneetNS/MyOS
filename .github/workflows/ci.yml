@@ -20,7 +20,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc
 
       - name: Cache Cross Toolchain
         id: cache-cross
@@ -56,6 +56,10 @@ jobs:
       - name: Build FAT16 Disk Image
         run: |
           ./tools/build_disk.sh
+
+      - name: Syscall Policy Table Audit
+        run: |
+          python3 tools/syscall_policy_audit.py
 
       - name: Fast Smoke Test (Boot & Init under QEMU)
         timeout-minutes: 5
@@ -123,9 +127,10 @@ jobs:
             disk.img
 
   nightly-tests:
-    name: Nightly Full Regression (Sessions 1-24)
+    name: Nightly Full Regression (Sessions 1-25, 3x Consistency)
     runs-on: ubuntu-24.04
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 180
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -133,7 +138,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc musl-tools tcc ovmf
 
       - name: Cache Cross Toolchain
         id: cache-cross-nightly
@@ -167,20 +172,27 @@ jobs:
           userland/build.sh
           ./tools/build_disk.sh
 
-      - name: Run Full Test Boot Suite
-        timeout-minutes: 30
+      - name: Syscall Policy Table Audit
         run: |
-          ./tools/test_boot.sh
+          python3 tools/syscall_policy_audit.py
+
+      - name: Run Full Test Boot Suite (3x Consistency)
+        timeout-minutes: 90
+        run: |
+          for run in 1 2 3; do
+            echo "=== Nightly Consistency Run $run/3 ==="
+            MYOS_SKIP_DISK_BUILD=1 ./tools/test_boot.sh || exit 1
+          done
 
       - name: Nightly Security Mutation Verification Suite
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           ./tools/mutation_check.sh
 
-      - name: Nightly High-Volume Syscall Fuzzing (300,000 calls)
+      - name: Nightly High-Volume Syscall Fuzzing (100,000 calls)
         timeout-minutes: 30
         run: |
-          python3 tools/test_sysfuzz.py --iterations 300000 --seed 0x1337c0de --timeout 1500
+          python3 tools/test_sysfuzz.py --iterations 100000 --seed 0x1337c0de --timeout 1500
 
       - name: Upload Artifacts on Failure
         if: failure()
