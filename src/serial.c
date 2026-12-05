@@ -212,10 +212,14 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
 }
 
 void serial_printf(const char* fmt, ...) {
+    uint64_t saved_eflags = irq_save();
+
     va_list args;
     va_start(args, fmt);
     kvprintf(serial_putc, fmt, args);
     va_end(args);
+
+    irq_restore(saved_eflags);
 }
 
 static void kprint_char(char c) {
@@ -248,6 +252,7 @@ static void ksnprintf_putc(char c) {
 
 int ksnprintf(char* buf, size_t size, const char* fmt, ...) {
     if (!buf || size == 0) return 0;
+    uint64_t saved_eflags = irq_save();
     s_ksnprintf_ptr = buf;
     s_ksnprintf_rem = size;
     s_ksnprintf_written = 0;
@@ -258,7 +263,9 @@ int ksnprintf(char* buf, size_t size, const char* fmt, ...) {
     va_end(args);
 
     *s_ksnprintf_ptr = '\0';
-    return (int)s_ksnprintf_written;
+    int ret = (int)s_ksnprintf_written;
+    irq_restore(saved_eflags);
+    return ret;
 }
 
 /* --- COM2 (/dev/serial1) raw byte device --- */

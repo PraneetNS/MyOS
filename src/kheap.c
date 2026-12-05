@@ -34,10 +34,11 @@ typedef struct block_header {
 static block_header_t* heap_head = 0;
 
 static void kheap_panic(const char* msg, void* ptr, uint64_t val1, uint64_t val2) {
-    kprintf("\n*** KERNEL PANIC [kheap]: %s (ptr=%p, 0x%lx vs 0x%lx) ***\nSystem halted.\n",
-            msg, ptr, (unsigned long)val1, (unsigned long)val2);
-    serial_printf("\n*** KERNEL PANIC [kheap]: %s (ptr=%p, 0x%lx vs 0x%lx) ***\nSystem halted.\n",
-                  msg, ptr, (unsigned long)val1, (unsigned long)val2);
+    void* ra0 = __builtin_return_address(0);
+    kprintf("\n*** KERNEL PANIC [kheap]: %s (ptr=%p, 0x%lx vs 0x%lx, ra0=%p) ***\nSystem halted.\n",
+            msg, ptr, (unsigned long)val1, (unsigned long)val2, ra0);
+    serial_printf("\n*** KERNEL PANIC [kheap]: %s (ptr=%p, 0x%lx vs 0x%lx, ra0=%p) ***\nSystem halted.\n",
+                  msg, ptr, (unsigned long)val1, (unsigned long)val2, ra0);
     asm volatile ("cli");
     for (;;) asm volatile ("hlt");
 }
