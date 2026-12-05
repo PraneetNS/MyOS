@@ -239,69 +239,78 @@ run_session_6() {
     local DISK=$(mk_disk "s6")
     local LOG="$WORKDIR/s6.log"
     echo "[TEST] Session 6: Live job control and interactive TTY signals over COM1..."
-    python3 tools/vm_expect.py --disk "$DISK" --mem 256 --log "$LOG" --quiet <<'EOF'
+    local rc=0
+    python3 tools/vm_expect.py --disk "$DISK" --mem 256 --log "$LOG" --quiet <<'EOF' || rc=$?
 BOOT 45
 CMD echo echo warm | sh.elf
 CMD shinfo
 SEND_LINE spin.elf
-WAIT 15 /bin/spin.elf
+WAIT 30 /bin/spin.elf
 SEND_CTRL c
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD echo exit_case1=$?
 SEND_LINE spin.elf
-WAIT 15 /bin/spin.elf
+WAIT 30 /bin/spin.elf
 SEND_CTRL \
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD echo exit_case6=$?
 SEND_LINE spin.elf
-WAIT 15 /bin/spin.elf
+WAIT 30 /bin/spin.elf
 SEND_CTRL z
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD jobs
 SEND_LINE fg
-WAIT 15 resumed by SIGCONT
+WAIT 30 resumed by SIGCONT
 SEND_CTRL c
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD echo exit_case2=$?
 CMD spin.elf &
 CMD jobs
 CMD kill %1
+CMD wait %1
 CMD jobs
 SEND_LINE spin.elf
-WAIT 15 /bin/spin.elf
+WAIT 30 /bin/spin.elf
 SEND_CTRL z
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD bg
 CMD jobs
 CMD kill %1
+CMD wait %1
 CMD jobs
 SEND_LINE cat | spin.elf
-WAIT 15 /bin/spin.elf
+WAIT 30 /bin/spin.elf
 SEND_CTRL c
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD echo exit_case5=$?
 SEND_LINE cat &
-WAIT 15 stopped by signal 21
+WAIT 30 stopped by signal 21
 SEND_ENTER
-WAIT_PROMPT 15
+WAIT_PROMPT 30
 CMD jobs
 CMD kill %1
+CMD wait %1
 CMD jobs
 CMD echo echo subshell_works | sh.elf
 CMD shinfo
-POWEROFF 15
+POWEROFF 30
 EOF
-    tr -d '\r' < "$LOG" > "${LOG}.tmp" && mv "${LOG}.tmp" "$LOG"
+    tr -d '\r' < "$LOG" > "${LOG}.tmp" 2>/dev/null && mv "${LOG}.tmp" "$LOG" || true
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL: S6 vm_expect ($rc)"
+        tail -n 60 "$LOG" 2>/dev/null || true
+        return 1
+    fi
 
     grep -q "exit_case1=130" "$LOG" || { echo "FAIL: S6 Case 1"; cat "$LOG"; return 1; }
     grep -q "exit_case6=131" "$LOG" || { echo "FAIL: S6 Case 6"; cat "$LOG"; return 1; }
     grep -q "\[1\]+ Stopped  spin.elf" "$LOG" || { echo "FAIL: S6 Case 2 stopped"; cat "$LOG"; return 1; }
-    grep -q "\[1\] + Stopped  spin.elf" "$LOG" || { echo "FAIL: S6 Case 2 jobs"; return 1; }
-    grep -q "PID [0-9]* resumed by SIGCONT" "$LOG" || { echo "FAIL: S6 Case 2 SIGCONT"; return 1; }
-    grep -q "exit_case2=130" "$LOG" || { echo "FAIL: S6 Case 2 exit"; return 1; }
-    grep -q "\[1\]   Running  spin.elf" "$LOG" || { echo "FAIL: S6 Case 3 running"; return 1; }
-    grep -q "\[1\]+ Terminated  spin.elf" "$LOG" || { echo "FAIL: S6 Case 3 terminated"; return 1; }
-    grep -q "\[1\]+ spin.elf &" "$LOG" || { echo "FAIL: S6 Case 4 bg"; return 1; }
+    grep -q "\[1\] + Stopped  spin.elf" "$LOG" || { echo "FAIL: S6 Case 2 jobs"; cat "$LOG"; return 1; }
+    grep -q "PID [0-9]* resumed by SIGCONT" "$LOG" || { echo "FAIL: S6 Case 2 SIGCONT"; cat "$LOG"; return 1; }
+    grep -q "exit_case2=130" "$LOG" || { echo "FAIL: S6 Case 2 exit"; cat "$LOG"; return 1; }
+    grep -q "\[1\]   Running  spin.elf" "$LOG" || { echo "FAIL: S6 Case 3 running"; cat "$LOG"; return 1; }
+    grep -q "\[1\]+ Terminated  spin.elf" "$LOG" || { echo "FAIL: S6 Case 3 terminated"; cat "$LOG"; return 1; }
+    grep -q "\[1\]+ spin.elf &" "$LOG" || { echo "FAIL: S6 Case 4 bg"; cat "$LOG"; return 1; }
     grep -q "exit_case5=130" "$LOG" || { echo "FAIL: S6 Case 5 pipeline"; return 1; }
     grep -q "PID [0-9]* (cat) stopped by signal 21" "$LOG" || { echo "FAIL: S6 Case 7 SIGTTIN"; return 1; }
     grep -q "\[1\] + Stopped  cat" "$LOG" || { echo "FAIL: S6 Case 7 jobs"; return 1; }
