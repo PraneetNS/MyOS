@@ -1,4 +1,5 @@
 #include "process.h"
+#include "io.h"
 #include "vma.h"
 #include "pmm.h"
 #include "kheap.h"
@@ -283,11 +284,23 @@ process_t* process_find_by_tid(int tid) {
     return 0;
 }
 
-process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64_t image_size, int parent_pid, vnode_t* vn) {
-    int slot = -1;
-    for (int i = 1; i < MAX_PROCESSES; i++) { /* slot 0 is always the shell */
-        if (table[i].state == PROC_UNUSED) { slot = i; break; }
+static int alloc_process_slot_embryo(int start_idx) {
+    uint64_t f = irq_save();
+    for (int i = start_idx; i < MAX_PROCESSES; i++) {
+        if (table[i].state == PROC_UNUSED) {
+            table[i].state = PROC_EMBRYO;
+            table[i].pid = -1;
+            table[i].tid = -1;
+            irq_restore(f);
+            return i;
+        }
     }
+    irq_restore(f);
+    return -1;
+}
+
+process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64_t image_size, int parent_pid, vnode_t* vn) {
+    int slot = alloc_process_slot_embryo(1); /* slot 0 is always the shell */
     if (slot < 0) {
         serial_printf("[proc] no free process slots (max %d)\n", MAX_PROCESSES);
         return 0;
@@ -298,7 +311,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->active_wait_of = NULL;
     p->num_poll_channels = 0;
     p->as = vmm_create_address_space();
-    if (!p->as.pml4) return 0;
+    if (!p->as.pml4) { p->state = PROC_UNUSED; return 0; }
 
     uint64_t entry, stack_top;
     const char* argv[2] = { name, 0 };
@@ -322,6 +335,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     vma_t* vmas = NULL;
     if (elf_load_into(image, image_size, vn, p, &p->as, 1, argv, 4, default_env, &entry, &stack_top, &vmas) != 0) {
         vmm_destroy_address_space(&p->as);
+        p->state = PROC_UNUSED;
         return 0;
     }
     p->entry_point = entry;
@@ -331,6 +345,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     thread_group_t* tg = thread_group_alloc();
     if (!tg) {
         vmm_destroy_address_space(&p->as);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -338,6 +353,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     if (kstack_alloc(slot, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
         vmm_destroy_address_space(&p->as);
         thread_group_free(tg);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -484,10 +500,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
         }
     }
 
-    int slot = -1;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
-        if (table[i].state == PROC_UNUSED) { slot = i; break; }
-    }
+    int slot = alloc_process_slot_embryo(1);
     if (slot < 0) {
         serial_printf("[proc] fork: no free process slots\n");
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
@@ -501,6 +514,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     p->as = vmm_create_address_space();
     if (!p->as.pml4) {
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -508,6 +522,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
         serial_printf("[proc] fork: failed to clone address space (out of memory?)\n");
         vmm_destroy_address_space(&p->as);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -515,6 +530,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     if (!tg) {
         vmm_destroy_address_space(&p->as);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -534,6 +550,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
         vmm_destroy_address_space(&p->as);
         thread_group_free(tg);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
+        p->state = PROC_UNUSED;
         return 0;
     }
 
@@ -676,10 +693,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         }
     }
 
-    int slot = -1;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
-        if (table[i].state == PROC_UNUSED) { slot = i; break; }
-    }
+    int slot = alloc_process_slot_embryo(1);
     if (slot < 0) {
         return -EAGAIN;
     }
@@ -712,7 +726,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         }
     } else {
         thread_group_t* tg = thread_group_alloc();
-        if (!tg) return -ENOMEM;
+        if (!tg) { p->state = PROC_UNUSED; return -ENOMEM; }
         p->group = tg;
         tg->tgid = next_pid++;
         tg->ref_count = 1;
@@ -740,11 +754,13 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
             p->as = vmm_create_address_space();
             if (!p->as.pml4) {
                 thread_group_free(tg);
+                p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
             if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);
+                p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
             p->vma_list = vma_clone_list(parent->vma_list);

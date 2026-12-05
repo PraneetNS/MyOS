@@ -69,7 +69,7 @@ static inline uint64_t rdmsr64(uint32_t msr) {
 #define CLONE_NEWNET         0x40000000 /* New network namespace */
 #define CLONE_IO             0x80000000 /* Clone I/O context */
 
-typedef enum { PROC_UNUSED = 0, PROC_READY, PROC_WAITING, PROC_ZOMBIE, PROC_EXITED } proc_state_t;
+typedef enum { PROC_UNUSED = 0, PROC_READY, PROC_WAITING, PROC_ZOMBIE, PROC_EXITED, PROC_EMBRYO } proc_state_t;
 
 /* Thread group: shared process-level resources (tgid) */
 typedef struct thread_group {
