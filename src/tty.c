@@ -331,16 +331,30 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
 
 int tty_write(tty_t* tty, const char* buf, uint32_t count) {
     if (!buf || count == 0) return 0;
-    for (uint32_t i = 0; i < count; i++) {
-        char c = buf[i];
-        if (tty && (tty->termios.c_oflag & OPOST)) {
-            if (c == '\n' && (tty->termios.c_oflag & ONLCR)) {
-                tty_emit_char(tty, '\r');
-                tty_emit_char(tty, '\n');
-                continue;
-            }
+    uint32_t i = 0;
+    while (i < count) {
+        /* Copy line-bounded chunk (<=128 chars) with IRQs enabled so demand-paged
+         * user buffers remain safe, then emit atomically to console/COM1. */
+        char kbuf[128];
+        uint32_t chunk = 0;
+        while (i < count && chunk < sizeof(kbuf)) {
+            char c = buf[i++];
+            kbuf[chunk++] = c;
+            if (c == '\n') break;
         }
-        tty_emit_char(tty, c);
+        uint64_t f = (!tty || !tty->output_char) ? irq_save() : 0;
+        for (uint32_t j = 0; j < chunk; j++) {
+            char c = kbuf[j];
+            if (tty && (tty->termios.c_oflag & OPOST)) {
+                if (c == '\n' && (tty->termios.c_oflag & ONLCR)) {
+                    tty_emit_char(tty, '\r');
+                    tty_emit_char(tty, '\n');
+                    continue;
+                }
+            }
+            tty_emit_char(tty, c);
+        }
+        if (!tty || !tty->output_char) irq_restore(f);
     }
     return (int) count;
 }
