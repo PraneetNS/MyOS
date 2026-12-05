@@ -790,14 +790,23 @@ static int execute_http(const caller_t* c, const char* url, const char* method,
 #define INET_ADDRSTRLEN 16
 #endif
 
+#define MAX_REQ_PER_SEC    5
+#define RATE_WINDOW_TICKS  100 /* 100 * 10ms = 1000ms */
+
 typedef struct {
-    time_t last_sec;
+    uint64_t ticks[MAX_REQ_PER_SEC];
+    int head;
     int count;
 } rate_limit_t;
 
 static int s_active_concurrency[33] = {0};
 static rate_limit_t s_rate_limit[33] = {0};
-#define MAX_REQ_PER_SEC 5
+
+static uint64_t netd_now_ticks(void) {
+    uint64_t t = 0;
+    asm volatile ("syscall" : "=a"(t) : "a"(1000ULL) : "rcx", "r11", "memory");
+    return t;
+}
 
 /* Handler for net.http */
 static int h_net_http(const char* skill, const char* args, char* res, size_t rcap, char* eb, size_t ecap, void* u) {
@@ -811,20 +820,22 @@ static int h_net_http(const char* skill, const char* args, char* res, size_t rca
     caller_t c;
     get_caller(&c);
 
-    /* Per-agent rate limit (max 5 requests per second) */
+    /* Per-agent sliding 1s rate limit (max 5 requests per 1000ms window) */
     if (c.agent_id > 0 && c.agent_id <= 32) {
-        time_t now = time(NULL);
-        if (s_rate_limit[c.agent_id].last_sec == now) {
-            if (s_rate_limit[c.agent_id].count >= MAX_REQ_PER_SEC) {
-                log_net_audit(c.agent_id, AUDIT_EVENT_NET_DENIED, "rate-limit-exceeded");
-                snprintf(eb, ecap, "rate limit exceeded: max %d req/s", MAX_REQ_PER_SEC);
-                return -1;
-            }
-            s_rate_limit[c.agent_id].count++;
-        } else {
-            s_rate_limit[c.agent_id].last_sec = now;
-            s_rate_limit[c.agent_id].count = 1;
+        rate_limit_t* rl = &s_rate_limit[c.agent_id];
+        uint64_t now = netd_now_ticks();
+        while (rl->count > 0 && (now - rl->ticks[rl->head]) >= RATE_WINDOW_TICKS) {
+            rl->head = (rl->head + 1) % MAX_REQ_PER_SEC;
+            rl->count--;
         }
+        if (rl->count >= MAX_REQ_PER_SEC) {
+            log_net_audit(c.agent_id, AUDIT_EVENT_NET_DENIED, "rate-limit-exceeded");
+            snprintf(eb, ecap, "rate limit exceeded: max %d req/s", MAX_REQ_PER_SEC);
+            return -1;
+        }
+        int tail = (rl->head + rl->count) % MAX_REQ_PER_SEC;
+        rl->ticks[tail] = now;
+        rl->count++;
     }
 
     /* Per-agent concurrency limit (max 4 active in-flight requests) */
