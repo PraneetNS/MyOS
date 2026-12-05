@@ -28,7 +28,7 @@ assert "KMALLOC_WALK_BOUND_OK" in out1
 print("[PASS] 1024-walk-bound fallback path verified!")
 
 print("\n=== 2. Testing kmalloc from ISR in DEBUG build (KHEAP_DEBUG=1) ===")
-out2 = run_qemu_cmd("kheap_test.elf --isr", "ILLEGAL: kmalloc called from interrupt context", do_poweroff=False)
+out2 = run_qemu_cmd("kheap_test.elf --isr", "System halted.", do_poweroff=False)
 assert "KERNEL PANIC [kheap]: ILLEGAL: kmalloc called from interrupt context / ISR" in out2
 print("[PASS] Debug build panics as expected on ISR kmalloc!")
 

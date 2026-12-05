@@ -443,6 +443,7 @@ int test_kmalloc_walk_bound(void) {
 }
 
 int test_kmalloc_isr_context(void) {
+    extern volatile int g_irq_nesting;
     process_t* me = scheduler_current();
     if (!me) return -1;
 
@@ -450,11 +451,13 @@ int test_kmalloc_isr_context(void) {
     serial_printf("[kheap-test] Testing kmalloc from simulated ISR context (KHEAP_DEBUG=%d)...\n", KHEAP_DEBUG);
 
     me->in_interrupt = 1;
+    g_irq_nesting++;
 
     /* In debug builds (KHEAP_DEBUG=1), this will panic and halt the kernel */
     void* ptr = kmalloc(64);
 
     /* In release builds (KHEAP_DEBUG=0), kmalloc returns NULL without panicking */
+    g_irq_nesting--;
     me->in_interrupt = 0;
 
     if (ptr == 0) {
