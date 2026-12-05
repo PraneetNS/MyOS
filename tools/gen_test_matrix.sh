@@ -27,7 +27,7 @@ cat << 'EOF' > docs/testing.md
 |:---|:---|:---:|
 EOF
 
-awk '/ONE-LINE-PER-SESSION SUMMARY/{flag=1; next} /============================================================/{if(flag) flag=0} flag {
+awk '/ONE-LINE-PER-SESSION SUMMARY/{flag=1; sep=0; next} flag && /^============================================================$/{sep++; if (sep >= 2) flag=0; next} flag {
     if ($0 ~ /^Session /) {
         split($0, parts, " \\| ");
         printf("| **%s** | %s | **%s** |\n", parts[1], parts[2], parts[3]);
