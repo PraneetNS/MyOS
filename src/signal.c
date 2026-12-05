@@ -410,7 +410,7 @@ int sys_sigreturn(struct registers* regs) {
 
     serial_printf("[signal] PID %d sigreturn restored rip=0x%016lx rsp=0x%016lx\n",
                   me->pid, regs->rip, regs->rsp);
-    return (int) regs->rax;
+    return 0;
 }
 
 int sys_pause(void) {

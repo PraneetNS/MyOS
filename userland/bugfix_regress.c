@@ -539,6 +539,67 @@ static void test_syscall_audit_gap_fixes(void) {
     CHECK(ok, "hardened chdir/statfs/pgid/sid/robust_list/affinity/nice/reboot/prctl/socket gaps blocked in sandbox");
 }
 
+static volatile int s_sigret_got = 0;
+static void sigret_usr1_handler(int sig) {
+    (void)sig;
+    s_sigret_got = 1;
+}
+
+static int run_sigreturn_64bit_case(uint64_t pat1, uint64_t pat2) {
+    s_sigret_got = 0;
+    pid_t ch = fork();
+    if (ch < 0) return 0;
+    if (ch == 0) {
+        usleep(25000);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    uint64_t out1 = 0, out2 = 0;
+    register uint64_t r8_p1 asm("r8") = pat1;
+    register uint64_t r9_p2 asm("r9") = pat2;
+    asm volatile (
+        "movq %%r8, %%rax\n\t"
+        "movq %%r9, %%rbx\n\t"
+        "1:\n\t"
+        "cmpq %%r8, %%rax\n\t"
+        "jne 2f\n\t"
+        "cmpq %%r9, %%rbx\n\t"
+        "jne 2f\n\t"
+        "cmpl $0, (%[flag])\n\t"
+        "je 1b\n\t"
+        "2:\n\t"
+        "movq %%rax, %[o1]\n\t"
+        "movq %%rbx, %[o2]\n\t"
+        : [o1] "=&r"(out1), [o2] "=&r"(out2)
+        : "r"(r8_p1), "r"(r9_p2), [flag] "r"(&s_sigret_got)
+        : "rax", "rbx", "cc", "memory"
+    );
+    waitpid(ch, NULL, 0);
+    if (out1 != pat1 || out2 != pat2) {
+        printf("  [sigreturn] mismatch: pat1=0x%llx got=0x%llx, pat2=0x%llx got=0x%llx\n",
+               (unsigned long long)pat1, (unsigned long long)out1,
+               (unsigned long long)pat2, (unsigned long long)out2);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_sigreturn_preserves_64bit_rax(void) {
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigret_usr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, &old_sa);
+
+    /* Case 1: upper bits clear with bit31=1 (0x00007effea1f2c20), previously sign-extended to 0xffffffffea1f2c20 */
+    int ok1 = run_sigreturn_64bit_case(0x00007effea1f2c20ULL, 0x00007f1280001234ULL);
+    /* Case 2: low 32 bits match kernel errno range (-4 in -4095..-1) */
+    int ok2 = run_sigreturn_64bit_case(0x00007efffffffffcULL, 0x00007abcdeadbeefULL);
+
+    sigaction(SIGUSR1, &old_sa, NULL);
+    CHECK(ok1 && ok2, "rt_sigreturn preserves full 64-bit rax/rbx when bit31=1 or low32=-4");
+}
+
 int main(void) {
     printf("=== MyOS Bugfix Regression Suite ===\n");
 
@@ -581,6 +642,7 @@ int main(void) {
     test_pthread_zombie_reap_safe_context();
     test_audit_log_saturation_read();
     test_syscall_audit_gap_fixes();
+    test_sigreturn_preserves_64bit_rax();
     printf("=== BUGFIX REGRESS: %d passed, %d failed ===\n", g_pass, g_fail);
 
     if (g_fail == 0) printf("ALL BUGFIX REGRESSION TESTS PASSED!\n");

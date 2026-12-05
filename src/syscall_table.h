@@ -18,7 +18,8 @@ struct syscall_args {
     uint64_t cs;
     uint64_t rflags;
     struct registers* raw;
-    int unimpl;    /* Set to 1 if default branch hit (-ENOSYS) */
+    int unimpl;       /* Set to 1 if default branch hit (-ENOSYS) */
+    int preserve_rax; /* Set to 1 by sys_sigreturn to skip sa.eax overwrite */
 };
 
 typedef void (*syscall_handler_fn_t)(struct syscall_args* regs);

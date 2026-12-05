@@ -3904,7 +3904,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_SIGRETURN: {
-            regs->eax = (uint64_t) sys_sigreturn(regs->raw);
+            int sret = sys_sigreturn(regs->raw);
+            if (sret == 0) {
+                regs->preserve_rax = 1;
+            } else {
+                regs->eax = (uint32_t) sret;
+            }
             break;
         }
 
@@ -5699,6 +5704,7 @@ void syscall_dispatch(struct registers* raw_regs) {
     sa.cs = raw_regs->cs;
     sa.rflags = raw_regs->rflags;
     sa.unimpl = 0;
+    sa.preserve_rax = 0;
 
     if (raw_regs->int_no == 128) {
         /* Legacy 32-bit int 0x80 register layout */
@@ -5802,11 +5808,14 @@ void syscall_dispatch(struct registers* raw_regs) {
         sa.eax = (uint32_t)-EPERM;
     }
 
-    /* In 64-bit, sign-extend 32-bit negative return values (-1 .. -4095) */
-    if ((int32_t)sa.eax < 0 && (int32_t)sa.eax >= -4095) {
-        raw_regs->rax = (int64_t)(int32_t)sa.eax;
-    } else {
-        raw_regs->rax = sa.eax;
+    /* In 64-bit, sign-extend 32-bit negative return values (-1 .. -4095)
+     * unless sys_sigreturn already restored the full 64-bit raw_regs->rax. */
+    if (!sa.preserve_rax) {
+        if ((int32_t)sa.eax < 0 && (int32_t)sa.eax >= -4095) {
+            raw_regs->rax = (int64_t)(int32_t)sa.eax;
+        } else {
+            raw_regs->rax = sa.eax;
+        }
     }
 
     /* Check deliverable signals & agent freeze state before returning to user mode */
