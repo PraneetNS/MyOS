@@ -28,6 +28,7 @@ Endpoints:
 
 import sys
 import os
+import shutil
 import time
 import json
 import ssl
@@ -316,13 +317,42 @@ def ensure_test_certificates():
 
     # 4. Expired Certificate (Valid in 2020, expired 2021)
     if not os.path.exists(expired_crt):
-        subprocess.run([
+        rc = subprocess.run([
             "openssl", "x509", "-req", "-in", server_csr,
             "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
             "-out", expired_crt,
             "-not_before", "20200101000000Z", "-not_after", "20210101000000Z",
             "-extfile", san_cnf, "-extensions", "v3_req"
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc != 0:
+            ca_dir = os.path.join(CERT_DIR, "tmp_ca")
+            shutil.rmtree(ca_dir, ignore_errors=True)
+            os.makedirs(os.path.join(ca_dir, "newcerts"), exist_ok=True)
+            with open(os.path.join(ca_dir, "index.txt"), "w") as f_idx:
+                pass
+            with open(os.path.join(ca_dir, "serial"), "w") as f_ser:
+                f_ser.write("1000\n")
+            ca_cnf = os.path.join(ca_dir, "ca.cnf")
+            with open(san_cnf, "r") as f_san:
+                san_txt = f_san.read()
+            with open(ca_cnf, "w") as f_ca:
+                f_ca.write(
+                    san_txt + "\n[ca]\ndefault_ca = CA_default\n[CA_default]\n"
+                    f"dir = {ca_dir}\n"
+                    f"database = {os.path.join(ca_dir, 'index.txt')}\n"
+                    f"new_certs_dir = {os.path.join(ca_dir, 'newcerts')}\n"
+                    f"serial = {os.path.join(ca_dir, 'serial')}\n"
+                    "default_md = sha256\npolicy = policy_any\ncopy_extensions = copy\n"
+                    "[policy_any]\ncommonName = optional\n"
+                )
+            subprocess.run([
+                "openssl", "ca", "-batch", "-notext", "-config", ca_cnf,
+                "-cert", ca_crt, "-keyfile", ca_key,
+                "-in", server_csr, "-out", expired_crt,
+                "-startdate", "20200101000000Z", "-enddate", "20210101000000Z",
+                "-extfile", san_cnf, "-extensions", "v3_req"
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shutil.rmtree(ca_dir, ignore_errors=True)
 
     # 5. Untrusted Certificate (Signed by rogue_ca)
     if not (os.path.exists(untrusted_crt) and os.path.exists(untrusted_key)):
