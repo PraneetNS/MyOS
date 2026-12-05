@@ -260,8 +260,8 @@ static inline int is_blacklisted_syscall(uint64_t nr, int is_sandboxed) {
     if (nr == 61 || nr == 128 || nr == 130 || nr == 230 || nr == 288 || nr == 293) return 1;
     /* Daemons & special control */
     if (nr == 1004 || nr == 1005 || nr == 1009 || nr == 1013 || nr == 1014 || nr == 1017 || nr == 1099) return 1;
-    /* When unconfined, don't self-attach/mutate other system agents (sandboxed Phase 2 still tests these!) */
-    if (!is_sandboxed && (nr == 1002 || nr == 1003 || nr == 1006 || nr == 1011 || nr == 1015)) return 1;
+    /* When unconfined, don't self-attach/mutate other system agents or invoke selftest triggers (sandboxed Phase 2 still tests these!) */
+    if (!is_sandboxed && (nr == 1002 || nr == 1003 || nr == 1006 || nr == 1011 || nr == 1015 || nr == 1018)) return 1;
     return 0;
 }
 
