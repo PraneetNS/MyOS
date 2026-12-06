@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 IMAGE_FINAL="disk.img"
 IMAGE="/tmp/myos_disk_build_$$.img"
 trap 'rm -f "$IMAGE"' EXIT
-DISK_SIZE_MB="${DISK_SIZE_MB:-128}"
+DISK_SIZE_MB="${DISK_SIZE_MB:-256}"
 echo "Creating ${DISK_SIZE_MB}MB disk image..."
 rm -f "$IMAGE" "$IMAGE_FINAL"
 dd if=/dev/zero of="$IMAGE" bs=1M count="$DISK_SIZE_MB" status=none

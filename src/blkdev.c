@@ -1,5 +1,6 @@
 #include "blkdev.h"
 #include "virtio_blk.h"
+#include "fat16.h"
 #include "ata.h"
 #include "kheap.h"
 #include "kmutex.h"
@@ -154,7 +155,8 @@ int blkdev_run_malformed_fuzz(void) {
 
 int blkdev_bench_seq_mb(uint32_t megabytes, int use_ata, uint64_t* out_read_ms, uint64_t* out_write_ms) {
     if (megabytes == 0 || megabytes > 120) return -EINVAL;
-    const uint64_t base_lba = 262144ULL; /* Starts at 128MB (beyond FAT16 partition) */
+    uint64_t fat_secs = (uint64_t)fat16_total_sectors();
+    const uint64_t base_lba = (fat_secs > 262144ULL) ? fat_secs : 262144ULL; /* Beyond FAT16 volume */
     uint64_t total_sectors = (uint64_t)megabytes * 2048ULL;
     blkdev_ops_t* ops = use_ata ? &s_ata_ops : &s_active_ops;
     if (ops->capacity_sectors < base_lba + total_sectors) {

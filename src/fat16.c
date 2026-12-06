@@ -1608,6 +1608,10 @@ int fat16_init(void) {
     return 0;
 }
 
+uint32_t fat16_total_sectors(void) {
+    return bpb.total_sectors_16 ? bpb.total_sectors_16 : bpb.total_sectors_32;
+}
+
 vnode_t* fat16_get_root(void) {
     return &fat16_root_vnode;
 }
