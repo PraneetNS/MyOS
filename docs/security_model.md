@@ -202,6 +202,10 @@ At agent creation (`agentctl` / `SYS_AGENT_CREATE`), humans assign one of 5 narr
 
 - **Instrumentation**: Optional compile-time `MYOS_STRESS=1` flag (`src/stress.c`, off in default builds) injects PRNG-seeded preemptions at syscall entry/exit, mutex unlock, and wait/wake boundaries, randomizes PIT timeslices, asserts `MIGHT_SLEEP()` is never called in ISR or IRQ-disabled critical sections, tracks `kmutex` lock acquisition order pairs (`lockdep`-lite), and detects spurious sleeps with condition already true (`slept_cond_true`).
 - **20-Seed Campaign Results (`tools/run_stress_seeds.sh`)**: **20/20 seeds (`1001..1020`) PASSED** across Sessions 3, 10B, 16–21, 24, 25 and 2,000-iter `sysfuzz`, with **`lockdep_inversions: 0`** and **`slept_cond_true: 0`** on every seed.
+- **Nightly Fresh-Seed Runs & One-Command Local Reproducer**: Nightly CI generates fresh cryptographic random seeds each run via `--random` (`./tools/run_stress_seeds.sh 5 stresslogs/nightly_stress.log --random`) and logs both `seeds_used.txt` and `sysfuzz_seed.txt` inside the `nightly-stress-seeds-and-logs` workflow artifact. Any failing seed can be reproduced locally in one command:
+  ```bash
+  ./tools/run_stress_seeds.sh --repro <SEED>
+  ```
 - **Races Uncovered & Fixed**: Pipe close/free UAF (`src/pipe.c`), `tmpfs` refcount race (`src/tmpfs.c`), COW/demand-page/PMM frame refcount races + `SYS_TEST_HARDENING` validation (`src/pmm.c`, `src/vmm.c`, `src/paging.c`), atomic `PROC_EMBRYO` process slot allocation (`src/process.c`), `futex` bucket/bad-timeout handling (`src/futex.c`), non-reentrant static `agent_create` caps buffer & `fd_get_ref` `ioctl` (`src/syscall.c`), TCP `tcp_send`/`tcp_recv`/`tcp_rx` lost wakeups & ring-count IRQ race (`src/net/tcp.c`), `KILLED` agent resumption guard (`src/agent.c`), and IRQ-safe `serial_printf`/`ksnprintf` (`src/serial.c`).
 
 

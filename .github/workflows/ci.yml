@@ -280,10 +280,32 @@ jobs:
         run: |
           ./tools/canary_bugs.sh
 
-      - name: Nightly High-Volume Syscall Fuzzing (100,000 calls)
+      - name: Nightly High-Volume Syscall Fuzzing (100,000 calls, Fresh Seed)
         timeout-minutes: 30
         run: |
-          python3 tools/test_sysfuzz.py --iterations 100000 --seed 0x1337c0de --timeout 1500
+          mkdir -p stresslogs
+          FUZZ_SEED=$(python3 -c 'import secrets; print(hex(secrets.randbelow(0xfffffffe) + 1))')
+          echo "NIGHTLY_SYSFUZZ_SEED=$FUZZ_SEED" | tee stresslogs/sysfuzz_seed.txt
+          echo "Reproduce locally: python3 tools/test_sysfuzz.py --iterations 100000 --seed $FUZZ_SEED"
+          python3 tools/test_sysfuzz.py --iterations 100000 --seed "$FUZZ_SEED" --timeout 1500 | tee stresslogs/sysfuzz_nightly.log
+
+      - name: Nightly MYOS_STRESS=1 Race Campaign (Fresh Seeds)
+        timeout-minutes: 30
+        run: |
+          mkdir -p stresslogs
+          export MYOS_PREFIX=/opt/myos-cross
+          export PATH=/opt/myos-cross/bin:$PATH
+          make clean
+          make MYOS_STRESS=1 -j"$(nproc)"
+          ./tools/run_stress_seeds.sh 5 stresslogs/nightly_stress.log --random
+
+      - name: Upload Nightly Stress Seeds & Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-stress-seeds-and-logs
+          path: |
+            stresslogs/
 
       - name: Upload Artifacts on Failure
         if: failure()
