@@ -924,6 +924,7 @@ launch_unit() {
     local ulog="$WORKDIR/unit_${u}.log"
     (
         set -euo pipefail
+        trap 'rm -f "$WORKDIR/disk_s${u}.img" "$WORKDIR/disk_${u}.img"' EXIT
         "run_session_${u}"
     ) > "$ulog" 2>&1 &
     local pid=$!
