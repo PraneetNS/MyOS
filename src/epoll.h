@@ -127,8 +127,9 @@ short signalfd_poll_of(open_file_t* of, short events, void** chan_out);
 void signalfd_destroy_of(open_file_t* of);
 void signalfd_notify_signal(struct process* proc);
 
-/* Flock operations */
+/* Flock and POSIX fcntl record-lock operations */
 int flock_op(open_file_t* of, int operation);
+int fcntl_flock_op(open_file_t* of, int cmd, struct linux_flock* fl);
 void flock_release_file(open_file_t* of);
 
 /* Leak & diagnostics counters */

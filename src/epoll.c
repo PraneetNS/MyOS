@@ -73,6 +73,17 @@ typedef struct flock_entry {
     struct flock_entry* next;
 } flock_entry_t;
 
+typedef struct posix_lock_entry {
+    vnode_t* vn;
+    open_file_t* of;
+    int owner_pid;
+    int is_ofd;
+    int is_exclusive;
+    uint64_t start;
+    uint64_t end; /* inclusive; UINT64_MAX = to EOF */
+    struct posix_lock_entry* next;
+} posix_lock_entry_t;
+
 /* Global registries and locks */
 static kmutex_t s_epoll_lock;
 static epoll_inst_t* s_epoll_list = NULL;
@@ -89,6 +100,7 @@ static int s_active_signalfds = 0;
 
 static kmutex_t s_flock_lock;
 static flock_entry_t* s_flock_list = NULL;
+static posix_lock_entry_t* s_posix_locks = NULL;
 static int s_flock_wait = 0;
 static int s_active_flocks = 0;
 
@@ -99,6 +111,7 @@ void epoll_subsystem_init(void) {
     s_epoll_list = NULL;
     s_timerfd_list = NULL;
     s_flock_list = NULL;
+    s_posix_locks = NULL;
     s_active_epoll_instances = 0;
     s_active_epoll_items = 0;
     s_active_eventfds = 0;
@@ -678,9 +691,146 @@ void flock_release_file(open_file_t* of) {
         }
         pp = &(*pp)->next;
     }
+    posix_lock_entry_t** pp2 = &s_posix_locks;
+    while (*pp2) {
+        if ((*pp2)->of == of) {
+            posix_lock_entry_t* dead2 = *pp2;
+            *pp2 = dead2->next;
+            kfree(dead2);
+            released = 1;
+            continue;
+        }
+        pp2 = &(*pp2)->next;
+    }
     kmutex_unlock(&s_flock_lock);
     if (released) {
         scheduler_wake_channel(&s_flock_wait);
+    }
+}
+
+static void posix_lock_carve_locked(vnode_t* vn, open_file_t* of, int pid, int is_ofd, uint64_t rstart, uint64_t rend) {
+    posix_lock_entry_t** pp = &s_posix_locks;
+    while (*pp) {
+        posix_lock_entry_t* e = *pp;
+        int same_owner = is_ofd ? (e->is_ofd && e->of == of) : (!e->is_ofd && e->owner_pid == pid);
+        if (e->vn == vn && same_owner && e->start <= rend && rstart <= e->end) {
+            if (e->start >= rstart && e->end <= rend) {
+                *pp = e->next;
+                kfree(e);
+                continue;
+            }
+            if (e->start < rstart && e->end > rend) {
+                posix_lock_entry_t* tail = (posix_lock_entry_t*) kmalloc(sizeof(posix_lock_entry_t));
+                if (tail) {
+                    *tail = *e;
+                    tail->start = rend + 1;
+                    tail->next = e->next;
+                    e->next = tail;
+                }
+                e->end = rstart - 1;
+            } else if (e->start < rstart) {
+                e->end = rstart - 1;
+            } else {
+                e->start = rend + 1;
+            }
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+int fcntl_flock_op(open_file_t* of, int cmd, struct linux_flock* fl) {
+    if (!of || of->type != OPEN_FILE_VNODE || !of->vnode || !fl) return -EINVAL;
+    int is_ofd = (cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW);
+    int is_get = (cmd == F_GETLK || cmd == F_OFD_GETLK);
+    int is_wait = (cmd == F_SETLKW || cmd == F_OFD_SETLKW);
+    if (!is_get && !is_wait && cmd != F_SETLK && cmd != F_OFD_SETLK) return -EINVAL;
+
+    if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK && fl->l_type != F_UNLCK) return -EINVAL;
+    if (is_get && fl->l_type == F_UNLCK) return -EINVAL;
+
+    int64_t base = 0;
+    if (fl->l_whence == SEEK_SET) base = 0;
+    else if (fl->l_whence == SEEK_CUR) base = (int64_t)of->offset;
+    else if (fl->l_whence == SEEK_END) base = (int64_t)of->vnode->size;
+    else return -EINVAL;
+
+    int64_t start_s = base + fl->l_start;
+    if (start_s < 0) return -EINVAL;
+
+    uint64_t rstart = (uint64_t)start_s;
+    uint64_t rend;
+    if (fl->l_len == 0) {
+        rend = 0xFFFFFFFFFFFFFFFFULL;
+    } else if (fl->l_len > 0) {
+        rend = rstart + (uint64_t)fl->l_len - 1ULL;
+    } else {
+        int64_t s2 = start_s + fl->l_len;
+        if (s2 < 0) return -EINVAL;
+        rstart = (uint64_t)s2;
+        rend = (uint64_t)start_s - 1ULL;
+    }
+
+    process_t* me = scheduler_current();
+    int pid = me ? me->pid : 0;
+    vnode_t* vn = of->vnode;
+
+    if (fl->l_type == F_UNLCK) {
+        kmutex_lock(&s_flock_lock);
+        posix_lock_carve_locked(vn, of, pid, is_ofd, rstart, rend);
+        kmutex_unlock(&s_flock_lock);
+        scheduler_wake_channel(&s_flock_wait);
+        return 0;
+    }
+
+    int want_ex = (fl->l_type == F_WRLCK);
+    for (;;) {
+        kmutex_lock(&s_flock_lock);
+        posix_lock_entry_t* blocker = NULL;
+        for (posix_lock_entry_t* e = s_posix_locks; e; e = e->next) {
+            if (e->vn != vn) continue;
+            int same_owner = is_ofd ? (e->is_ofd && e->of == of) : (!e->is_ofd && e->owner_pid == pid);
+            if (same_owner) continue;
+            if ((want_ex || e->is_exclusive) && e->start <= rend && rstart <= e->end) {
+                blocker = e;
+                break;
+            }
+        }
+        if (is_get) {
+            if (blocker) {
+                fl->l_type = blocker->is_exclusive ? F_WRLCK : F_RDLCK;
+                fl->l_whence = SEEK_SET;
+                fl->l_start = (int64_t)blocker->start;
+                fl->l_len = (blocker->end == 0xFFFFFFFFFFFFFFFFULL) ? 0 : (int64_t)(blocker->end - blocker->start + 1ULL);
+                fl->l_pid = blocker->is_ofd ? -1 : blocker->owner_pid;
+            } else {
+                fl->l_type = F_UNLCK;
+            }
+            kmutex_unlock(&s_flock_lock);
+            return 0;
+        }
+        if (!blocker) {
+            posix_lock_carve_locked(vn, of, pid, is_ofd, rstart, rend);
+            posix_lock_entry_t* ne = (posix_lock_entry_t*) kmalloc(sizeof(posix_lock_entry_t));
+            if (!ne) {
+                kmutex_unlock(&s_flock_lock);
+                return -ENOMEM;
+            }
+            ne->vn = vn;
+            ne->of = of;
+            ne->owner_pid = pid;
+            ne->is_ofd = is_ofd;
+            ne->is_exclusive = want_ex;
+            ne->start = rstart;
+            ne->end = rend;
+            ne->next = s_posix_locks;
+            s_posix_locks = ne;
+            kmutex_unlock(&s_flock_lock);
+            return 0;
+        }
+        kmutex_unlock(&s_flock_lock);
+        if (!is_wait) return -EAGAIN;
+        if (me && signal_has_deliverable(me)) return -EINTR;
+        scheduler_wait_channel(&s_flock_wait);
     }
 }
 

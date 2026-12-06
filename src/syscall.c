@@ -2608,6 +2608,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
             } else if (cmd == F_SETFL) {
                 int allowed = O_APPEND | O_NONBLOCK | O_NONBLOCK_LINUX;
                 me->fds[fd]->flags = (me->fds[fd]->flags & ~allowed) | (arg & allowed);
+                if (me->fds[fd]->type == OPEN_FILE_SOCKET && me->fds[fd]->sock) {
+                    socket_t* so = (socket_t*)me->fds[fd]->sock;
+                    if (arg & (O_NONBLOCK | O_NONBLOCK_LINUX)) {
+                        so->flags |= SOCK_NONBLOCK;
+                    } else {
+                        so->flags &= ~(SOCK_NONBLOCK | O_NONBLOCK_LINUX);
+                    }
+                }
                 regs->eax = 0;
             } else if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
                 if (arg < 0 || (uint32_t)arg >= proc_rlim_nofile(me)) {
@@ -2623,6 +2631,26 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     open_file_ref(me->fds[new_fd]);
                     regs->eax = (uint32_t) new_fd;
                 }
+            } else if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW ||
+                       cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW) {
+                void* ufl = (void*) regs->edx;
+                if (validate_user_buffer(ufl, sizeof(struct linux_flock), 1) != 0) {
+                    regs->eax = (uint32_t) -EFAULT;
+                    break;
+                }
+                struct linux_flock kfl;
+                if (copy_from_user(&kfl, ufl, sizeof(kfl)) != 0) {
+                    regs->eax = (uint32_t) -EFAULT;
+                    break;
+                }
+                int r = fcntl_flock_op(me->fds[fd], cmd, &kfl);
+                if (r == 0 && (cmd == F_GETLK || cmd == F_OFD_GETLK)) {
+                    if (copy_to_user(ufl, &kfl, sizeof(kfl)) != 0) {
+                        regs->eax = (uint32_t) -EFAULT;
+                        break;
+                    }
+                }
+                regs->eax = (uint32_t) r;
             } else {
                 regs->eax = (uint32_t) -EINVAL;
             }
@@ -3728,6 +3756,25 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EBADF;
                 break;
             }
+            if (req == 0x5451 /* FIOCLEX */ || req == 0x5450 /* FIONCLEX */) {
+                me->fd_flags[fd] = (req == 0x5451) ? FD_CLOEXEC : 0;
+                open_file_unref(of);
+                regs->eax = 0;
+                break;
+            }
+            if (req == 0x5421 /* FIONBIO */) {
+                int val = 0;
+                if (!argp || copy_from_user(&val, argp, sizeof(int)) != 0) {
+                    open_file_unref(of);
+                    regs->eax = (uint32_t) -EFAULT;
+                    break;
+                }
+                if (val) of->flags |= O_NONBLOCK;
+                else of->flags &= ~(O_NONBLOCK | O_NONBLOCK_LINUX);
+                open_file_unref(of);
+                regs->eax = 0;
+                break;
+            }
             int ret;
             if (of->vnode && of->vnode->ops && of->vnode->ops->ioctl) {
                 ret = of->vnode->ops->ioctl(of->vnode, req, argp);
@@ -4317,7 +4364,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             int of_flags = O_RDWR;
-            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) of_flags |= O_NONBLOCK;
+            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) {
+                of_flags |= O_NONBLOCK;
+                s->flags |= SOCK_NONBLOCK;
+            }
             open_file_t* of = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             if (!of) {
                 socket_unref(s);
@@ -4474,7 +4524,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             int of_flags = O_RDWR;
-            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) of_flags |= O_NONBLOCK;
+            if (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) {
+                of_flags |= O_NONBLOCK;
+                new_sock->flags |= SOCK_NONBLOCK;
+            }
             open_file_t* new_of = open_file_alloc(OPEN_FILE_SOCKET, NULL, of_flags);
             if (!new_of) {
                 socket_unref(new_sock);

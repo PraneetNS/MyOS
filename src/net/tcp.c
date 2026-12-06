@@ -235,7 +235,8 @@ static int tcp_accept(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen, 
         return -EINVAL;
     }
 
-    int nonblock = (flags & SOCK_NONBLOCK) || (sock->flags & SOCK_NONBLOCK);
+    int nonblock = (flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) ||
+                   (sock->flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX));
 
     for (;;) {
         uint64_t f = irq_save();
@@ -336,6 +337,24 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
 
     /* Send SYN */
     int sret = tcp_send_segment(sock, TCP_SYN, syn_seq, 0, NULL, 0);
+
+    process_t* caller = scheduler_current();
+    int is_nb = (sock->flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) ||
+                (caller && (caller->current_op_flags & (O_NONBLOCK | O_NONBLOCK_LINUX)));
+    if (is_nb) {
+        cf = irq_save();
+        int cur_state = (sock->inet_data == tcb) ? tcb->state : TCP_STATE_CLOSED;
+        irq_restore(cf);
+        if (cur_state == TCP_STATE_ESTABLISHED) {
+            sock->state = SS_CONNECTED;
+            kmutex_unlock(&sock->lock);
+            return 0;
+        }
+        if (cur_state == TCP_STATE_SYN_SENT) {
+            kmutex_unlock(&sock->lock);
+            return -EINPROGRESS;
+        }
+    }
 
     /* Wait for 3-way handshake completion */
     uint32_t start_time = timer_get_ticks();
@@ -523,7 +542,10 @@ static int tcp_recv(socket_t* sock, void* buf, uint32_t len, int flags) {
         return -ENOTCONN;
     }
 
-    int nonblock = (flags & MSG_DONTWAIT) || (sock->flags & SOCK_NONBLOCK);
+    process_t* caller = scheduler_current();
+    int nonblock = (flags & MSG_DONTWAIT) ||
+                   (sock->flags & (SOCK_NONBLOCK | O_NONBLOCK_LINUX)) ||
+                   (caller && (caller->current_op_flags & (O_NONBLOCK | O_NONBLOCK_LINUX)));
     uint32_t start_time = timer_get_ticks();
     uint32_t timeout_ticks = sock->rcvtimeo_ms ? (sock->rcvtimeo_ms / 10 + 1) : 0;
 
@@ -666,6 +688,8 @@ static short tcp_poll(socket_t* sock, short events, void** chan_out) {
     if ((events & 4) /* POLLOUT */) {
         if (tcb && tcb->state == TCP_STATE_ESTABLISHED) {
             revents |= 4;
+        } else if (tcb && tcb->state == TCP_STATE_SYN_SENT && chan_out && !*chan_out) {
+            *chan_out = &tcb->connect_wait;
         }
     }
     kmutex_unlock(&sock->lock);
@@ -745,11 +769,17 @@ static int tcp_setsockopt(socket_t* sock, int level, int optname, const void* op
             sock->reuseaddr = *(const int*)optval;
             return 0;
         }
+        if ((optname == 9 /* SO_KEEPALIVE */ || optname == 7 /* SO_SNDBUF */ ||
+             optname == 8 /* SO_RCVBUF */ || optname == 30 /* SO_LINGER? no 13 */ || optname == 15 /* SO_REUSEPORT */)) {
+            return 0;
+        }
         if (optname == SO_RCVTIMEO && optlen >= sizeof(struct timeval)) {
             const struct timeval* tv = (const struct timeval*) optval;
             sock->rcvtimeo_ms = (uint32_t)(tv->tv_sec * 1000 + tv->tv_usec / 1000);
             return 0;
         }
+    } else if (level == 6 /* SOL_TCP / IPPROTO_TCP */) {
+        return 0;
     }
     return -ENOPROTOOPT;
 }
@@ -759,6 +789,27 @@ static int tcp_getsockopt(socket_t* sock, int level, int optname, void* optval, 
     if (level == SOL_SOCKET) {
         if (optname == SO_REUSEADDR && *optlen >= sizeof(int)) {
             *(int*)optval = sock->reuseaddr;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        if (optname == SO_TYPE && *optlen >= sizeof(int)) {
+            *(int*)optval = SOCK_STREAM;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        if (optname == SO_ERROR && *optlen >= sizeof(int)) {
+            tcp_cb_t* tcb = (tcp_cb_t*) sock->inet_data;
+            int err = 0;
+            if (tcb && tcb->connect_status < 0) {
+                err = -tcb->connect_status;
+                tcb->connect_status = 0;
+            }
+            *(int*)optval = err;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        if ((optname == 7 /* SO_SNDBUF */ || optname == 8 /* SO_RCVBUF */) && *optlen >= sizeof(int)) {
+            *(int*)optval = 65536;
             *optlen = sizeof(int);
             return 0;
         }
@@ -973,6 +1024,7 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             tcp_send_segment(sock, TCP_ACK, send_seq, send_ack, NULL, 0);
             if (!is_isr) rx_irq_f = irq_save();
             scheduler_wake_channel(&tcb->connect_wait);
+            scheduler_wake_channel(&sock->rx_ring.write_wait);
         }
         irq_restore(rx_irq_f);
         if (!is_isr) kmutex_unlock(&sock->lock);

@@ -668,9 +668,8 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     if ((clone_flags & CLONE_THREAD) && !(clone_flags & CLONE_VM)) {
         return -EINVAL;
     }
-    if ((clone_flags & CLONE_VM) && !(clone_flags & CLONE_THREAD)) {
-        return -EINVAL;
-    }
+    /* Note: CLONE_VM without CLONE_THREAD (e.g. musl posix_spawn / vfork) is permitted
+     * and given a safe COW address-space clone with child_stack preserved. */
 
     if (parent->agent_id > 0) {
         if (clone_flags & CLONE_THREAD) {
@@ -745,7 +744,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         p->sid = tg->sid;
         p->agent_id = tg->agent_id;
 
-        if (clone_flags & CLONE_VM) {
+        if (clone_flags & CLONE_THREAD) {
             p->as = parent->as;
             tg->as = parent->as;
             p->vma_list = parent->vma_list;
@@ -815,6 +814,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     p->fs_base = (clone_flags & CLONE_SETTLS) ? newtls : parent->fs_base;
     p->gs_base = parent->gs_base;
     p->clear_child_tid = (clone_flags & CLONE_CHILD_CLEARTID) ? ctid : NULL;
+    p->fault_addr = 0;
     p->robust_list_head = NULL;
     memset(&p->sigaltstack, 0, sizeof(p->sigaltstack));
 
