@@ -550,20 +550,20 @@ int uname(struct utsname *buf) {
         errno = EFAULT;
         return -1;
     }
-    strncpy(buf->sysname, "MyOS", sizeof(buf->sysname) - 1);
-    strncpy(buf->nodename, "myos", sizeof(buf->nodename) - 1);
-    strncpy(buf->release, "1.0.0", sizeof(buf->release) - 1);
-    strncpy(buf->version, "Stage 17", sizeof(buf->version) - 1);
-#if defined(__x86_64__)
-    strncpy(buf->machine, "x86_64", sizeof(buf->machine) - 1);
-#else
-    strncpy(buf->machine, "i686", sizeof(buf->machine) - 1);
-#endif
-    buf->sysname[sizeof(buf->sysname) - 1] = '\0';
-    buf->nodename[sizeof(buf->nodename) - 1] = '\0';
-    buf->release[sizeof(buf->release) - 1] = '\0';
-    buf->version[sizeof(buf->version) - 1] = '\0';
-    buf->machine[sizeof(buf->machine) - 1] = '\0';
+    struct {
+        char sysname[65];
+        char nodename[65];
+        char release[65];
+        char version[65];
+        char machine[65];
+        char domainname[65];
+    } tmp;
+    int ret = __syscall1(SYS_UNAME, (long)&tmp);
+    if (ret < 0) {
+        errno = -ret;
+        return -1;
+    }
+    memcpy(buf, &tmp, sizeof(*buf));
     return 0;
 }
 

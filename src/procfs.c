@@ -227,11 +227,14 @@ static int proc_uptime_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 }
 
 /* /proc/version */
+#ifndef MYOS_COMPILER_NAME
+#define MYOS_COMPILER_NAME "x86_64-elf-gcc"
+#endif
 static int proc_version_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     char text[160];
     int len = ksnprintf(text, sizeof(text),
-        "MyOS version 6.1.0-myos (gcc " __VERSION__ ") #1 UP PREEMPT " __DATE__ " " __TIME__ " x86_64 (Linux-compat ABI)\n");
+        "MyOS version 6.1.0-myos (" MYOS_COMPILER_NAME " " __VERSION__ ") #1 UP PREEMPT " __DATE__ " " __TIME__ " x86_64 (Linux-compat ABI)\n");
     return procfs_read_helper(text, len, offset, buf, count);
 }
 

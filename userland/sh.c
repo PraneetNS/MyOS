@@ -942,8 +942,21 @@ static int run_builtin(const command_t* cmd, int* last_status) {
     }
 
     if (strcmp(cmd->argv[0], "version") == 0) {
-        const char* vmsg = "MyOS 1.0.0 (i386-elf, gcc 11.4.0, newlib)\n";
-        write(1, vmsg, strlen(vmsg));
+        char vbuf[256];
+        int vfd = open("/proc/version", O_RDONLY);
+        int printed = 0;
+        if (vfd >= 0) {
+            int n = read(vfd, vbuf, sizeof(vbuf) - 1);
+            close(vfd);
+            if (n > 0) {
+                write(1, vbuf, (size_t)n);
+                printed = 1;
+            }
+        }
+        if (!printed) {
+            const char* vmsg = "MyOS 6.1.0-myos x86_64\n";
+            write(1, vmsg, strlen(vmsg));
+        }
         *last_status = 0;
         return 1;
     }

@@ -1,12 +1,21 @@
 PREFIX  ?= $(if $(MYOS_PREFIX),$(MYOS_PREFIX),$(if $(wildcard /root/opt/myos-cross/bin/x86_64-elf-gcc),/root/opt/myos-cross,$(if $(wildcard /opt/myos-cross/bin/x86_64-elf-gcc),/opt/myos-cross,$(HOME)/opt/myos-cross)))
-CC      ?= $(PREFIX)/bin/x86_64-elf-gcc
-AS      ?= $(PREFIX)/bin/x86_64-elf-as
-LD      ?= $(PREFIX)/bin/x86_64-elf-ld
+ifeq ($(origin CC),default)
+CC := $(PREFIX)/bin/x86_64-elf-gcc
+endif
+ifeq ($(origin AS),default)
+AS := $(PREFIX)/bin/x86_64-elf-as
+endif
+ifeq ($(origin LD),default)
+LD := $(PREFIX)/bin/x86_64-elf-ld
+endif
+
+MYOS_COMPILER_NAME ?= $(notdir $(CC))
 
 CFLAGS  = -m64 -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
           -mno-sse -mno-mmx -fno-pie -fno-pic -fno-stack-protector \
           -fno-strict-aliasing -O2 -Wall -Wextra -nostdlib -MMD -MP \
-          -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DMYOS_TESTING=1 -Iinclude -Isrc -Isrc/net $(EXTRA_CFLAGS)
+          -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DMYOS_TESTING=1 \
+          -DMYOS_COMPILER_NAME='"$(MYOS_COMPILER_NAME)"' -Iinclude -Isrc -Isrc/net $(EXTRA_CFLAGS)
 
 ifneq ($(MYOS_MUTATE),)
     CFLAGS += -DMYOS_MUTATE_$(MYOS_MUTATE)=1

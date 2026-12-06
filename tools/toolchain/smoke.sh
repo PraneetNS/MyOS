@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PREFIX="${MYOS_PREFIX:-$HOME/opt/myos-cross}"
 TARGET="i686-elf"
 
-echo "=== Stage 17 Toolchain Smoke Tests ==="
+echo "=== MyOS Cross-Toolchain Smoke Tests ==="
 
 # 1. Verify compiler and linker versions
 echo "[1/4] Checking toolchain binary versions..."
