@@ -6,6 +6,7 @@
 #include "rtc.h"
 #include "paging.h"
 #include "vmm.h"
+#include "vma.h"
 #include "serial.h"
 #include "uaccess.h"
 #include "stress.h"
@@ -71,16 +72,24 @@ static void free_waiter(futex_waiter_t* w) {
     }
 }
 
-int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
+static inline uint64_t futex_resolve_shared_phys(process_t* cur, int op, uint32_t* uaddr) {
+    if (!cur || (op & FUTEX_PRIVATE_FLAG)) return 0;
+    vma_t* v = vma_find(cur, (uint64_t)(uintptr_t)uaddr);
+    if (!v || !(v->flags & VMA_FLAG_SHARED)) return 0;
+    return vmm_virt_to_phys(&cur->as, (uint64_t)(uintptr_t)uaddr);
+}
+
+static int futex_wake_op(uint32_t* uaddr, int op, int count, uint32_t bitset) {
     if (!uaddr || count <= 0) return 0;
 #ifdef MYOS_CANARY_FUTEX_LOST
+    (void)op;
     (void)bitset;
     return 0; /* Deliberate canary bug: lost futex wakeup */
 #endif
     process_t* cur = scheduler_current();
     if (!cur) return 0;
     uint64_t as_pml4 = (uint64_t)(uintptr_t)cur->as.pml4;
-    uint64_t phys_addr = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
+    uint64_t phys_addr = futex_resolve_shared_phys(cur, op, uaddr);
 
     uint64_t wf = irq_save();
     uint32_t h = futex_hash(uaddr, as_pml4, phys_addr);
@@ -112,6 +121,10 @@ int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
     irq_restore(wf);
 
     return woken_count;
+}
+
+int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
+    return futex_wake_op(uaddr, 0, count, bitset);
 }
 
 int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* timeout, uint32_t* uaddr2, uint32_t val3) {
@@ -185,7 +198,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             return -ENOMEM;
         }
 
-        uint64_t phys_addr = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
+        uint64_t phys_addr = futex_resolve_shared_phys(cur, op, uaddr);
         w->task = cur;
         w->uaddr = uaddr;
         w->as_pml4 = as_pml4;
@@ -212,6 +225,13 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             if (cur->sig_pending & ~cur->sig_blocked) {
                 break;
             }
+            uint64_t rf = irq_save();
+            if (!w->woken) {
+                cur->state = PROC_WAITING;
+                cur->wait_channel = uaddr;
+            }
+            irq_restore(rf);
+            if (w->woken) break;
             STRESS_CHECK_SLEEP_COND(w->woken != 0, "futex_wait");
             scheduler_yield();
         }
@@ -251,7 +271,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
     if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
         uint32_t bitset = (cmd == FUTEX_WAKE_BITSET) ? val3 : FUTEX_BITSET_MATCH_ANY;
         if (bitset == 0) return -EINVAL;
-        return futex_wake(uaddr, (int)val, bitset);
+        return futex_wake_op(uaddr, op, (int)val, bitset);
     }
 
     if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
@@ -270,15 +290,15 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             }
         }
 
-        int woken = futex_wake(uaddr, (int)val, FUTEX_BITSET_MATCH_ANY);
+        int woken = futex_wake_op(uaddr, op, (int)val, FUTEX_BITSET_MATCH_ANY);
 
         /* Requeue remaining up to (uint32_t)(uintptr_t)timeout */
         uint32_t max_requeue = (uint32_t)(uintptr_t)timeout;
         uint32_t requeued = 0;
 
         uint64_t rf = irq_save();
-        uint64_t phys1 = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr);
-        uint64_t phys2 = vmm_virt_to_phys(&cur->as, (uint64_t)uaddr2);
+        uint64_t phys1 = futex_resolve_shared_phys(cur, op, uaddr);
+        uint64_t phys2 = futex_resolve_shared_phys(cur, op, uaddr2);
         uint32_t h1 = futex_hash(uaddr, as_pml4, phys1);
         uint32_t h2 = futex_hash(uaddr2, as_pml4, phys2);
 
