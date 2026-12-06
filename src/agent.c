@@ -743,6 +743,10 @@ void agent_proc_exited(int agent_id) {
 
 int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const char* op_name) {
     if (!p || p->agent_id <= 0) return 0; /* Unconfined non-agent process */
+#ifdef MYOS_CANARY_CAP_ALLOW
+    (void)cap_bit; (void)path; (void)op_name;
+    return 0; /* Deliberate canary bug: bypass capability enforcement */
+#endif
 
     agent_t* ag = agent_get_by_id(p->agent_id);
     if (!ag || ag->state != AGENT_STATE_RUNNING) {

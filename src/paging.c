@@ -88,6 +88,10 @@ static void page_fault_handler(struct registers* regs) {
                         if (rc <= 1) {
                             pt[pt_idx] = old_frame | flags | nx;
                         } else {
+#ifdef MYOS_CANARY_COW_NOCOPY
+                            /* Deliberate canary bug: grant write access without copying COW frame */
+                            pt[pt_idx] = old_frame | flags | nx;
+#else
                             uint64_t new_frame = pmm_alloc_frame();
                             if (!new_frame) {
                                 irq_restore(cow_flags);
@@ -100,6 +104,7 @@ static void page_fault_handler(struct registers* regs) {
 
                             pmm_unref(old_frame);
                             pt[pt_idx] = new_frame | flags | nx;
+#endif
                         }
 
                         invlpg_page(faulting_addr & ~0xFFFULL);

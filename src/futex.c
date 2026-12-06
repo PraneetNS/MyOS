@@ -73,6 +73,10 @@ static void free_waiter(futex_waiter_t* w) {
 
 int futex_wake(uint32_t* uaddr, int count, uint32_t bitset) {
     if (!uaddr || count <= 0) return 0;
+#ifdef MYOS_CANARY_FUTEX_LOST
+    (void)bitset;
+    return 0; /* Deliberate canary bug: lost futex wakeup */
+#endif
     process_t* cur = scheduler_current();
     if (!cur) return 0;
     uint64_t as_pml4 = (uint64_t)(uintptr_t)cur->as.pml4;

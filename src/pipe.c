@@ -119,6 +119,13 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
             continue;
         }
         while (written < count && p->count < PIPE_CAPACITY) {
+#ifdef MYOS_CANARY_PIPE_DROP
+            /* Deliberate canary bug: silently drop final byte on multi-byte writes */
+            if (count > 1 && written + 1 == count) {
+                written++;
+                break;
+            }
+#endif
             p->buffer[p->head] = src[written++];
             p->head = (p->head + 1) % PIPE_CAPACITY;
             p->count++;

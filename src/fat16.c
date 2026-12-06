@@ -1341,13 +1341,17 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
     new_e.wrt_date = cur_date;
     new_e.wrt_time = cur_time;
 
-    uint32_t new_sec, new_off;
+    uint32_t new_sec = old_sec, new_off = old_off;
+#ifndef MYOS_CANARY_FAT16_RENAME_NOFLUSH
     err = write_lfn_set(ndnode, new_name, new_83, &new_e, &new_sec, &new_off);
     if (err != 0) return err;
 
     if (!is_same_file) {
         delete_entry_and_lfn(odnode, old_idx, (int)old_lfn_slots);
     }
+#else
+    (void)new_e;
+#endif
 
     /* If directory was moved across directories, update its ".." pointer */
     if ((old_e.attr & FAT_ATTR_DIRECTORY) && odnode != ndnode) {

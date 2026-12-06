@@ -275,6 +275,11 @@ jobs:
         run: |
           ./tools/mutation_check.sh
 
+      - name: Nightly Deliberate Canary Bug Suite
+        timeout-minutes: 20
+        run: |
+          ./tools/canary_bugs.sh
+
       - name: Nightly High-Volume Syscall Fuzzing (100,000 calls)
         timeout-minutes: 30
         run: |
