@@ -304,7 +304,16 @@ static void page_fault_handler(struct registers* regs) {
     }
 
     if (from_usermode) {
-        if (proc) sig_send(proc, SIGSEGV);
+        if (proc) {
+            proc->fault_addr = faulting_addr;
+            if ((proc->sig_blocked & sigmask(SIGSEGV)) ||
+                proc->sig_actions[SIGSEGV].sa_handler == SIG_IGN) {
+                /* Fault while SIGSEGV blocked/ignored (e.g., fault inside handler) -> fatal force-kill */
+                proc->sig_actions[SIGSEGV].sa_handler = SIG_DFL;
+                proc->sig_blocked &= ~sigmask(SIGSEGV);
+            }
+            sig_send(proc, SIGSEGV);
+        }
         signal_handle_pending(regs);
         return;
     }

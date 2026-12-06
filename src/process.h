@@ -171,6 +171,7 @@ typedef struct process {
     uint64_t aslr_pie_offset;   /* ASLR random slide for ET_DYN / PIE base (18 bits) */
     uint64_t fs_base;           /* Thread-local storage (FS base MSR) */
     uint64_t gs_base;           /* User GS base MSR */
+    uint64_t fault_addr;        /* Last user fault CR2 for SIGSEGV si_addr */
     int*     clear_child_tid;   /* set_tid_address / exit_group child tid */
     void*    robust_list_head;  /* Robust futex list head */
 

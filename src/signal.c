@@ -229,6 +229,7 @@ void signal_handle_pending(struct registers* regs) {
     serial_printf("[signal] delivering signal %d to PID %d handler %p\n",
                   sig, me->pid, sa->sa_handler);
 
+    /* Align SysV stack frame: (sp + 8) is 16-byte aligned at handler entry */
     uint64_t sp = regs->rsp;
     if ((sa->sa_flags & SA_ONSTACK) && me->sigaltstack.ss_sp && !(me->sigaltstack.ss_flags & SS_DISABLE)) {
         uint64_t ss_start = (uint64_t) me->sigaltstack.ss_sp;
@@ -237,74 +238,94 @@ void signal_handle_pending(struct registers* regs) {
             sp = ss_end;
         }
     }
-    sp -= sizeof(struct sigframe);
-    sp &= ~15ULL; /* 16-byte align */
+    if (!(sa->sa_flags & SA_ONSTACK) && sp >= 0x00007fffffffffffULL) {
+        sp &= ~15ULL;
+    }
+    uint64_t info_base = (sp - (sizeof(struct sigframe) - sizeof(uint64_t))) & ~15ULL;
+    sp = info_base - sizeof(uint64_t);
 
-    struct sigframe frame __attribute__((aligned(16)));
-    memset(&frame, 0, sizeof(frame));
+    static struct sigframe frame __attribute__((aligned(16)));
+    /* Zero per-frame using stack local safely sized (~1000B) */
+    struct sigframe kframe;
+    memset(&kframe, 0, sizeof(kframe));
 
-    frame.sc.r15 = regs->r15;
-    frame.sc.r14 = regs->r14;
-    frame.sc.r13 = regs->r13;
-    frame.sc.r12 = regs->r12;
-    frame.sc.r11 = regs->r11;
-    frame.sc.r10 = regs->r10;
-    frame.sc.r9  = regs->r9;
-    frame.sc.r8  = regs->r8;
-    frame.sc.rbp = regs->rbp;
-    frame.sc.rsi = regs->rsi;
-    frame.sc.rdi = regs->rdi;
-    frame.sc.rdx = regs->rdx;
-    frame.sc.rcx = regs->rcx;
-    frame.sc.rbx = regs->rbx;
-    frame.sc.rax = regs->rax;
-    frame.sc.int_no = regs->int_no;
-    frame.sc.err_code = regs->err_code;
-    frame.sc.rip = regs->rip;
-    frame.sc.cs = regs->cs;
-    frame.sc.rflags = regs->rflags;
-    frame.sc.rsp = regs->rsp;
-    frame.sc.ss = regs->ss;
-    frame.sc.old_mask = me->has_saved_sigmask ? me->saved_sigmask : me->sig_blocked;
+    sigset_t old_mask = me->has_saved_sigmask ? me->saved_sigmask : me->sig_blocked;
     if (me->has_saved_sigmask) {
         me->sig_blocked = me->saved_sigmask;
         me->has_saved_sigmask = 0;
     }
-    frame.sc.fpstate = sp + (uint64_t) offsetof(struct sigframe, fpu_state);
+
+    kframe.info.si_signo = sig;
+    kframe.info.si_errno = 0;
+    kframe.info.si_code = (sig == SIGSEGV || sig == SIGBUS) ? 1 /* SEGV_MAPERR */ : 0;
+    kframe.info.si_addr = (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL) ? me->fault_addr : 0;
+
+    kframe.uc.uc_flags = 0;
+    kframe.uc.uc_link = 0;
+    kframe.uc.uc_stack = me->sigaltstack;
+    kframe.uc.uc_sigmask = old_mask;
+
+    kframe.uc.uc_mcontext.gregs[LREG_R8]      = regs->r8;
+    kframe.uc.uc_mcontext.gregs[LREG_R9]      = regs->r9;
+    kframe.uc.uc_mcontext.gregs[LREG_R10]     = regs->r10;
+    kframe.uc.uc_mcontext.gregs[LREG_R11]     = regs->r11;
+    kframe.uc.uc_mcontext.gregs[LREG_R12]     = regs->r12;
+    kframe.uc.uc_mcontext.gregs[LREG_R13]     = regs->r13;
+    kframe.uc.uc_mcontext.gregs[LREG_R14]     = regs->r14;
+    kframe.uc.uc_mcontext.gregs[LREG_R15]     = regs->r15;
+    kframe.uc.uc_mcontext.gregs[LREG_RDI]     = regs->rdi;
+    kframe.uc.uc_mcontext.gregs[LREG_RSI]     = regs->rsi;
+    kframe.uc.uc_mcontext.gregs[LREG_RBP]     = regs->rbp;
+    kframe.uc.uc_mcontext.gregs[LREG_RBX]     = regs->rbx;
+    kframe.uc.uc_mcontext.gregs[LREG_RDX]     = regs->rdx;
+    kframe.uc.uc_mcontext.gregs[LREG_RAX]     = regs->rax;
+    kframe.uc.uc_mcontext.gregs[LREG_RCX]     = regs->rcx;
+    kframe.uc.uc_mcontext.gregs[LREG_RSP]     = regs->rsp;
+    kframe.uc.uc_mcontext.gregs[LREG_RIP]     = regs->rip;
+    kframe.uc.uc_mcontext.gregs[LREG_EFL]     = regs->rflags;
+    kframe.uc.uc_mcontext.gregs[LREG_CSGSFS]  = (regs->cs & 0xFFFFULL);
+    kframe.uc.uc_mcontext.gregs[LREG_ERR]     = regs->err_code;
+    kframe.uc.uc_mcontext.gregs[LREG_TRAPNO]  = regs->int_no;
+    kframe.uc.uc_mcontext.gregs[LREG_OLDMASK] = old_mask;
+    kframe.uc.uc_mcontext.gregs[LREG_CR2]     = me->fault_addr;
+    kframe.uc.uc_mcontext.fpregs = sp + (uint64_t) offsetof(struct sigframe, fpu_state);
 
     fpu_save(me);
-    memcpy(frame.fpu_state, fpu_get_state_ptr(me), 512);
+    memcpy(kframe.fpu_state, fpu_get_state_ptr(me), 512);
 
     /* Trampoline: mov $15, %rax (__NR_rt_sigreturn); syscall; int $0x80 */
-    frame.trampoline[0] = 0x48;
-    frame.trampoline[1] = 0xC7;
-    frame.trampoline[2] = 0xC0;
-    frame.trampoline[3] = 15; /* __NR_rt_sigreturn */
-    frame.trampoline[4] = 0x00;
-    frame.trampoline[5] = 0x00;
-    frame.trampoline[6] = 0x00;
-    frame.trampoline[7] = 0x0F; /* syscall */
-    frame.trampoline[8] = 0x05;
-    frame.trampoline[9] = 0xCD; /* int $0x80 */
-    frame.trampoline[10] = 0x80;
-    frame.trampoline[11] = 0x0F;
-    frame.trampoline[12] = 0x0B;
+    kframe.trampoline[0] = 0x48;
+    kframe.trampoline[1] = 0xC7;
+    kframe.trampoline[2] = 0xC0;
+    kframe.trampoline[3] = 15; /* __NR_rt_sigreturn */
+    kframe.trampoline[4] = 0x00;
+    kframe.trampoline[5] = 0x00;
+    kframe.trampoline[6] = 0x00;
+    kframe.trampoline[7] = 0x0F; /* syscall */
+    kframe.trampoline[8] = 0x05;
+    kframe.trampoline[9] = 0xCD; /* int $0x80 */
+    kframe.trampoline[10] = 0x80;
+    kframe.trampoline[11] = 0x0F;
+    kframe.trampoline[12] = 0x0B;
 
     if ((sa->sa_flags & SA_RESTORER) && sa->sa_restorer) {
-        frame.ret_addr = (uint64_t) sa->sa_restorer;
+        kframe.ret_addr = (uint64_t) sa->sa_restorer;
     } else {
-        frame.ret_addr = sp + (uint64_t) offsetof(struct sigframe, trampoline);
+        kframe.ret_addr = sp + (uint64_t) offsetof(struct sigframe, trampoline);
     }
 
-    if (copy_to_user((void*)sp, &frame, sizeof(struct sigframe)) != 0) {
+    if (copy_to_user((void*)sp, &kframe, sizeof(struct sigframe)) != 0) {
         serial_printf("[signal] PID %d stack fault building signal frame\n", me->pid);
         scheduler_exit_current(139);
         return;
     }
+    (void) frame;
 
     regs->rsp = sp;
     regs->rip = (uint64_t) sa->sa_handler;
-    regs->rdi = sig; /* Arg1 in AMD64 ABI */
+    regs->rdi = (uint64_t) sig;
+    regs->rsi = (sa->sa_flags & SA_SIGINFO) ? (sp + (uint64_t) offsetof(struct sigframe, info)) : 0;
+    regs->rdx = (sa->sa_flags & SA_SIGINFO) ? (sp + (uint64_t) offsetof(struct sigframe, uc)) : 0;
 
     me->sig_blocked |= sa->sa_mask;
     if (!(sa->sa_flags & SA_NODEFER)) {
@@ -372,38 +393,42 @@ int sys_sigreturn(struct registers* regs) {
     process_t* me = scheduler_current();
     if (!me) return -ESRCH;
 
-    struct sigcontext* u_sc = (struct sigcontext*) regs->rsp;
-    struct sigcontext sc;
-    if (copy_from_user(&sc, u_sc, sizeof(struct sigcontext)) != 0) {
+    struct linux_ucontext* u_uc = (struct linux_ucontext*)(regs->rsp + sizeof(struct linux_siginfo));
+    struct linux_ucontext uc;
+    if (copy_from_user(&uc, u_uc, sizeof(struct linux_ucontext)) != 0) {
         return -EFAULT;
     }
 
-    regs->r15 = sc.r15;
-    regs->r14 = sc.r14;
-    regs->r13 = sc.r13;
-    regs->r12 = sc.r12;
-    regs->r11 = sc.r11;
-    regs->r10 = sc.r10;
-    regs->r9  = sc.r9;
-    regs->r8  = sc.r8;
-    regs->rbp = sc.rbp;
-    regs->rsi = sc.rsi;
-    regs->rdi = sc.rdi;
-    regs->rdx = sc.rdx;
-    regs->rcx = sc.rcx;
-    regs->rbx = sc.rbx;
-    regs->rax = sc.rax;
-    regs->rip = sc.rip;
-    regs->rsp = sc.rsp;
-    regs->rflags = sc.rflags;
-    regs->cs = sc.cs;
-    regs->ss = sc.ss;
+    uint64_t new_rip = uc.uc_mcontext.gregs[LREG_RIP];
+    uint64_t new_rsp = uc.uc_mcontext.gregs[LREG_RSP];
+    if (new_rip >= 0x0000800000000000ULL || new_rsp >= 0x0000800000000000ULL) {
+        return -EFAULT;
+    }
 
-    me->sig_blocked = sc.old_mask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+    regs->r8  = uc.uc_mcontext.gregs[LREG_R8];
+    regs->r9  = uc.uc_mcontext.gregs[LREG_R9];
+    regs->r10 = uc.uc_mcontext.gregs[LREG_R10];
+    regs->r11 = uc.uc_mcontext.gregs[LREG_R11];
+    regs->r12 = uc.uc_mcontext.gregs[LREG_R12];
+    regs->r13 = uc.uc_mcontext.gregs[LREG_R13];
+    regs->r14 = uc.uc_mcontext.gregs[LREG_R14];
+    regs->r15 = uc.uc_mcontext.gregs[LREG_R15];
+    regs->rdi = uc.uc_mcontext.gregs[LREG_RDI];
+    regs->rsi = uc.uc_mcontext.gregs[LREG_RSI];
+    regs->rbp = uc.uc_mcontext.gregs[LREG_RBP];
+    regs->rbx = uc.uc_mcontext.gregs[LREG_RBX];
+    regs->rdx = uc.uc_mcontext.gregs[LREG_RDX];
+    regs->rax = uc.uc_mcontext.gregs[LREG_RAX];
+    regs->rcx = uc.uc_mcontext.gregs[LREG_RCX];
+    regs->rsp = new_rsp;
+    regs->rip = new_rip;
+    regs->rflags = (uc.uc_mcontext.gregs[LREG_EFL] & 0x003F0CD5ULL) | 0x202ULL;
 
-    if (sc.fpstate) {
+    me->sig_blocked = uc.uc_sigmask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+
+    if (uc.uc_mcontext.fpregs && uc.uc_mcontext.fpregs < 0x0000800000000000ULL) {
         uint8_t* p_fpu = fpu_get_state_ptr(me);
-        if (p_fpu && copy_from_user(p_fpu, (const void*)sc.fpstate, 512) == 0) {
+        if (p_fpu && copy_from_user(p_fpu, (const void*)uc.uc_mcontext.fpregs, 512) == 0) {
             fpu_restore(me);
         }
     }

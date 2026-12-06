@@ -42,6 +42,7 @@ typedef uint64_t sigset_t;
 #define SIG_SETMASK 2
 
 #define SA_NOCLDSTOP 0x00000001
+#define SA_SIGINFO   0x00000004
 #define SA_ONSTACK   0x08000000
 #define SA_RESTORER  0x04000000
 #define SA_RESTART   0x10000000
@@ -63,23 +64,65 @@ struct sigaction {
     sigset_t sa_mask;
 };
 
-/* Context saved on user stack during 64-bit signal delivery */
-struct sigcontext {
-    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
-    uint64_t rbp, rsi, rdi, rdx, rcx, rbx, rax;
-    uint64_t int_no, err_code;
-    uint64_t rip, cs, rflags, rsp, ss;
-    sigset_t old_mask;
-    uint64_t fpstate;          /* user-space pointer to fpu_state, or 0 */
+/* Linux x86-64 mcontext gregs indices */
+#define LREG_R8      0
+#define LREG_R9      1
+#define LREG_R10     2
+#define LREG_R11     3
+#define LREG_R12     4
+#define LREG_R13     5
+#define LREG_R14     6
+#define LREG_R15     7
+#define LREG_RDI     8
+#define LREG_RSI     9
+#define LREG_RBP     10
+#define LREG_RBX     11
+#define LREG_RDX     12
+#define LREG_RAX     13
+#define LREG_RCX     14
+#define LREG_RSP     15
+#define LREG_RIP     16
+#define LREG_EFL     17
+#define LREG_CSGSFS  18
+#define LREG_ERR     19
+#define LREG_TRAPNO  20
+#define LREG_OLDMASK 21
+#define LREG_CR2     22
+
+/* Linux x86-64 siginfo_t (128 bytes) */
+struct linux_siginfo {
+    int32_t  si_signo;
+    int32_t  si_errno;
+    int32_t  si_code;
+    int32_t  _pad0;
+    uint64_t si_addr;
+    uint8_t  _pad[104];
 };
 
-/* Signal frame laid out on user stack (16-byte aligned) */
+/* Linux x86-64 mcontext_t (256 bytes, matching glibc/musl/Go runtime offsets) */
+struct linux_mcontext {
+    uint64_t gregs[23];
+    uint64_t fpregs;
+    uint64_t __reserved1[8];
+};
+
+/* Linux x86-64 ucontext_t (uc_mcontext at offset 40, gregs[REG_RIP] at offset 168 = 0xa8) */
+struct linux_ucontext {
+    uint64_t              uc_flags;
+    uint64_t              uc_link;
+    stack_t               uc_stack;
+    struct linux_mcontext uc_mcontext;
+    sigset_t              uc_sigmask;
+};
+
+/* Linux x86-64 RT signal stack frame laid out at 16-byte aligned base (with pretcode at base-8) */
 struct sigframe {
-    uint64_t ret_addr;         /* address of restorer or trampoline */
-    struct sigcontext sc;      /* saved registers */
-    uint8_t fpu_state[512];    /* saved FPU/SSE state */
-    uint8_t trampoline[16];    /* mov $119, %rax; syscall; int $0x80 */
-} __attribute__((aligned(16)));
+    uint64_t              ret_addr;
+    struct linux_siginfo  info;
+    struct linux_ucontext uc;
+    uint8_t               fpu_state[512];
+    uint8_t               trampoline[16];
+};
 
 struct process;
 
