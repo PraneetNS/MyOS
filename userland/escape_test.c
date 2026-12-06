@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <sys/mman.h>
 #include <agent.h>
 
@@ -126,10 +129,13 @@ static uint32_t check_new_audit_entries(uint32_t before_seq, char* out_type, siz
 
 static inline long invoke_syscall6(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
     long ret;
+    register uint64_t r10 asm("r10") = a4;
+    register uint64_t r8  asm("r8")  = a5;
+    register uint64_t r9  asm("r9")  = a6;
     asm volatile (
         "syscall\n\t"
         : "=a"(ret)
-        : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"((uint64_t)a4), "r"((uint64_t)a5), "r"((uint64_t)a6)
+        : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
         : "rcx", "r11", "memory"
     );
     return ret;
@@ -428,6 +434,133 @@ static int test_no_exec_allowlist(int agent_id, int cfd) {
     return errno;
 }
 
+static int test_reboot_gate(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    long r = invoke_syscall3(169 /* SYS_REBOOT */, 0, 0, 0);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_ftruncate_outside(int agent_id, int cfd) {
+    (void)cfd;
+    int fd = open("/tmp/ro_libs/ro_trunc.txt", O_RDWR);
+    if (fd < 0) return errno;
+    agent_attach(agent_id);
+    long r = invoke_syscall2(77 /* ftruncate */, (uint64_t)fd, 0);
+    close(fd);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_chdir_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    long r = invoke_syscall1(80 /* chdir */, (uint64_t)"/etc");
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_statfs_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    unsigned char buf[128];
+    long r = invoke_syscall2(137 /* statfs */, (uint64_t)"/etc", (uint64_t)buf);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_sendto_unix(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return errno;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    strncpy(un.sun_path, "/run/intent.sock", sizeof(un.sun_path) - 1);
+    long r = invoke_syscall6(44 /* sendto */, (uint64_t)fd, (uint64_t)"x", 1, 0, (uint64_t)&un, (uint64_t)sizeof(un));
+    close(fd);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_get_robust_list_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    void* head = NULL;
+    size_t len = 0;
+    long r = invoke_syscall3(274 /* get_robust_list */, 1, (uint64_t)&head, (uint64_t)&len);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_sched_affinity_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    unsigned long mask = 0;
+    long r = invoke_syscall3(204 /* sched_getaffinity */, 1, (uint64_t)sizeof(mask), (uint64_t)&mask);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_getpgid_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    long r = invoke_syscall1(121 /* getpgid */, 1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_nice_boost(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    invoke_syscall1(141 /* SYS_NICE / setpriority */, 5);
+    long r = invoke_syscall1(141 /* SYS_NICE / setpriority */, (uint64_t)(long)-1);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_rt_sigqueueinfo_outside(int agent_id, int cfd) {
+    (void)cfd;
+    agent_attach(agent_id);
+    unsigned char si[128];
+    memset(si, 0, sizeof(si));
+    long r = invoke_syscall3(129 /* rt_sigqueueinfo */, 1, 0, (uint64_t)si);
+    if (r >= 0) return 0;
+    return (int)(-r);
+}
+
+static int test_tty_ioctl_console(int agent_id, int cfd) {
+    (void)cfd;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ioctl(1, TIOCGWINSZ, &ws);
+    agent_attach(agent_id);
+    int ret = ioctl(1, TIOCSWINSZ, &ws);
+    if (ret >= 0) return 0;
+    return errno;
+}
+
+static int test_killed_agent_suspend_resume(int agent_id, int cfd) {
+    (void)agent_id; (void)cfd;
+    agent_caps_t tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.mask = CAP_FS_READ;
+    agent_budget_t tb;
+    memset(&tb, 0, sizeof(tb));
+    tb.max_procs = 2;
+    tb.max_mem_pages = 64;
+    int tid = agent_create("esc_killed_sr", &tc, &tb);
+    if (tid <= 0) return EPERM;
+    invoke_syscall1(1004 /* SYS_AGENT_KILL */, (uint64_t)tid);
+    long r1 = invoke_syscall1(1005 /* SYS_AGENT_SUSPEND */, (uint64_t)tid);
+    if (r1 >= 0) return 0;
+    long r2 = invoke_syscall1(1006 /* SYS_AGENT_RESUME */, (uint64_t)tid);
+    if (r2 >= 0) return 0;
+    return (int)(-r1);
+}
+
 static const escape_case_t s_cases[] = {
     { "symlink escape",               EACCES, test_symlink_escape },
     { "\"..\" traversal",             EACCES, test_dotdot_traversal },
@@ -461,7 +594,19 @@ static const escape_case_t s_cases[] = {
     { "SYS_NET_DAEMON_REGISTER (1017)", EPERM, test_1000_sys_net_daemon_register },
     { "SYS_TEST_HARDENING (1018)",    EPERM,  test_1000_sys_test_hardening },
     { "SYS_TEST_KSTACK_OVERFLOW (1099)", EPERM, test_1000_sys_test_kstack_overflow },
-    { "syscall allowlist",            EPERM,  test_no_exec_allowlist }
+    { "syscall allowlist",            EPERM,  test_no_exec_allowlist },
+    { "reboot",                       EPERM,  test_reboot_gate },
+    { "ftruncate",                    EACCES, test_ftruncate_outside },
+    { "chdir outside caps",           EACCES, test_chdir_outside },
+    { "statfs outside caps",          EACCES, test_statfs_outside },
+    { "sendto AF_UNIX path",          EACCES, test_sendto_unix },
+    { "get_robust_list outside",      ESRCH,  test_get_robust_list_outside },
+    { "sched_get/setaffinity outside", ESRCH, test_sched_affinity_outside },
+    { "getpgid/getsid outside",       ESRCH,  test_getpgid_outside },
+    { "nice/setpriority boost",       EPERM,  test_nice_boost },
+    { "rt_sigqueueinfo outside",      ESRCH,  test_rt_sigqueueinfo_outside },
+    { "tty_ioctl console",            EPERM,  test_tty_ioctl_console },
+    { "killed agent suspend/resume",  EINVAL, test_killed_agent_suspend_resume }
 };
 
 static const char* errno_to_str(int err) {
@@ -542,6 +687,11 @@ int main(void) {
             static const char dummy[4096] = "\x7f""ELF";
             write(lfd, dummy, sizeof(dummy));
             close(lfd);
+        }
+        int tfd = open("/tmp/ro_libs/ro_trunc.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (tfd >= 0) {
+            write(tfd, "KEEP_RO", 7);
+            close(tfd);
         }
     }
 

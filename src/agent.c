@@ -567,10 +567,17 @@ int agent_kill_kernel(int agent_id) {
 int agent_suspend_kernel(int agent_id) {
     kmutex_lock(&s_agent_lock);
     agent_t* ag = agent_get_by_id(agent_id);
-    if (!ag || !ag->in_use || ag->state == AGENT_STATE_KILLED) {
+    if (!ag || !ag->in_use) {
         kmutex_unlock(&s_agent_lock);
         return -EINVAL;
     }
+#ifndef MYOS_MUTATE_AGENT_KILLED_SUSPEND
+    if (ag->state == AGENT_STATE_KILLED) {
+        kmutex_unlock(&s_agent_lock);
+        agent_audit_log(agent_id, AUDIT_EVENT_DENIED, "agent_suspend on killed agent denied");
+        return -EINVAL;
+    }
+#endif
 
     ag->state = AGENT_STATE_SUSPENDED;
     kmutex_unlock(&s_agent_lock);
@@ -583,10 +590,17 @@ int agent_suspend_kernel(int agent_id) {
 int agent_resume_kernel(int agent_id) {
     kmutex_lock(&s_agent_lock);
     agent_t* ag = agent_get_by_id(agent_id);
-    if (!ag || !ag->in_use || ag->state == AGENT_STATE_KILLED) {
+    if (!ag || !ag->in_use) {
         kmutex_unlock(&s_agent_lock);
         return -EINVAL;
     }
+#ifndef MYOS_MUTATE_AGENT_KILLED_SUSPEND
+    if (ag->state == AGENT_STATE_KILLED) {
+        kmutex_unlock(&s_agent_lock);
+        agent_audit_log(agent_id, AUDIT_EVENT_DENIED, "agent_resume on killed agent denied");
+        return -EINVAL;
+    }
+#endif
 
     ag->state = AGENT_STATE_RUNNING;
     kmutex_unlock(&s_agent_lock);

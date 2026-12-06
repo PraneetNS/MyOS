@@ -24,19 +24,31 @@ MUTATIONS=(
     "PROCFS_VIS:/proc/<pid> visibility:/proc/self/fd after chdir"
     "1000_CALLER:1000-range caller check:SYS_AGENT_ATTACH (1003)"
     "SYSCALL_ALLOWLIST:per-agent syscall allowlist:syscall allowlist"
+    "REBOOT:reboot agent sandbox gate:reboot"
+    "FTRUNCATE:ftruncate CAP_FS_WRITE check:ftruncate"
+    "CHDIR:chdir CAP_FS_READ check:chdir outside caps"
+    "STATFS:statfs CAP_FS_READ check:statfs outside caps"
+    "SENDTO_UNIX:sendto AF_UNIX path check:sendto AF_UNIX path"
+    "GET_ROBUST_LIST:get_robust_list sandbox vis:get_robust_list outside"
+    "SCHED_AFFINITY:sched_get/setaffinity sandbox:sched_get/setaffinity outside"
+    "GETPGID_GETSID:getpgid/getsid sandbox vis:getpgid/getsid outside"
+    "NICE:nice/setpriority boost gate:nice/setpriority boost"
+    "RT_SIGQUEUEINFO:rt_sigqueueinfo sandbox vis:rt_sigqueueinfo outside"
+    "TTY_IOCTL:tty_ioctl console mutation gate:tty_ioctl console"
+    "AGENT_KILLED_SUSPEND:killed agent suspend/resume:killed agent suspend/resume"
 )
 
 SUMMARY_TABLE=""
 ALL_MUTANTS_PASSED=1
 
-printf "| %-16s | %-32s | %-28s | %-28s | %-8s |\n" "Mutant" "Check Under Test" "Expected Failing Row" "Observed Failed Row(s)" "Result"
-printf "|:-----------------|:---------------------------------|:-----------------------------|:-----------------------------|:---------|\n"
+printf "| %-20s | %-32s | %-28s | %-28s | %-8s |\n" "Mutant" "Check Under Test" "Expected Failing Row" "Observed Failed Row(s)" "Result"
+printf "|:---------------------|:---------------------------------|:-----------------------------|:-----------------------------|:---------|\n"
 
 for entry in "${MUTATIONS[@]}"; do
     IFS=":" read -r mutant check_name expected_row <<< "$entry"
 
     # 1. Compile kernel with this single mutation enabled
-    touch src/syscall.c src/procfs.c src/vfs.c
+    touch src/syscall.c src/procfs.c src/vfs.c src/tty.c src/agent.c
     make MYOS_MUTATE="$mutant" -j"$(nproc)" > /dev/null 2>&1
 
     # 2. Run escape matrix test
@@ -74,12 +86,12 @@ for entry in "${MUTATIONS[@]}"; do
         ALL_MUTANTS_PASSED=0
     fi
 
-    printf "| %-16s | %-32s | %-28s | %-28s | %-8s |\n" "$mutant" "$check_name" "$expected_row" "$OBSERVED" "$STATUS"
+    printf "| %-20s | %-32s | %-28s | %-28s | %-8s |\n" "$mutant" "$check_name" "$expected_row" "$OBSERVED" "$STATUS"
     rm -f "$LOG_FILE"
 done
 
 # Restore clean build
-touch src/syscall.c src/procfs.c src/vfs.c
+touch src/syscall.c src/procfs.c src/vfs.c src/tty.c src/agent.c
 make -j"$(nproc)" > /dev/null 2>&1
 
 echo ""

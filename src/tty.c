@@ -361,6 +361,7 @@ int tty_write(tty_t* tty, const char* buf, uint32_t count) {
 
 int tty_ioctl(tty_t* tty, unsigned long req, void* argp) {
     if (!tty) return -ENOTTY;
+#ifndef MYOS_MUTATE_TTY_IOCTL
     if (tty == global_tty && req != TCGETS && req != TIOCGWINSZ && req != TIOCGPGRP &&
         req != KDGETMODE && req != KDGKBMODE) {
         process_t* cur_a = scheduler_current();
@@ -369,6 +370,7 @@ int tty_ioctl(tty_t* tty, unsigned long req, void* argp) {
             return -EPERM;
         }
     }
+#endif
 
     switch (req) {
         case TCGETS: {
