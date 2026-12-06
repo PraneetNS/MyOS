@@ -157,6 +157,11 @@ static uint32_t data_start_lba;
 static uint32_t total_data_clusters;
 static fat_node_t fat16_root_node;
 
+static inline uint32_t fat16_slot_ino(uint32_t dir_sector, uint32_t dir_offset, int is_root) {
+    if (is_root || dir_sector == 0) return 2;
+    return (dir_sector << 4) | ((dir_offset >> 5) & 0x0FU);
+}
+
 static fat_node_t* alloc_fat_node(void) {
     fat_node_t* n = (fat_node_t*) kmalloc(sizeof(fat_node_t));
     if (!n) return 0;
@@ -1406,7 +1411,7 @@ static int fat16_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
             entry->d_name[l] = '\0';
             entry->d_type = (e.attr & FAT_ATTR_DIRECTORY) ? 2 : 1;
             entry->d_size = e.file_size;
-            entry->d_ino = e.fst_clus_lo ? e.fst_clus_lo : 1;
+            entry->d_ino = fat16_slot_ino(sec, off, 0);
             kfree(acc);
             return 1;
         }
@@ -1447,7 +1452,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
 static int fat16_stat(vnode_t* node, struct stat* st) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     st->st_dev = 0;
-    st->st_ino = fnode->first_cluster ? fnode->first_cluster : 1;
+    st->st_ino = fat16_slot_ino(fnode->dir_sector, fnode->dir_offset, fnode->is_root);
     st->st_mode = (node->type == VNODE_DIR) ? (S_IFDIR | 0755) : (S_IFREG | 0644);
     st->st_nlink = 1;
     st->st_size = node->size;
