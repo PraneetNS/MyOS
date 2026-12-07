@@ -21,3 +21,4 @@ userland/lua/src/lua
 userland/lua/src/luac
 stresslogs/
 tools/stagec/rust/target/
+demo_recordings/

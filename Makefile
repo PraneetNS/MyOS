@@ -78,7 +78,7 @@ run: $(ISO) disk.img
 test: $(ISO) disk.img
 	timeout 10s qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot || true
 
-disk.img:
+disk.img: $(wildcard userland/*.c) tools/build_disk.sh
 	bash tools/build_disk.sh
 
 release: $(ISO) disk.img
@@ -104,4 +104,7 @@ demo-researcher: all disk.img
 demo-redteam: all disk.img
 	./tools/record_demo.sh red-team
 
-.PHONY: demo demo-organizer demo-researcher demo-redteam
+demo-codeint: all disk.img
+	./tools/record_demo.sh code-interpreter
+
+.PHONY: demo demo-organizer demo-researcher demo-redteam demo-codeint

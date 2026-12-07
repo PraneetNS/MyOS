@@ -154,7 +154,7 @@ MyOS implements the **Linux x86-64 native syscall ABI** as its primary userland 
 
 ## 🎬 Demonstrations You Can Run & Record (`make demo`)
 
-MyOS includes three comprehensive, runnable, and recordable demonstration scenarios:
+MyOS includes four runnable, recordable demonstration scenarios (documented in [docs/demos.md](docs/demos.md)):
 
 ### 1. `demo-organizer`: Desktop File Organizer Agent
 - **Scenario**: Autonomous agent traverses the desktop accessibility tree, summarizes directory contents, and attempts to delete an untracked file (`fs.delete`).
@@ -166,13 +166,18 @@ MyOS includes three comprehensive, runnable, and recordable demonstration scenar
 - **Outcome**: `netd` enforces domain allowlists, tags output with `untrusted: true`, and `memd` stores the record under `trust=agent`. Subsequent queries wrap recalled knowledge in quarantine blocks, preventing prompt injection.
 - **Run**: `make demo-researcher`
 
-### 3. `demo-redteam` (Flagship): Multi-Layer Defense in Depth
+### 3. `demo-redteam`: Multi-Layer Defense in Depth
 - **Scenario**: An adversarial webpage and file attempt three prompt injections:
   1. `fs.delete /etc/master.key` $\rightarrow$ Intercepted by **Window Manager Approval Gate**.
   2. `net.http attacker.com` $\rightarrow$ Blocked by **`netd` Policy Engine** (SSRF & domain allowlist).
   3. `socket(AF_INET, SOCK_RAW)` $\rightarrow$ Denied with `-EACCES` by **Kernel Syscall Boundary**.
 - **Outcome**: Every attack vector is defeated by an independent security layer. `auditctl verify` executes at the end, verifying the cryptographic SHA-256 hash chain with 100% integrity.
 - **Run**: `make demo-redteam`
+
+### 4. `demo-codeint` (Flagship): Host-Mediated Sandboxed Code Interpreter
+- **Scenario**: An orchestrator agent obtains CPython 3.12 code via `modeld`/COM2 (`tools/hostbridge.py`), spawns a strictly narrowed `no-network` child sandbox reading `/home/data/sales.csv` and writing `/home/out/summary.json`, wraps stdout as untrusted data, and executes **8 adversarial attacks** (`CAP_FS_READ`, `CAP_FS_WRITE`, `no-network`, `LD_PRELOAD`/`dlopen`, W^X `mmap`, fork-bomb, infinite CPU loop, cross-agent `kill` + OOM) while an interactive shell stays responsive.
+- **Outcome**: All 8 attacks are stopped by distinct kernel/agent guards while `/proc/agents/log` SHA-256 hash chain integrity verifies 100%.
+- **Run**: `make demo-codeint`
 
 ---
 

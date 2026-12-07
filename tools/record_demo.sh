@@ -11,11 +11,17 @@ mkdir -p "$OUTPUT_DIR"
 echo "=== Recording Demo: $DEMO_NAME ==="
 echo "Output directory: $OUTPUT_DIR"
 
+if [ "$DEMO_NAME" = "code-interpreter" ]; then
+    DEMO_OUT_DIR="$OUTPUT_DIR" python3 demo/code-interpreter/run_demo.py
+    echo "=== Demo Recording Complete for $DEMO_NAME ==="
+    exit 0
+fi
+
 TRANSCRIPT="$OUTPUT_DIR/transcript.txt"
 SERIAL_LOG="$OUTPUT_DIR/serial.log"
 rm -f "$TRANSCRIPT" "$SERIAL_LOG"
 
-echo "[record] Launching headless QEMU with monitor..."
+echo "[record] Launching headless x86-64 QEMU with monitor..."
 QMP_SOCK="/tmp/qemu_demo_${DEMO_NAME}.sock"
 rm -f "$QMP_SOCK"
 
@@ -24,10 +30,11 @@ if [ "$DEMO_NAME" = "researcher" ] || [ "$DEMO_NAME" = "red-team" ]; then
     python3 tools/testnet_server.py --bg >/dev/null 2>&1 || true
 fi
 
-# Run QEMU in background
-qemu-system-i386 \
-    -m 128 \
-    -kernel isodir/boot/myos.bin \
+# Run QEMU in background (64-bit ISO boot)
+qemu-system-x86_64 \
+    -m 512 \
+    -cdrom myos.iso \
+    -boot d \
     -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
