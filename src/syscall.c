@@ -2093,8 +2093,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 bytes_written += reclen;
+                regs->eax = bytes_written;
+                break;
             }
-            if (bytes_written > 0) regs->eax = bytes_written;
             break;
         }
 
