@@ -77,7 +77,7 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$DEPS_DIR/lib/libz.a" ]; then
     tar -xzf "$SRC_DIR/zlib-${ZLIB_VER}.tar.gz" -C "$BUILD_TMP/zlib" --strip-components=1
     (
         cd "$BUILD_TMP/zlib"
-        CC=musl-gcc CFLAGS="-static -O2" ./configure --prefix="$DEPS_DIR" --static
+        CC=musl-gcc CFLAGS="-static -O2 -std=gnu11" ./configure --prefix="$DEPS_DIR" --static
         make -j"$JOBS" install
     )
 fi
@@ -88,7 +88,7 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/sqlite3.elf" ] || [ ! -f "$DEPS_DIR/
     tar -xzf "$SRC_DIR/sqlite-autoconf-${SQLITE_VER}.tar.gz" -C "$BUILD_TMP/sqlite" --strip-components=1
     (
         cd "$BUILD_TMP/sqlite"
-        CC=musl-gcc CFLAGS="-static -O2" LDFLAGS="-static" \
+        CC=musl-gcc CFLAGS="-static -O2 -std=gnu11" LDFLAGS="-static" \
             ./configure --prefix="$DEPS_DIR" --disable-shared --enable-static
         make -j"$JOBS"
         make install
@@ -103,7 +103,7 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/make.elf" ]; then
     tar -xzf "$SRC_DIR/make-${MAKE_VER}.tar.gz" -C "$BUILD_TMP/make" --strip-components=1
     (
         cd "$BUILD_TMP/make"
-        CC=musl-gcc CFLAGS="-static -O2" LDFLAGS="-static" \
+        CC=musl-gcc CFLAGS="-static -O2 -std=gnu11" LDFLAGS="-static" \
             ./configure --prefix=/usr --disable-nls --without-guile
         make -j"$JOBS"
         cp make "$OUT_DIR/make.elf"
@@ -117,7 +117,7 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/jq.elf" ]; then
     tar -xzf "$SRC_DIR/jq-${JQ_VER}.tar.gz" -C "$BUILD_TMP/jq" --strip-components=1
     (
         cd "$BUILD_TMP/jq"
-        CC=musl-gcc CFLAGS="-static -O2" LDFLAGS="-static -all-static" \
+        CC=musl-gcc CFLAGS="-static -O2 -std=gnu11" LDFLAGS="-static" \
             ./configure --prefix=/usr --disable-shared --enable-static --disable-maintainer-mode --with-oniguruma=no
         make -j"$JOBS" LDFLAGS="-static -all-static"
         cp jq "$OUT_DIR/jq.elf"
@@ -216,11 +216,12 @@ if [ "$REBUILD" = "1" ] || [ ! -d "$OUT_DIR/py312_home/lib/python3.12/test" ]; t
 fi
 
 # 8. Go 1.23.6 static CGO_ENABLED=0 linux/amd64 binaries
-GO_BIN="/usr/local/go/bin/go"
+GO_BIN="$OUT_DIR/go/bin/go"
 if [ ! -x "$GO_BIN" ]; then
     echo "[stagec] Installing pinned Go ${GO_VER}..."
-    curl -fL --retry 3 -o "$SRC_DIR/go${GO_VER}.linux-amd64.tar.gz" "$GO_URL"
-    tar -C /usr/local -xzf "$SRC_DIR/go${GO_VER}.linux-amd64.tar.gz"
+    curl -fL --connect-timeout 20 --retry 3 -o "$SRC_DIR/go${GO_VER}.linux-amd64.tar.gz" "$GO_URL"
+    rm -rf "$OUT_DIR/go"
+    tar -C "$OUT_DIR" -xzf "$SRC_DIR/go${GO_VER}.linux-amd64.tar.gz"
 fi
 (
     cd "$REPO_ROOT/tools/stagec/go"
