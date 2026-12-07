@@ -25,7 +25,8 @@ SQLITE_URL="https://www.sqlite.org/2024/sqlite-autoconf-${SQLITE_VER}.tar.gz"
 SQLITE_SHA256="f1b2ee412c28d7472bc95ba996368d6f0cdcf00362affdadb27ed286c179540b"
 
 MAKE_VER="4.4.1"
-MAKE_URL="https://ftp.gnu.org/gnu/make/make-${MAKE_VER}.tar.gz"
+MAKE_URL="https://ftpmirror.gnu.org/gnu/make/make-${MAKE_VER}.tar.gz"
+MAKE_FALLBACK_URL="https://ftp.gnu.org/gnu/make/make-${MAKE_VER}.tar.gz"
 MAKE_SHA256="dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3"
 
 JQ_VER="1.7.1"
@@ -43,11 +44,17 @@ RUST_VER="1.83.0"
 mkdir -p "$OUT_DIR" "$SRC_DIR" "$DEPS_DIR/include" "$DEPS_DIR/lib"
 
 fetch_and_verify() {
-    local fname="$1" url="$2" expected="$3"
+    local fname="$1" url="$2" expected="$3" fallback="${4:-}"
     local path="$SRC_DIR/$fname"
     if [ ! -f "$path" ]; then
         echo "[stagec] Downloading $fname..."
-        curl -fL --retry 3 -o "$path" "$url"
+        if ! curl -fL --connect-timeout 20 --retry 3 -o "$path" "$url"; then
+            if [ -n "$fallback" ]; then
+                curl -fL --connect-timeout 20 --retry 3 -o "$path" "$fallback"
+            else
+                exit 1
+            fi
+        fi
     fi
     local actual
     actual="$(sha256sum "$path" | awk '{print $1}')"
@@ -64,7 +71,7 @@ echo "=== MyOS Stage C Toolchain & Userland Build ==="
 fetch_and_verify "zlib-${ZLIB_VER}.tar.gz" "$ZLIB_URL" "$ZLIB_SHA256"
 fetch_and_verify "sqlite-autoconf-${SQLITE_VER}.tar.gz" "$SQLITE_URL" "$SQLITE_SHA256"
 fetch_and_verify "Python-${PYTHON_VER}.tgz" "$PYTHON_URL" "$PYTHON_SHA256"
-fetch_and_verify "make-${MAKE_VER}.tar.gz" "$MAKE_URL" "$MAKE_SHA256"
+fetch_and_verify "make-${MAKE_VER}.tar.gz" "$MAKE_URL" "$MAKE_SHA256" "$MAKE_FALLBACK_URL"
 fetch_and_verify "jq-${JQ_VER}.tar.gz" "$JQ_URL" "$JQ_SHA256"
 fetch_and_verify "git-${GIT_VER}.tar.xz" "$GIT_URL" "$GIT_SHA256"
 
@@ -148,6 +155,8 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/python3.elf" ] || [ ! -f "$OUT_DIR/p
     tar -xzf "$SRC_DIR/Python-${PYTHON_VER}.tgz" -C "$BUILD_TMP/cpython" --strip-components=1
     (
         cd "$BUILD_TMP/cpython"
+        # musl-gcc wraps host gcc whose --print-multiarch leaks x86_64-linux-gnu while triplet is x86_64-linux-musl
+        sed -i 's/--print-multiarch/--print-nonexistent/g' configure
         CC=musl-gcc \
         CFLAGS="-static -O2 -I$DEPS_DIR/include" \
         CPPFLAGS="-I$DEPS_DIR/include" \
