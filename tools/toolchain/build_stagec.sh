@@ -158,19 +158,28 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/python3.elf" ] || [ ! -f "$OUT_DIR/p
         # musl-gcc wraps host gcc whose --print-multiarch leaks x86_64-linux-gnu while triplet is x86_64-linux-musl
         sed -i 's/--print-multiarch/--print-nonexistent/g' configure
         CC=musl-gcc \
-        CFLAGS="-static -O2 -I$DEPS_DIR/include" \
+        CFLAGS="-O2 -I$DEPS_DIR/include" \
         CPPFLAGS="-I$DEPS_DIR/include" \
         LDFLAGS="-static -L$DEPS_DIR/lib" \
         ac_cv_file__dev_ptmx=yes ac_cv_file__dev_ptc=no \
         ./configure --prefix=/usr --disable-shared \
-            --with-system-expat=no --without-ensurepip --without-pymalloc \
-            LINKFORSHARED=" "
-        cat > Modules/Setup.local <<EOF
-*static*
-zlib Modules/zlibmodule.c -I$DEPS_DIR/include -L$DEPS_DIR/lib -lz
-_sqlite3 Modules/_sqlite/blob.c Modules/_sqlite/connection.c Modules/_sqlite/cursor.c Modules/_sqlite/microprotocols.c Modules/_sqlite/module.c Modules/_sqlite/prepare_protocol.c Modules/_sqlite/row.c Modules/_sqlite/statement.c Modules/_sqlite/util.c -I$DEPS_DIR/include -I\$(srcdir)/Modules/_sqlite -DMODULE_NAME='\"sqlite3\"' -L$DEPS_DIR/lib -lsqlite3 -lpthread
-EOF
-        make -j"$JOBS" LINKFORSHARED=" " LDFLAGS="-static -L$DEPS_DIR/lib"
+            --without-ensurepip --with-system-expat=no --with-system-libmpdec=no \
+            --disable-test-modules
+        sed -e 's/^\*shared\*/\*static\*/g' \
+            -e 's/^audioop /#audioop /' \
+            -e 's/^_codecs_cn /#_codecs_cn /' \
+            -e 's/^_codecs_hk /#_codecs_hk /' \
+            -e 's/^_codecs_iso2022 /#_codecs_iso2022 /' \
+            -e 's/^_codecs_jp /#_codecs_jp /' \
+            -e 's/^_codecs_kr /#_codecs_kr /' \
+            -e 's/^_codecs_tw /#_codecs_tw /' \
+            -e 's/^ossaudiodev /#ossaudiodev /' \
+            -e 's/^spwd /#spwd /' \
+            -e 's/^xxlimited /#xxlimited /' \
+            -e 's/^xxlimited_35 /#xxlimited_35 /' \
+            -e 's/^_ctypes /#_ctypes /' \
+            Modules/Setup.stdlib > Modules/Setup.local
+        make -j"$JOBS"
         make install DESTDIR="$OUT_DIR/cpython"
         cp python "$OUT_DIR/python3.elf"
         strip "$OUT_DIR/python3.elf"
