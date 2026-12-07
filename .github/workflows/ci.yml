@@ -161,7 +161,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/myos-thirdparty
-          key: ${{ runner.os }}-thirdparty-musl-v1
+          key: ${{ runner.os }}-thirdparty-musl-v2
 
       - name: Fallback Toolchain Setup
         if: steps.cache-cross-nightly.outputs.cache-hit != 'true'
@@ -247,6 +247,8 @@ jobs:
           sudo chmod -R a+rX /root/bb
           sudo rm -rf /root/tinycc
           sudo ln -sf /opt/myos-thirdparty/tinycc /root/tinycc
+          chmod +x tools/toolchain/build_stagec.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_stagec.sh
 
       - name: Build Everything
         run: |

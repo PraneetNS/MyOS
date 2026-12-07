@@ -20,3 +20,4 @@ __pycache__/
 userland/lua/src/lua
 userland/lua/src/luac
 stresslogs/
+tools/stagec/rust/target/

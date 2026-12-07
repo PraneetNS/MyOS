@@ -260,6 +260,70 @@ if [ -f "userland/data/keymaps/us.map" ]; then
     mcopy -i "$IMAGE" userland/data/keymaps/us.map "::/usr/share/keymaps/us.map"
 fi
 
+printf '127.0.0.1\tlocalhost\n::1\t\tlocalhost\n' > /tmp/myos_hosts
+mcopy -o -i "$IMAGE" /tmp/myos_hosts "::/etc/hosts"
+rm -f /tmp/myos_hosts
+printf '[core]\n\tpager = cat\n' > /tmp/myos_gitconfig
+mcopy -o -i "$IMAGE" /tmp/myos_gitconfig "::/etc/gitconfig"
+rm -f /tmp/myos_gitconfig
+
+STAGEC_DIR="${MYOS_THIRDPARTY_DIR:-/opt/myos-thirdparty}"
+if [ "${MYOS_INCLUDE_STAGEC:-1}" = "1" ] && [ -d "$STAGEC_DIR" ]; then
+    echo "Installing Stage C real software tools from $STAGEC_DIR..."
+    for pair in \
+        "python3.elf::/bin/python3" \
+        "gotest.elf::/bin/gotest.elf" \
+        "rusttest.elf::/bin/rusttest.elf" \
+        "sqlite3.elf::/bin/sqlite3" \
+        "git.elf::/bin/git" \
+        "make.elf::/bin/make" \
+        "jq.elf::/bin/jq" \
+        "python312.zip::/usr/lib/python312.zip"; do
+        src="$STAGEC_DIR/${pair%%::*}"
+        dst="::${pair#*::}"
+        if [ -f "$src" ]; then
+            mcopy -o -i "$IMAGE" "$src" "$dst"
+        fi
+    done
+
+    if [ -d "$STAGEC_DIR/py312_home/lib/python3.12" ]; then
+        mdir -i "$IMAGE" "::/usr/lib/python3.12" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/usr/lib/python3.12" < /dev/null
+        mdir -i "$IMAGE" "::/usr/lib/python3.12/lib-dynload" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/usr/lib/python3.12/lib-dynload" < /dev/null
+        [ -f "$STAGEC_DIR/py312_home/lib/python3.12/os.py" ] && mcopy -o -i "$IMAGE" "$STAGEC_DIR/py312_home/lib/python3.12/os.py" "::/usr/lib/python3.12/os.py"
+        if [ -d "$STAGEC_DIR/py312_home/lib/python3.12/test" ]; then
+            mcopy -o -s -i "$IMAGE" "$STAGEC_DIR/py312_home/lib/python3.12/test" "::/usr/lib/python3.12/"
+        fi
+    fi
+
+    if [ -f "tools/stagec/run_cpython_subset.py" ]; then
+        mcopy -o -i "$IMAGE" "tools/stagec/run_cpython_subset.py" "::/usr/lib/python3.12/run_cpython_subset.py"
+    fi
+
+    if [ -d "tools/stagec/cproj" ]; then
+        mdir -i "$IMAGE" "::/home/cproj" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/home/cproj" < /dev/null
+        mcopy -o -i "$IMAGE" tools/stagec/cproj/* "::/home/cproj/"
+    fi
+
+    TCC_SRC_DIR="/root/tinycc"
+    [ -d "$STAGEC_DIR/tinycc" ] && TCC_SRC_DIR="$STAGEC_DIR/tinycc"
+    if [ -f "$TCC_SRC_DIR/tcc.c" ] && [ -f "$TCC_SRC_DIR/config.h" ]; then
+        mdir -i "$IMAGE" "::/usr/src" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/usr/src" < /dev/null
+        mdir -i "$IMAGE" "::/usr/src/tcc" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/usr/src/tcc" < /dev/null
+        mdir -i "$IMAGE" "::/usr/src/tcc/include" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/usr/src/tcc/include" < /dev/null
+        for tf in tcc.c libtcc.c tccpp.c tccgen.c tccasm.c tccelf.c tccrun.c tccdbg.c tcctools.c \
+                  x86_64-gen.c x86_64-link.c i386-asm.c tcccoff.c tccmacho.c tccpe.c \
+                  tcc.h libtcc.h config.h tcctok.h i386-tok.h elf.h dwarf.h stab.h stab.def tcclib.h coff.h \
+                  i386-asm.h x86_64-asm.h tccdefs_.h il-opcodes.h; do
+            [ -f "$TCC_SRC_DIR/$tf" ] && mcopy -o -i "$IMAGE" "$TCC_SRC_DIR/$tf" "::/usr/src/tcc/$tf"
+        done
+        if [ -d "$TCC_SRC_DIR/include" ]; then
+            for ih in "$TCC_SRC_DIR/include"/*.h; do
+                [ -f "$ih" ] && mcopy -o -i "$IMAGE" "$ih" "::/usr/src/tcc/include/$(basename "$ih")"
+            done
+        fi
+    fi
+fi
+
 python3 -c "
 import struct
 w, h = 128, 128
