@@ -813,6 +813,21 @@ static int tcp_getsockopt(socket_t* sock, int level, int optname, void* optval, 
             *optlen = sizeof(int);
             return 0;
         }
+        if (optname == 30 /* SO_ACCEPTCONN */ && *optlen >= sizeof(int)) {
+            *(int*)optval = (sock->state == SS_LISTENING) ? 1 : 0;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        if (optname == 38 /* SO_PROTOCOL */ && *optlen >= sizeof(int)) {
+            *(int*)optval = sock->protocol ? sock->protocol : 6 /* IPPROTO_TCP */;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        if (optname == 39 /* SO_DOMAIN */ && *optlen >= sizeof(int)) {
+            *(int*)optval = sock->domain;
+            *optlen = sizeof(int);
+            return 0;
+        }
     }
     return -ENOPROTOOPT;
 }

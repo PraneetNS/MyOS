@@ -556,7 +556,17 @@ int socket_setsockopt(socket_t* s, int level, int optname, const void* optval, u
 
 int socket_getsockopt(socket_t* s, int level, int optname, void* optval, uint32_t* optlen) {
     if (!s || !optval || !optlen) return -EINVAL;
-    if (s->ops && s->ops->getsockopt) return s->ops->getsockopt(s, level, optname, optval, optlen);
+    if (s->ops && s->ops->getsockopt) {
+        int r = s->ops->getsockopt(s, level, optname, optval, optlen);
+        if (r != -ENOPROTOOPT) return r;
+    }
+    if (level == SOL_SOCKET && *optlen >= sizeof(int)) {
+        if (optname == SO_TYPE) { *(int*)optval = s->type; *optlen = sizeof(int); return 0; }
+        if (optname == SO_ERROR) { *(int*)optval = 0; *optlen = sizeof(int); return 0; }
+        if (optname == 30 /* SO_ACCEPTCONN */) { *(int*)optval = (s->state == SS_LISTENING) ? 1 : 0; *optlen = sizeof(int); return 0; }
+        if (optname == 38 /* SO_PROTOCOL */) { *(int*)optval = s->protocol; *optlen = sizeof(int); return 0; }
+        if (optname == 39 /* SO_DOMAIN */) { *(int*)optval = s->domain; *optlen = sizeof(int); return 0; }
+    }
     return -ENOPROTOOPT;
 }
 
