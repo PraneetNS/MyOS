@@ -192,8 +192,8 @@ jobs:
           sudo mkdir -p /opt/myos-thirdparty
           sudo chown -R $USER:$USER /opt/myos-thirdparty
           if [ ! -x /opt/myos-thirdparty/busybox.elf ] || [ ! -x /opt/myos-thirdparty/busybox_dyn ]; then
-            curl -fL --connect-timeout 20 --retry 2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2 -o /tmp/bb.tar.bz2 || \
-              curl -fL --connect-timeout 20 --retry 2 https://deb.debian.org/debian/pool/main/b/busybox/busybox_1.36.1.orig.tar.bz2 -o /tmp/bb.tar.bz2
+            curl -fL --connect-timeout 20 --retry 2 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 -o /tmp/bb.tar.bz2 || \
+              curl -fL --connect-timeout 20 --retry 2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2 -o /tmp/bb.tar.bz2
             rm -rf /tmp/bb-build && mkdir -p /tmp/bb-build
             tar -xjf /tmp/bb.tar.bz2 -C /tmp/bb-build
             cp -r /tmp/bb-build/busybox-1.36.1 /tmp/bb-build/busybox-dyn
