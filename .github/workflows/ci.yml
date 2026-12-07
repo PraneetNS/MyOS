@@ -147,7 +147,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf fonts-dejavu-core bzip2
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf fonts-dejavu-core bzip2 zip curl xz-utils
 
       - name: Cache Cross Toolchain
         id: cache-cross-nightly
