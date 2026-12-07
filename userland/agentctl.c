@@ -40,6 +40,7 @@ static void print_usage(const char* prog) {
     printf("    --window                 Allow window management capability\n");
     printf("    --spawn                  Allow spawning/delegating child agents\n");
     printf("    --net-proxy              Allow network proxy capability\n");
+    printf("    --net-raw                Allow raw/AF_INET socket capability\n");
     printf("    --bus-call <prefix>      Allow calling intent bus skills with prefix\n");
     printf("    --bus-provide <prefix>   Allow providing intent bus skills with prefix\n");
     printf("    --principal <name>       Set stable principal string (<=31 chars)\n");
@@ -115,6 +116,8 @@ static int cmd_create(int argc, char** argv) {
             caps.mask |= CAP_SPAWN;
         } else if (strcmp(argv[i], "--net-proxy") == 0) {
             caps.mask |= CAP_NET_PROXY;
+        } else if (strcmp(argv[i], "--net-raw") == 0) {
+            caps.mask |= CAP_NET_RAW_INET;
         } else if (strcmp(argv[i], "--bus-call") == 0 && i + 1 < argc) {
             caps.mask |= CAP_BUS_CALL;
             if (caps.num_bus_call < MAX_PATH_RULES) {
