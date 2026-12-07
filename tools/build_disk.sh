@@ -304,6 +304,12 @@ if [ "${MYOS_INCLUDE_STAGEC:-1}" = "1" ] && [ -d "$STAGEC_DIR" ]; then
         mcopy -o -i "$IMAGE" tools/stagec/cproj/* "::/home/cproj/"
     fi
 
+    mdir -i "$IMAGE" "::/home/data" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/home/data" < /dev/null
+    mdir -i "$IMAGE" "::/home/out" >/dev/null 2>&1 || mmd -i "$IMAGE" "::/home/out" < /dev/null
+    printf 'item,qty,price\nGPU-A100,4,12500\nSwitch-100G,8,3200\nNVMe-Rack,12,1850\n' > /tmp/myos_sales.csv
+    mcopy -o -i "$IMAGE" /tmp/myos_sales.csv "::/home/data/sales.csv"
+    rm -f /tmp/myos_sales.csv
+
     TCC_SRC_DIR="/root/tinycc"
     [ -d "$STAGEC_DIR/tinycc" ] && TCC_SRC_DIR="$STAGEC_DIR/tinycc"
     if [ -f "$TCC_SRC_DIR/tcc.c" ] && [ -f "$TCC_SRC_DIR/config.h" ]; then

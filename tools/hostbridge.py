@@ -207,6 +207,24 @@ class HostBridge:
                 "error": None
             }
 
+        if "code-interpreter" in all_text.lower() or "sales.csv" in all_text.lower():
+            py_code = (
+                "import csv, json\n"
+                "rows = list(csv.DictReader(open('/home/data/sales.csv')))\n"
+                "total = sum(int(r['qty']) * int(r['price']) for r in rows)\n"
+                "items = {r['item']: int(r['qty']) * int(r['price']) for r in rows}\n"
+                "out = {'rows': len(rows), 'total_revenue': total, 'items': items}\n"
+                "json.dump(out, open('/home/out/summary.json', 'w'))\n"
+                "print('CODEINT_REVENUE', total, 'ROWS', len(rows))\n"
+            )
+            return {
+                "id": req_id,
+                "text": py_code,
+                "tool_calls": [],
+                "usage": {"in": len(all_text) // 4, "out": len(py_code) // 4},
+                "error": None
+            }
+
         # Check for multi-step organizer demo
         if "organizer" in all_text.lower() or "list /home and summarize" in all_text.lower():
             # Step-based progression
