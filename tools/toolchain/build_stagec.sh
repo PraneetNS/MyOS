@@ -157,6 +157,7 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/python3.elf" ] || [ ! -f "$OUT_DIR/p
         cd "$BUILD_TMP/cpython"
         # musl-gcc wraps host gcc whose --print-multiarch leaks x86_64-linux-gnu while triplet is x86_64-linux-musl
         sed -i 's/--print-multiarch/--print-nonexistent/g' configure
+        PKG_CONFIG=false \
         CC=musl-gcc \
         CFLAGS="-O2 -I$DEPS_DIR/include" \
         CPPFLAGS="-I$DEPS_DIR/include" \
@@ -165,22 +166,16 @@ if [ "$REBUILD" = "1" ] || [ ! -f "$OUT_DIR/python3.elf" ] || [ ! -f "$OUT_DIR/p
         ./configure --prefix=/usr --disable-shared \
             --without-ensurepip --with-system-expat=no --with-system-libmpdec=no \
             --disable-test-modules
-        sed -e 's/^\*shared\*/\*static\*/g' \
-            -e 's/^audioop /#audioop /' \
-            -e 's/^_codecs_cn /#_codecs_cn /' \
-            -e 's/^_codecs_hk /#_codecs_hk /' \
-            -e 's/^_codecs_iso2022 /#_codecs_iso2022 /' \
-            -e 's/^_codecs_jp /#_codecs_jp /' \
-            -e 's/^_codecs_kr /#_codecs_kr /' \
-            -e 's/^_codecs_tw /#_codecs_tw /' \
-            -e 's/^ossaudiodev /#ossaudiodev /' \
-            -e 's/^spwd /#spwd /' \
-            -e 's/^xxlimited /#xxlimited /' \
-            -e 's/^xxlimited_35 /#xxlimited_35 /' \
-            -e 's/^_ctypes /#_ctypes /' \
-            Modules/Setup.stdlib > Modules/Setup.local
-        make -j"$JOBS"
-        make install DESTDIR="$OUT_DIR/cpython"
+        {
+            printf '*disabled*\n'
+            printf '%s\n' \
+                audioop _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw \
+                ossaudiodev spwd xxlimited xxlimited_35 _ctypes _ctypes_test \
+                _ssl _hashlib _bz2 _lzma _curses _curses_panel _dbm _gdbm _tkinter _uuid readline nis
+            sed 's/^\*shared\*/\*static\*/g' Modules/Setup.stdlib
+        } > Modules/Setup.local
+        make -j"$JOBS" SHAREDMODS=""
+        make install DESTDIR="$OUT_DIR/cpython" SHAREDMODS=""
         cp python "$OUT_DIR/python3.elf"
         strip "$OUT_DIR/python3.elf"
         (
