@@ -1064,7 +1064,19 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             uint64_t t_lookup_start = rdtsc_cycles();
             vnode_t* vn = 0;
+            int has_slash = 0;
+            for (int k = 0; ep->kname[k]; k++) {
+                if (ep->kname[k] == '/') {
+                    has_slash = 1;
+                    break;
+                }
+            }
             if (vfs_resolve_path_ex(ep->kname, me->cwd, &vn, 1, ep->resolved_canon, sizeof(ep->resolved_canon)) != 0 || !vn) {
+                if (has_slash) {
+                    kfree(ep);
+                    regs->eax = (uint32_t) -ENOENT;
+                    break;
+                }
                 ep->bin_path[0] = '/'; ep->bin_path[1] = 'b'; ep->bin_path[2] = 'i'; ep->bin_path[3] = 'n'; ep->bin_path[4] = '/';
                 int l = 0;
                 while (ep->kname[l] && l < PATH_MAX - 6) {
@@ -2021,6 +2033,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             while (bytes_written < count) {
                 struct dirent k_ent;
                 memset(&k_ent, 0, sizeof(k_ent));
+                uint32_t prev_off = me->fds[fd]->offset;
                 int ret = vfs_readdir(me->fds[fd], &k_ent);
                 if (ret <= 0) {
                     if (ret < 0 && bytes_written == 0) {
@@ -2046,7 +2059,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     if (bytes_written == 0) {
                         regs->eax = (uint32_t) -EINVAL;
                     } else {
-                        if (me->fds[fd]->offset > 0) me->fds[fd]->offset--;
+                        me->fds[fd]->offset = prev_off;
                         regs->eax = bytes_written;
                     }
                     break;
@@ -2072,14 +2085,16 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
                 if (copy_to_user(u_buf + bytes_written, rec_buf, reclen) != 0) {
                     if (bytes_written == 0) regs->eax = (uint32_t) -EFAULT;
-                    else regs->eax = bytes_written;
+                    else {
+                        me->fds[fd]->offset = prev_off;
+                        regs->eax = bytes_written;
+                    }
                     break;
                 }
 
                 bytes_written += reclen;
-                regs->eax = bytes_written;
-                break;
             }
+            if (bytes_written > 0) regs->eax = bytes_written;
             break;
         }
 
@@ -3769,8 +3784,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -EFAULT;
                     break;
                 }
-                if (val) of->flags |= O_NONBLOCK;
+                if (val) of->flags |= (O_NONBLOCK | O_NONBLOCK_LINUX);
                 else of->flags &= ~(O_NONBLOCK | O_NONBLOCK_LINUX);
+                if (of->type == OPEN_FILE_SOCKET && of->sock) {
+                    socket_t* so = (socket_t*) of->sock;
+                    if (val) so->flags |= SOCK_NONBLOCK;
+                    else so->flags &= ~(SOCK_NONBLOCK | O_NONBLOCK_LINUX);
+                }
                 open_file_unref(of);
                 regs->eax = 0;
                 break;

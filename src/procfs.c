@@ -1122,19 +1122,16 @@ static int proc_fd_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entr
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
     if (!p) return 0;
 
-    uint32_t target_idx = index - 2;
-    uint32_t active_count = 0;
-    for (int i = 0; i < MAX_FDS; i++) {
+    int start_fd = (int)(index - 2);
+    for (int i = start_fd; i < MAX_FDS; i++) {
         if (p->fds[i]) {
-            if (active_count == target_idx) {
-                entry->d_ino = 2000 + i;
-                entry->d_type = 1;
-                entry->d_size = 0;
-                int pos = 0;
-                append_uint(entry->d_name, &pos, sizeof(entry->d_name), (uint32_t)i);
-                return 1;
-            }
-            active_count++;
+            entry->d_ino = 2000 + i;
+            entry->d_type = 1;
+            entry->d_size = 0;
+            int pos = 0;
+            append_uint(entry->d_name, &pos, sizeof(entry->d_name), (uint32_t)i);
+            /* Advance offset directly to slot i + 1 so closing lower fds mid-scan never skips entries. */
+            return (i - start_fd) + 1;
         }
     }
     return 0;
