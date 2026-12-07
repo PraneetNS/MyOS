@@ -149,16 +149,30 @@ void kernel_reboot(uint32_t cmd) {
         scheduler_yield();
     }
 
-    /* 3. Send SIGKILL to any remaining processes */
+    /* 3. Send SIGKILL to any remaining processes and let them unwind kernel locks */
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t* p = process_table_entry(i);
         if (p && p != me && p->pid > 0 && p->state != PROC_UNUSED && p->state != PROC_EXITED && p->state != PROC_ZOMBIE) {
             sig_send(p, SIGKILL);
         }
     }
+    uint32_t kill_tick = timer_get_ticks();
+    while (timer_get_ticks() - kill_tick < 50) {
+        int any_alive = 0;
+        for (int i = 0; i < MAX_PROCESSES; i++) {
+            process_t* p = process_table_entry(i);
+            if (p && p != me && p->pid > 0 && p->state != PROC_UNUSED && p->state != PROC_EXITED && p->state != PROC_ZOMBIE) {
+                any_alive = 1;
+                break;
+            }
+        }
+        if (!any_alive) break;
+        scheduler_yield();
+    }
 
-    /* 4. Save CSPRNG seed and sync buffer cache */
+    /* 4. Save CSPRNG seed and flush buffer cache twice to ensure clean quiesce */
     random_save_seed();
+    bcache_sync();
     bcache_sync();
 
     /* 5. Perform requested power action */
