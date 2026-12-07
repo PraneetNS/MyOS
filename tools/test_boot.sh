@@ -497,7 +497,8 @@ run_session_10B() {
     python3 tools/vm_expect.py --disk "$DISK" --mem 256 --log "$LOG" --quiet <<'EOF'
 BOOT 45
 CMD_T 90 concur_test.elf
-POWEROFF 15
+CMD sync
+POWEROFF 30
 EOF
     tr -d '\r' < "$LOG" > "${LOG}.tmp" && mv "${LOG}.tmp" "$LOG"
     grep -q "\[concur_test\] PASS: 4 concurrent workers + spinner, no path corruption, zero leaks!" "$LOG" || { echo "FAIL: S10B concur_test"; cat "$LOG"; return 1; }

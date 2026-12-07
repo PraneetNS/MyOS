@@ -225,7 +225,8 @@ class VMSession:
         self.wait_exit(timeout=timeout)
 
     def wait_exit(self, timeout=15.0):
-        deadline = time.monotonic() + timeout
+        eff_timeout = max(timeout, 45.0) if not kvm_available() else timeout
+        deadline = time.monotonic() + eff_timeout
         while self.proc.poll() is None and time.monotonic() < deadline:
             self._pump(0.05)
         self._pump(0.02)
@@ -236,6 +237,7 @@ class VMSession:
             except Exception:
                 self.proc.kill()
                 self.proc.wait()
+            raise TimeoutError(f"QEMU did not exit cleanly within {eff_timeout}s during poweroff/reboot")
 
     def close(self):
         if self.proc.poll() is None:
