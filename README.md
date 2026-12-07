@@ -18,10 +18,11 @@ sha256sum -c SHA256SUMS
 
 ### 2. Boot under QEMU (Linux, macOS, WSL)
 ```bash
-qemu-system-x86_64 -m 256 -cdrom myos.iso \
+qemu-system-x86_64 -m 512 -cdrom myos.iso \
     -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 ```
+> *Tip*: `-m 256` suffices for base OS daemons, shell utilities, and Sessions 1–25; use `-m 512` for CPython 3.12, Go/Rust workloads, and the Code Interpreter demo.
 
 ### 3. Local One-Liner to Reproduce CI Locally
 ```bash
@@ -120,11 +121,11 @@ MyOS implements the **Linux x86-64 native syscall ABI** as its primary userland 
 - **Standard Toolchain & Binary Compatibility**: Directly executes both **static** and **dynamically linked (`PT_INTERP`)** x86-64 ELF binaries built with musl libc:
   - **Dynamic Linking (`ld-musl-x86_64.so.1`)**: PIE + ASLR, `dlopen`/`dlsym`, `GNU_RELRO` + `BIND_NOW` enforcement, W^X policy, sandboxed `PT_INTERP`/`dlopen` capability checks, and `LD_PRELOAD`/`LD_LIBRARY_PATH` stripping for agents (`hello_dyn`, `busybox_dyn`).
   - **POSIX Threads & Modern Event Loops**: Full `clone`/`futex` (`pthreads`), `epoll` (TCP loopback, PTYs, `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`, nested epoll + `-ELOOP`, `epoll_pwait`), `eventfd`, `timerfd`, `signalfd`, `flock`, `ppoll`, `pselect6`, `dup3`, `accept4`, `pipe2`, plus per-process `RLIMIT_NOFILE` and per-agent fd/watch caps.
-  - **BusyBox 1.36.1 (static & dynamic)**: Full multi-call Unix userland; upstream testsuite executed inside MyOS (`busybox ash ./runtest`): **892 PASS / 39 FAIL / 4 SKIPPED / 1 UNTESTED** (vs host Linux baseline 912 PASS / 19 FAIL with the same binary).
-  - **Lua 5.4.6**: Full scripting engine.
-  - **MicroPython 3.4.0**: Python 3.4-compatible subset runtime (minimal unix build).
-  - **Tiny C Compiler (TCC) 0.9.28rc**: **Self-hosting** C compiler running directly inside MyOS, compiling C programs into native static ELF64 binaries on disk.
-- **Precise Syscall Coverage**: **165 Linux 6.1 syscalls (36.6%)** implemented or cleanly stubbed. All unimplemented Linux syscalls safely return `-ENOSYS` with rate-limited serial logging. See [docs/linux_compat.md](docs/linux_compat.md) for the full matrix and BusyBox diff table.
+  - **CPython 3.12.8** (static musl + threading + builtin `zlib`/`sqlite3`): Passes **1400/1538** across 26 curated stdlib/runtime modules (`json`, `re`, `math`, `struct`, `hashlib`, `itertools`, `collections`, `threading`, `subprocess`, `socket`, `tempfile`, `sqlite3`, `os`); runs inside `standard` & `no-network` agent sandboxes.
+  - **Go 1.23.6** (`CGO_ENABLED=0`) & **Rust 1.83.0** (`x86_64-unknown-linux-musl`): Full goroutines/channels/`net/http` loopback/`os/exec`/`/proc/self/exe` (`gotest.elf`), and `std::thread`/`mpsc`/`std::fs`/`std::process`/TCP echo (`rusttest.elf`), both enforced by agent capabilities and syscall profiles.
+  - **Developer Toolchain**: **Git 2.47.1** (`init`/`add`/`commit`/`diff`/`branch`/`log`), **GNU Make 4.4.1**, **SQLite 3.47.2** (`sqlite3`), **jq 1.7.1**, and **TCC 0.9.28rc** (**stage-2 self-hosting**: builds multi-file C projects and rebuilds TCC itself inside MyOS).
+  - **BusyBox 1.36.1 (static & dynamic)**, **Lua 5.4.6**, & **MicroPython 3.4.0**: Upstream BusyBox testsuite executed inside MyOS: **892 PASS / 39 FAIL / 4 SKIPPED / 1 UNTESTED** (vs host Linux baseline 912 PASS / 19 FAIL with the same binary).
+- **Honest Compatibility Scope & Limits**: **165 Linux 6.1 syscalls (36.6%)** implemented (192 policy-classified dispatch entries; unimplemented syscalls safely return `-ENOSYS`). Single-CPU (`UP`), 100Hz PIT timer (10ms tick resolution), 256 MB FAT16 root filesystem (no symlinks/FIFOs/POSIX mode bits on `/`; POSIX semantics on `tmpfs` `/tmp`), and musl-only dynamic linking (`ld-musl-x86_64.so.1`). See [docs/linux_compat.md](docs/linux_compat.md) for the full 3-way diff tables and syscall matrix.
 
 ---
 

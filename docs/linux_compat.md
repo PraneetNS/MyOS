@@ -26,15 +26,19 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 
 ---
 
-## Supported Software Suites (Verified Passing in Sessions 23–25)
+## Supported Software Suites (Verified Passing in Sessions 23–26)
 
 | Software | Variant / Version | Status | Notes |
 |---|---|---|---|
 | **Musl Libc** | Static & Dynamic (`ld-musl-x86_64.so.1`) | **PASS** | `PT_INTERP`, PIE + ASLR, `dlopen`/`dlsym`, `GNU_RELRO` + `BIND_NOW`, `pthreads`/`futex`, `epoll`/`eventfd`/`timerfd`/`signalfd` |
+| **CPython** | 3.12.8 (static musl + threading + builtin `zlib`/`sqlite3`) | **PASS** | On-disk: `/bin/python3` (`9.6M`), `/usr/lib/python312.zip` (`2.3M`), `/usr/lib/python3.12` (`5.5M`). Curated stdlib suite in MyOS: **1400 PASS / 31 FAIL+ERR / 107 SKIP** of 1538 (see 3-way diff below); runs inside `standard` & `no-network` agent sandboxes |
+| **Go** | 1.23.6 (`CGO_ENABLED=0 linux/amd64`) | **PASS** | `/bin/gotest.elf` (`5.4M`): goroutines, channels, `sync.Mutex`, `time.Sleep`/tickers, `os/exec`, `/proc/self/exe`, `net/http` loopback (`GO_ALL_TESTS_PASSED`) |
+| **Rust** | 1.83.0 (`x86_64-unknown-linux-musl`) | **PASS** | `/bin/rusttest.elf` (`602.3K`): `std::thread`, `mpsc`, `std::fs`, `std::process::Command`, `std::net` TCP loopback echo (`RUST_ALL_TESTS_PASSED`) |
 | **BusyBox** | 1.36.1 (static & dynamic musl) | **PASS** | In-MyOS VM upstream testsuite (`busybox ash ./runtest`): **892 PASS, 39 FAIL, 4 SKIPPED, 1 UNTESTED** (of 936); host Linux baseline with same binary: 912 PASS, 19 FAIL, 4 SKIPPED, 1 UNTESTED (see breakdown below) |
-| **Lua** | 5.4.6 (static musl) | **PASS** | Full language interpreter, expression evaluation (`6*7 = 42`) |
-| **MicroPython** | MicroPython 3.4.0 unix minimal | **PASS** | Python 3.4-compatible subset, AST execution, `sys.version`, standard objects, math |
-| **TCC (Tiny C Compiler)** | 0.9.28rc (static musl) | **PASS** | **Self-hosting**: compiles `/hello.c` to static ELF64 on MyOS and executes natively |
+| **Git** | 2.47.1 (static musl, `ETC_GITCONFIG=/etc/gitconfig`) | **PASS** | `/bin/git` (`3.8M`): `init`, `add`, `commit`, `branch`, `checkout`, `diff`, `log` on FAT16 & tmpfs |
+| **GNU Make & TCC** | Make 4.4.1 (`323.6K`) + TCC 0.9.28rc (`401.9K`) | **PASS** | **Self-hosting stage 2**: builds multi-file C projects on FAT16 and rebuilds TCC itself (`/tmp/tcc2.elf`, `ONE_SOURCE=1`) inside MyOS from `/usr/src/tcc` (`1.5M`), then compiles & runs `/home/cproj` (`CPROJ_MAKE_TCC_OK val=42`) |
+| **SQLite3 & jq** | SQLite 3.47.2 (`1.8M`) + jq 1.7.1 (`969.6K`) | **PASS** | CLI + CPython `sqlite3` module with `fcntl` byte-range locks and stable FAT16 directory-slot inodes; streaming JSON transforms |
+| **Lua & MicroPython** | Lua 5.4.6 + MicroPython 3.4.0 | **PASS** | Fast minimal interpreters (`/bin/lua`, `/bin/python`, Session 23) |
 
 ---
 
@@ -73,13 +77,55 @@ MyOS supports native ELF64 dynamic linking via `PT_INTERP` (verified with `/lib/
 | 292 | `dup3` | Atomic `O_CLOEXEC`, rejects `oldfd == newfd` with `-EINVAL` |
 | 293 | `pipe2` | `O_NONBLOCK` / `O_CLOEXEC` |
 
-### Static CPython Attempt & Analysis
-- **Attempt**: Static compilation of CPython 3.11 / 3.12 with musl libc targeting MyOS.
-- **Findings & Blockers**:
-  1. **Binary & Memory Footprint**: A static CPython build with standard builtins exceeds 25MB in binary size and demands 30MB+ of heap during interpreter initialization, plus a 40MB+ standard library folder on disk (`lib/python3.11/`).
-  2. **Threading & Concurrency**: CPython initialization strongly expects POSIX thread runtime (`pthread_create`, `futex` robust lists, and `clone(CLONE_THREAD)`).
-  3. **Dynamic Extensions**: CPython's module system depends heavily on `dlopen`/`dlsym` for shared libraries.
-- **Architectural Decision**: **MicroPython 3.4.0 unix minimal** was selected and integrated. MicroPython provides a Python 3.4-compatible subset (lexical parsing, AST compilation, and core language semantics without full CPython standard library bloat) in a lightweight 350KB static binary with zero external library dependencies, booting instantly and operating strictly within MyOS agent memory constraints.
+### Stage C Real Software Ecosystem (CPython 3.12.8, Go, Rust, Dev Tools)
+
+Stage C artifacts are built reproducibly with SHA-256-verified upstream sources by [`tools/toolchain/build_stagec.sh`](../tools/toolchain/build_stagec.sh) and packaged onto a **256 MB FAT16** default disk image (`tools/build_disk.sh`). Because Stage C tools target full POSIX runtimes inside up to `512 MB` guest RAM, boot QEMU with `-m 512` when exercising CPython 3.12 or Go/Rust workloads alongside desktop daemons.
+
+#### CPython 3.12.8 Curated Subset: MyOS VM vs. Host Linux (Same `python3.elf` Binary)
+Executed via `/bin/python3 /usr/lib/python3.12/run_cpython_subset.py` inside MyOS (`1538` total tests: **1400 PASS, 31 FAIL/ERR, 107 SKIP**):
+
+| Module(s) | Host Linux (`PASS / FAIL+ERR / SKIP`) | MyOS VM (`PASS / FAIL+ERR / SKIP`) | Triage of Differences |
+|---|---:|---:|---|
+| `test_json.*` (6 modules) | `85 / 0 / 1` | `85 / 0 / 1` | Exact host match |
+| `test_re` | `160 / 2 / 2` | `160 / 2 / 2` | Exact host match (`locale` tests fail in musl-C locale on both) |
+| `test_math` | `77 / 0 / 2` | `77 / 0 / 2` | Exact host match |
+| `test_struct` | `37 / 0 / 1` | `37 / 0 / 1` | Exact host match |
+| `test_hashlib` | `63 / 0 / 15` | `63 / 0 / 15` | Exact host match |
+| `test_itertools` | `131 / 0 / 9` | `131 / 0 / 9` | Exact host match |
+| `test_collections` | `114 / 0 / 0` | `114 / 0 / 0` | Exact host match |
+| `test_threading` | `197 / 7 / 4` | `197 / 7 / 4` | Exact host match (7 `SubinterpThreadingTests` / `_testcapi` absent in static build on both) |
+| `test_socket.{BasicTCPTest,TCPCloserTest}` | `9 / 2 / 0` | `9 / 2 / 0` | Exact host match (`testShutdown_overflow` requires `_testcapi`) |
+| `test_sqlite3.{test_types,test_backup,test_factory}` | `85 / 0 / 2` | `85 / 0 / 2` | Exact host match |
+| `test_tempfile` | `108 / 0 / 8` | `106 / 0 / 10` | 2 additional symlink tests skipped cleanly on root FAT16 |
+| `test_subprocess` | `291 / 3 / 47` (host py) | `283 / 11 / 47` | MyOS-only limits: `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (`EINVAL`, 4 errs), non-seekable stdio stream (`3 errs`), root FAT16 `umask` (`1 fail`), `setuid(65534)` single-user kernel (`2 fails`), `test_getoutput` (`1 fail`) |
+| `test_os.{File,StatAttribute,Environ,Makedir,Blocking}Tests` | `56 / 1 / 9` | `51 / 1 / 14` | Root FAT16 lacks sparse-file/mode/link attributes (`5` extra skips; `test_mode` fails `umask` identically to root host) |
+| `test_os.WalkTests` | `10 / 0 / 0` | `2 / 8 / 0` | Runs in CWD `/` (FAT16): no `mkfifo` (`2 errs`), no FAT16 symlinks/`chmod 0` (`6 fails`) |
+
+**Kernel Fixes Landed for Stage C Compatibility**:
+- **Signal `ucontext_t` + FPU restore** (`SA_SIGINFO` `uc_mcontext`, `SIGSEGV`/`SIGILL`/`SIGFPE` `si_addr` for Go runtime & stack growth).
+- **COW-safe futex keying**: Private/anonymous futexes keyed by `(pml4, uaddr)` across COW `fork()`, eliminating lost wakeups under Go/pthreads (`gotest.elf all` 10/10 pass).
+- **Stable FAT16 inodes**: `st_ino`/`d_ino` derived from directory entry slot instead of mutable `first_cluster` (SQLite read/write + CPython `sqlite3`).
+- **`CLONE_VM` `posix_spawn`**, **`fcntl` byte-range locks** (`F_GETLK`/`F_SETLK`/`F_SETLKW`), **`FIONBIO`** (`O_NONBLOCK_LINUX` sync), **`SO_ACCEPTCONN`/`SO_PROTOCOL`/`SO_DOMAIN`**, **`-ENOTDIR`** on non-directory parent lookups, **non-zero `fat16_truncate`**, **`execve` slash resolution**, and **slot-indexed `/proc/<pid>/fd` + multi-entry `getdents64`**.
+- **Clean `-ENOSYS` handling**: Unimplemented syscalls occasionally probed by Stage C runtimes (`mremap` nr 25, `waitid` nr 247, `pidfd_open` nr 434) safely return `-ENOSYS` and trigger standard CPython/Go fallbacks without errors.
+
+#### Go 1.23.6 Timer Resolution (`gotest.elf timer`, 100Hz PIT)
+Measured directly inside MyOS (`CLOCK_MONOTONIC` TSC-backed reads paired with 10ms PIT wakeup ticks):
+
+| Requested Sleep | Measured Sleep (`gotest.elf timer`) | Error / Notes |
+|---:|---:|---|
+| `1ms` | `10ms` | `+9.00ms` (ceiling to 1 PIT tick) |
+| `2ms` | `10ms` | `+8.00ms` |
+| `5ms` | `10ms` | `+5.00ms` |
+| `10ms` | `10ms` | `0.00ms` |
+| `15ms` | `20ms` | `+5.00ms` (ceiling to 2 PIT ticks) |
+| `25ms` | `30ms` | `+5.00ms` |
+| `50ms` | `50ms` | `0.00ms` |
+| `5x10ms Ticker` | `50ms` | Exact `50ms` (`GO_TICKER_5X10MS`) |
+
+Because `nanosleep`/`clock_nanosleep` and `futex` timeouts use ceiling tick rounding ($\lceil n / 10\text{ms} \rceil$), deadlines never fire early and Go/Rust/Python threads avoid busy-spinning, at a bounded worst-case sub-10ms wakeup latency under the 100Hz PIT.
+
+#### Default Disk Image & FAT16 Limits
+- Default `disk.img` size is **256 MB** (`524,288` sectors, ~`145 MB` free after Stage C tools, TCC source, and BusyBox). Maximum single FAT16 file size < 256 MB; long filenames up to 255 bytes are supported, while POSIX symlinks/FIFOs/hardlinks and per-file Unix mode/uid ownership exist on `tmpfs` (`/tmp`, `/run`, `/dev/shm`) rather than root FAT16 (`/`).
 
 ---
 
