@@ -136,7 +136,7 @@ jobs:
             disk.img
 
   nightly-tests:
-    name: Nightly Full Regression (Sessions 1-25, 3x Consistency)
+    name: Nightly Full Regression (Sessions 1-26, 3x Consistency)
     runs-on: ubuntu-24.04
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 180
