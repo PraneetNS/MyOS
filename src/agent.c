@@ -1157,7 +1157,12 @@ void agent_killswitch_check_deferred(void) {
 
 int agent_killswitch_toggle(void) {
     agent_killswitch_request();
-    agent_killswitch_check_deferred();
+    /* check_deferred() only trylocks s_agent_lock; if another thread holds it the toggle stays
+     * pending. Wait until it has been applied so the returned state reflects this toggle. */
+    for (int spins = 0; s_killswitch_pending && spins < 2000; spins++) {
+        agent_killswitch_check_deferred();
+        if (s_killswitch_pending) scheduler_yield();
+    }
     return s_killswitch_active;
 }
 
