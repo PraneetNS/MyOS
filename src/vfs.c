@@ -614,6 +614,13 @@ int vfs_resolve_parent_ex(const char* path, const char* cwd, vnode_t** dir_out, 
         if (len > NAME_MAX) return -ENAMETOOLONG;
         int ret = vfs_resolve_path_ex(cwd ? cwd : "/", "/", dir_out, 1, parent_canon_out, parent_canon_max);
         if (ret != 0) return ret;
+        if (!*dir_out || (*dir_out)->type != VNODE_DIR) {
+            if (*dir_out) {
+                vnode_unref(*dir_out);
+                *dir_out = 0;
+            }
+            return -ENOTDIR;
+        }
         int j = 0;
         while (j < len && j < name_max - 1) {
             name_out[j] = path[j];
@@ -639,6 +646,13 @@ int vfs_resolve_parent_ex(const char* path, const char* cwd, vnode_t** dir_out, 
 
     int ret = vfs_resolve_path_ex(parent_path, cwd, dir_out, 1, parent_canon_out, parent_canon_max);
     if (ret != 0) return ret;
+    if (!*dir_out || (*dir_out)->type != VNODE_DIR) {
+        if (*dir_out) {
+            vnode_unref(*dir_out);
+            *dir_out = 0;
+        }
+        return -ENOTDIR;
+    }
 
     const char* child_start = path + last_slash + 1;
     int child_len = len - (last_slash + 1);

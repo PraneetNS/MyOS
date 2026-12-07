@@ -1054,6 +1054,7 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
 
 static int fat16_create(vnode_t* dir, const char* name, vnode_t** out) {
     fat_node_t* dnode = (fat_node_t*) dir->fs_data;
+    if (!dnode || !dnode->is_dir) return -ENOTDIR;
 
     int v = fat16_validate_name(name);
     if (v != 0) return v;
@@ -1107,6 +1108,7 @@ static int fat16_create(vnode_t* dir, const char* name, vnode_t** out) {
 
 static int fat16_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     fat_node_t* dnode = (fat_node_t*) dir->fs_data;
+    if (!dnode || !dnode->is_dir) return -ENOTDIR;
 
     int v = fat16_validate_name(name);
     if (v != 0) return v;
@@ -1426,6 +1428,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
     if (!node || node->type == VNODE_DIR) return -EISDIR;
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode || fnode->is_dir) return -EISDIR;
+    if (length == node->size) return 0;
     if (length == 0) {
         if (fnode->first_cluster) {
             fat_free_chain(fnode->first_cluster);
@@ -1444,6 +1447,46 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
                 *(fat_dirent_t*)&sbuf[fnode->dir_offset] = e;
                 bcache_write(fnode->dir_sector, sbuf);
             }
+        }
+        return 0;
+    }
+    if (length > node->size) {
+        uint8_t z[512];
+        memset(z, 0, sizeof(z));
+        uint32_t pos = node->size;
+        while (pos < length) {
+            uint32_t chunk = length - pos;
+            if (chunk > sizeof(z)) chunk = sizeof(z);
+            int w = fat16_write(node, pos, z, chunk);
+            if (w <= 0) return w < 0 ? w : -EIO;
+            pos += (uint32_t) w;
+        }
+        return 0;
+    }
+    /* Shrink to 0 < length < node->size */
+    uint32_t bpc = bpb.sectors_per_cluster * 512U;
+    uint32_t keep = (length + bpc - 1U) / bpc;
+    if (fnode->first_cluster && keep > 0) {
+        uint16_t cur = fnode->first_cluster;
+        for (uint32_t i = 1; i < keep && cur >= 2 && cur < 0xFFF8; i++) {
+            cur = fat_get_entry(cur);
+        }
+        if (cur >= 2 && cur < 0xFFF8) {
+            uint16_t rest = fat_get_entry(cur);
+            if (rest >= 2 && rest < 0xFFF8) {
+                fat_set_entry(cur, 0xFFFF);
+                fat_free_chain(rest);
+            }
+        }
+    }
+    node->size = length;
+    fnode->file_size = length;
+    if (fnode->dir_sector) {
+        uint8_t sbuf[512];
+        if (bcache_read(fnode->dir_sector, sbuf) == 0) {
+            fat_dirent_t* e = (fat_dirent_t*)&sbuf[fnode->dir_offset];
+            e->file_size = length;
+            bcache_write(fnode->dir_sector, sbuf);
         }
     }
     return 0;
