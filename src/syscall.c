@@ -1702,6 +1702,20 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 for (uint64_t va = new_page; va < old_page; va += 4096) {
                     vmm_unmap_user_page(&me->as, va);
                 }
+                if (me->agent_id > 0 && old_page > new_page) {
+                    agent_uncharge_mem(me->agent_id, (uint32_t)((old_page - new_page) >> 12));
+                }
+            } else if (new_break > cur_break && me->agent_id > 0) {
+                uint64_t old_page = (cur_break + 4095ULL) & ~4095ULL;
+                uint64_t new_page = (new_break + 4095ULL) & ~4095ULL;
+                if (new_page > old_page) {
+                    uint64_t add_pages = (new_page - old_page) >> 12;
+                    if (add_pages > 0xFFFFFFFFULL || !agent_check_mem(me->agent_id, (uint32_t)add_pages)) {
+                        regs->eax = cur_break;
+                        break;
+                    }
+                    agent_charge_mem(me->agent_id, (uint32_t)add_pages);
+                }
             }
 
             me->heap_end = new_break;
@@ -3572,6 +3586,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             len = (len + 4095ULL) & ~4095ULL;
 
+            if ((flags & MAP_ANON) && me && me->agent_id > 0) {
+                uint64_t npages = len >> 12;
+                if (npages > 0xFFFFFFFFULL || !agent_check_mem(me->agent_id, (uint32_t)npages)) {
+                    regs->eax = (uint64_t) -ENOMEM;
+                    break;
+                }
+            }
+
             struct vnode* file = NULL;
             const char* file_path = NULL;
             uint64_t file_size = 0;
@@ -3728,6 +3750,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
+            if ((flags & MAP_ANON) && me && me->agent_id > 0) {
+                agent_charge_mem(me->agent_id, (uint32_t)(len >> 12));
+            }
             regs->eax = target_addr;
             break;
         }
@@ -3742,6 +3767,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
             int r = vma_unmap_range(me, addr, len);
+            if (r == 0 && me && me->agent_id > 0) {
+                agent_uncharge_mem(me->agent_id, (uint32_t)((len + 4095ULL) >> 12));
+            }
             regs->eax = (uint64_t) r;
             break;
         }

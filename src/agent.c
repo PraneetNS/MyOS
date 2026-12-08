@@ -657,13 +657,12 @@ int agent_check_mem(int agent_id, uint32_t additional_pages) {
     agent_t* ag = &s_agents[agent_id - 1];
     if (!ag->in_use) return 1;
 
-    if (ag->budget.max_mem_pages > 0 && ag->usage.mem_pages + additional_pages > ag->budget.max_mem_pages) {
-        if (ag->state == AGENT_STATE_RUNNING) {
-            ag->state = AGENT_STATE_SUSPENDED;
-            agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "mem limit exceeded; suspended");
-            serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u; suspended\n",
-                    agent_id, ag->usage.mem_pages, additional_pages, ag->budget.max_mem_pages);
-        }
+    if (ag->budget.max_mem_pages > 0 &&
+        (additional_pages > ag->budget.max_mem_pages ||
+         ag->usage.mem_pages + additional_pages > ag->budget.max_mem_pages)) {
+        agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "mem limit exceeded");
+        serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u\n",
+                agent_id, ag->usage.mem_pages, additional_pages, ag->budget.max_mem_pages);
         return 0;
     }
     return 1;
