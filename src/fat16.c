@@ -1533,14 +1533,18 @@ static int fat16_locked_lookup(vnode_t* dir, const char* name, vnode_t** out) {
 
 static int fat16_locked_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t count) {
     kmutex_lock(&fat_mutex);
+    kmutex_begin_long_op(&fat_mutex);
     int r = fat16_read(node, offset, buf, count);
+    kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
 }
 
 static int fat16_locked_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     kmutex_lock(&fat_mutex);
+    kmutex_begin_long_op(&fat_mutex);
     int r = fat16_write(node, offset, buf, count);
+    kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
 }
@@ -1589,7 +1593,9 @@ static int fat16_locked_readdir(vnode_t* dir, uint32_t index, struct dirent* ent
 
 static int fat16_locked_truncate(vnode_t* node, uint32_t length) {
     kmutex_lock(&fat_mutex);
+    kmutex_begin_long_op(&fat_mutex);
     int r = fat16_truncate(node, length);
+    kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
 }
