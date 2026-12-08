@@ -2710,6 +2710,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
             break;
         }
 
+        case __NR_fadvise64: {
+            int fd = (int) regs->ebx;
+            process_t* me = scheduler_current();
+            if (!me || fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
+                regs->eax = (uint64_t) -EBADF;
+            } else {
+                regs->eax = 0;
+            }
+            break;
+        }
+
         case __NR_arch_prctl: {
             int code = (int) regs->ebx;
             uint64_t addr = regs->ecx;
@@ -3662,11 +3673,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
                 if (is_shared && !is_device) {
                     if (!tmpfs_is_tmpfs_vnode(file)) {
-                        /* MAP_SHARED on a FAT file returns -ENODEV */
-                        regs->eax = (uint64_t) -ENODEV;
-                        break;
-                    }
-                    if ((prot & PROT_WRITE) && (of->flags & O_ACCMODE) == O_RDONLY) {
+                        /* Writable MAP_SHARED on a FAT file is unsupported (-ENODEV);
+                           read-only MAP_SHARED is supported via demand paging (e.g. GGUF weights). */
+                        if (prot & PROT_WRITE) {
+                            regs->eax = (uint64_t) -ENODEV;
+                            break;
+                        }
+                    } else if ((prot & PROT_WRITE) && (of->flags & O_ACCMODE) == O_RDONLY) {
                         regs->eax = (uint64_t) -EACCES;
                         break;
                     }

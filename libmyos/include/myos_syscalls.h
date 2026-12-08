@@ -135,6 +135,7 @@
 #define __NR_clock_gettime       228
 #define __NR_clock_getres        229
 #define __NR_clock_nanosleep     230
+#define __NR_fadvise64           221
 #define __NR_exit_group          231
 #define __NR_epoll_wait          232
 #define __NR_epoll_ctl           233

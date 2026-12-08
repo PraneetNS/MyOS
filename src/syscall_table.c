@@ -64,6 +64,7 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { SYS_FCHMOD,      "fchmod",      sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK | SC_HOOK_FS_CAP,         PROF_FS_RW },
     { __NR_fchown,     "fchown",      sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK | SC_HOOK_FS_CAP,         PROF_FS_RW },
     { SYS_SYNC,        "fsync",       sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_SELF_ONLY,                         PROF_FS_RW },
+    { __NR_fadvise64,  "fadvise64",   sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_SELF_ONLY,                         PROF_RUNTIME },
     { __NR_fdatasync,  "fdatasync",   sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_SELF_ONLY,                         PROF_FS_RW },
     { 162,             "sync",        sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_SELF_ONLY,                         PROF_FS_RW },
 
