@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <signal.h>
 
 #include <agent.h>
 #include <intent.h>
@@ -143,6 +146,175 @@ static bool s_local_loaded = false;
 static int s_serial_fd = -1;
 static uint32_t s_next_bridge_id = 1;
 static char s_direct_api_key[128] = {0};
+
+/* llama.cpp persistent worker state (shared model pages counted once system-wide) */
+static pid_t s_llama_pid = -1;
+static int s_llama_in_fd = -1;   /* write to worker stdin */
+static int s_llama_out_fd = -1;  /* read from worker stdout */
+static char s_llama_model_path[256] = {0};
+static char s_llama_variant[16] = "unknown";
+static int s_llama_max_rss_mb = 1536;
+static int s_llama_ctx = 1024;
+static int s_llama_threads = 1;
+static int s_llama_rss_mb = 0;
+
+static void load_modeld_conf(void) {
+    FILE* f = fopen("/etc/modeld.conf", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
+        if (line[0] == '#' || !line[0]) continue;
+        if (strncmp(line, "max_rss_mb=", 11) == 0) s_llama_max_rss_mb = atoi(line + 11);
+        else if (strncmp(line, "ctx=", 4) == 0) s_llama_ctx = atoi(line + 4);
+        else if (strncmp(line, "threads=", 8) == 0) s_llama_threads = atoi(line + 8);
+        else if (strncmp(line, "model=", 6) == 0) {
+            snprintf(s_llama_model_path, sizeof(s_llama_model_path), "%s", line + 6);
+        }
+    }
+    fclose(f);
+}
+
+static bool find_gguf_model(char* out_path, size_t cap) {
+    if (s_llama_model_path[0]) {
+        struct stat st;
+        if (stat(s_llama_model_path, &st) == 0 && st.st_size > 0) {
+            snprintf(out_path, cap, "%s", s_llama_model_path);
+            return true;
+        }
+    }
+    DIR* d = opendir("/var/models");
+    if (!d) return false;
+    struct dirent* de;
+    bool found = false;
+    while ((de = readdir(d)) != NULL) {
+        size_t nlen = strlen(de->d_name);
+        if (nlen > 5 && strcmp(de->d_name + nlen - 5, ".gguf") == 0) {
+            snprintf(out_path, cap, "/var/models/%s", de->d_name);
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static void llama_worker_stop(void) {
+    if (s_llama_in_fd >= 0) { close(s_llama_in_fd); s_llama_in_fd = -1; }
+    if (s_llama_out_fd >= 0) { close(s_llama_out_fd); s_llama_out_fd = -1; }
+    if (s_llama_pid > 0) {
+        kill(s_llama_pid, SIGTERM);
+        int st = 0;
+        waitpid(s_llama_pid, &st, 0);
+        s_llama_pid = -1;
+    }
+}
+
+static int read_fd_line(int fd, char* buf, size_t cap, int timeout_ms) {
+    size_t pos = 0;
+    int elapsed = 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    while (pos + 1 < cap && elapsed < timeout_ms) {
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, 50);
+        if (rc > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+            char c = 0;
+            ssize_t n = read(fd, &c, 1);
+            if (n <= 0) break;
+            if (c == '\n') {
+                buf[pos] = '\0';
+                return (int)pos;
+            }
+            if (c != '\r') buf[pos++] = c;
+        } else if (rc == 0) {
+            elapsed += 50;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    buf[pos] = '\0';
+    return pos > 0 ? (int)pos : -1;
+}
+
+static int llama_worker_ensure(const char* model_path, int max_rss_override, char* err_buf, size_t err_cap) {
+    int eff_rss = (max_rss_override > 0) ? max_rss_override : s_llama_max_rss_mb;
+    if (s_llama_pid > 0 && strcmp(s_llama_model_path, model_path) == 0 && max_rss_override <= 0) {
+        int st = 0;
+        if (waitpid(s_llama_pid, &st, WNOHANG) == 0) {
+            return 0; /* Already running with this model */
+        }
+        llama_worker_stop();
+    } else if (s_llama_pid > 0) {
+        llama_worker_stop();
+    }
+
+    int p_in[2], p_out[2];
+    if (pipe(p_in) != 0) { snprintf(err_buf, err_cap, "pipe failed"); return -1; }
+    if (pipe(p_out) != 0) { close(p_in[0]); close(p_in[1]); snprintf(err_buf, err_cap, "pipe failed"); return -1; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
+        snprintf(err_buf, err_cap, "fork llama-myos failed");
+        return -ENOMEM;
+    }
+    if (pid == 0) {
+        dup2(p_in[0], 0);
+        dup2(p_out[1], 1);
+        close(p_in[0]); close(p_in[1]);
+        close(p_out[0]); close(p_out[1]);
+        char rss_s[24], ctx_s[24], thr_s[24];
+        snprintf(rss_s, sizeof(rss_s), "%d", eff_rss);
+        snprintf(ctx_s, sizeof(ctx_s), "%d", s_llama_ctx);
+        snprintf(thr_s, sizeof(thr_s), "%d", s_llama_threads);
+        char* argv[] = {
+            (char*)"/bin/llama-myos", (char*)"--serve",
+            (char*)"--model", (char*)model_path,
+            (char*)"--max-rss-mb", rss_s,
+            (char*)"--ctx", ctx_s,
+            (char*)"--threads", thr_s,
+            NULL
+        };
+        execv("/bin/llama-myos", argv);
+        _exit(127);
+    }
+
+    close(p_in[0]);
+    close(p_out[1]);
+    s_llama_pid = pid;
+    s_llama_in_fd = p_in[1];
+    s_llama_out_fd = p_out[0];
+    snprintf(s_llama_model_path, sizeof(s_llama_model_path), "%s", model_path);
+
+    char line[1024];
+    int n = read_fd_line(s_llama_out_fd, line, sizeof(line), 60000);
+    if (n <= 0) {
+        llama_worker_stop();
+        snprintf(err_buf, err_cap, "llama-myos worker failed to start");
+        return -1;
+    }
+    static json_doc_t rdoc;
+    if (json_parse(&rdoc, line, (size_t)n) == JSON_ERR_OK && rdoc.root) {
+        const char* rtype = json_obj_get_str(rdoc.root, "type");
+        if (rtype && strcmp(rtype, "ready") == 0) {
+            const char* var = json_obj_get_str(rdoc.root, "variant");
+            if (var) snprintf(s_llama_variant, sizeof(s_llama_variant), "%s", var);
+            json_obj_get_int(rdoc.root, "rss_mb", &s_llama_rss_mb);
+            return 0;
+        }
+        const char* ecode = json_obj_get_str(rdoc.root, "error");
+        const char* emsg = json_obj_get_str(rdoc.root, "message");
+        snprintf(err_buf, err_cap, "%s", emsg ? emsg : (ecode ? ecode : "llama-myos load failed"));
+        llama_worker_stop();
+        return (ecode && strcmp(ecode, "oom") == 0) ? -ENOMEM : -1;
+    }
+    llama_worker_stop();
+    snprintf(err_buf, err_cap, "Invalid response from llama-myos worker");
+    return -1;
+}
 
 static int open_bridge_serial(void) {
     if (s_serial_fd >= 0) return s_serial_fd;
@@ -335,12 +507,19 @@ static int handle_model_status(const char* skill, const char* args_json,
 
     int sfd = open_bridge_serial();
     bool host_ok = (sfd >= 0);
+    char gguf_path[256];
+    bool llama_ok = find_gguf_model(gguf_path, sizeof(gguf_path));
 
     snprintf(result_json, result_cap,
-             "{\"backends\":{\"local\":%s,\"host\":%s,\"direct\":%s},\"local_model\":\"stories-260k\",\"queue_depth\":0}",
-             s_local_loaded ? "true" : "false",
+             "{\"backends\":{\"local\":%s,\"llama\":%s,\"host\":%s,\"direct\":%s},\"local_model\":\"%s\",\"llama_variant\":\"%s\",\"max_rss_mb\":%d,\"llama_rss_mb\":%d,\"queue_depth\":0}",
+             (s_local_loaded || llama_ok) ? "true" : "false",
+             llama_ok ? "true" : "false",
              host_ok ? "true" : "false",
-             (s_direct_api_key[0] != '\0') ? "true" : "false");
+             (s_direct_api_key[0] != '\0') ? "true" : "false",
+             llama_ok ? gguf_path : "stories-260k",
+             s_llama_variant,
+             s_llama_max_rss_mb,
+             s_llama_rss_mb);
     return 0;
 }
 
@@ -456,7 +635,7 @@ static int handle_model_complete(const char* skill, const char* args_json,
                 snprintf(err_buf, err_cap, "Agent lacks permission for host backend");
                 return -EACCES;
             }
-            if (strcmp(backend_req, "local") == 0 && !(mb & MODEL_BACKEND_LOCAL)) {
+            if ((strcmp(backend_req, "local") == 0 || strcmp(backend_req, "llama") == 0) && !(mb & MODEL_BACKEND_LOCAL)) {
                 audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:local");
                 snprintf(err_buf, err_cap, "Agent lacks permission for local backend");
                 return -EACCES;
@@ -476,8 +655,20 @@ static int handle_model_complete(const char* skill, const char* args_json,
     /* Decide backend */
     int sfd = open_bridge_serial();
     bool can_host = (sfd >= 0);
-    bool can_local = s_local_loaded;
+    char gguf_path[256];
+    bool can_llama = find_gguf_model(gguf_path, sizeof(gguf_path));
+    bool can_local = s_local_loaded || can_llama;
     bool can_direct = (s_direct_api_key[0] != '\0');
+
+    const char* model_override = json_obj_get_str(doc.root, "model");
+    if (model_override && model_override[0]) {
+        if (model_override[0] == '/') {
+            snprintf(gguf_path, sizeof(gguf_path), "%s", model_override);
+        } else {
+            snprintf(gguf_path, sizeof(gguf_path), "/var/models/%s", model_override);
+        }
+        can_llama = true;
+    }
 
     char backend_selected[16];
     if (strcmp(backend_req, "host") == 0) {
@@ -492,18 +683,29 @@ static int handle_model_complete(const char* skill, const char* args_json,
             return -1;
         }
         strcpy(backend_selected, "direct");
+    } else if (strcmp(backend_req, "llama") == 0) {
+        if (!can_llama) {
+            snprintf(err_buf, err_cap, "No GGUF model installed in /var/models");
+            return -1;
+        }
+        strcpy(backend_selected, "llama");
     } else if (strcmp(backend_req, "local") == 0) {
-        if (!can_local) {
+        if (can_llama) {
+            strcpy(backend_selected, "llama");
+        } else if (s_local_loaded) {
+            strcpy(backend_selected, "local");
+        } else {
             snprintf(err_buf, err_cap, "Local model not loaded");
             return -1;
         }
-        strcpy(backend_selected, "local");
     } else {
         /* "auto" backend resolution */
         if (can_host) {
             strcpy(backend_selected, "host");
         } else if (can_direct) {
             strcpy(backend_selected, "direct");
+        } else if (can_llama) {
+            strcpy(backend_selected, "llama");
         } else if (can_local) {
             strcpy(backend_selected, "local");
         } else {
@@ -652,6 +854,146 @@ static int handle_model_complete(const char* skill, const char* args_json,
         return 0;
     }
 
+    /* llama.cpp local GGUF backend */
+    if (strcmp(backend_selected, "llama") == 0) {
+        int max_rss_req = 0;
+        json_obj_get_int(doc.root, "max_rss_mb", &max_rss_req);
+        int werr = llama_worker_ensure(gguf_path, max_rss_req, err_buf, err_cap);
+        if (werr != 0) {
+            return werr;
+        }
+
+        char prompt_flat[4096];
+        prompt_flat[0] = '\0';
+        size_t mcount = json_arr_len(msgs_val);
+        for (size_t m = 0; m < mcount; m++) {
+            const json_val_t* item = json_arr_get(msgs_val, m);
+            if (!item) continue;
+            const char* role = json_obj_get_str(item, "role");
+            const char* content = json_obj_get_str(item, "content");
+            if (content) {
+                if (prompt_flat[0]) strncat(prompt_flat, "\n", sizeof(prompt_flat) - strlen(prompt_flat) - 1);
+                if (role && role[0]) {
+                    strncat(prompt_flat, role, sizeof(prompt_flat) - strlen(prompt_flat) - 1);
+                    strncat(prompt_flat, ": ", sizeof(prompt_flat) - strlen(prompt_flat) - 1);
+                }
+                strncat(prompt_flat, content, sizeof(prompt_flat) - strlen(prompt_flat) - 1);
+            }
+        }
+
+        char req_line[8192];
+        json_buf_t wjb;
+        json_buf_init(&wjb, req_line, sizeof(req_line) - 2);
+        json_buf_obj_start(&wjb);
+        json_buf_obj_key(&wjb, "prompt");
+        json_buf_append_str(&wjb, prompt_flat);
+        json_buf_obj_key(&wjb, "max_tokens");
+        json_buf_append_int(&wjb, max_tokens);
+        char tbuf[32];
+        snprintf(tbuf, sizeof(tbuf), "%.2f", (double)temperature);
+        json_buf_obj_key(&wjb, "temp");
+        json_buf_append_raw(&wjb, tbuf, strlen(tbuf));
+        bool want_stream = false;
+        const json_val_t* sv = json_obj_get(doc.root, "stream");
+        if (sv && sv->type == JSON_TYPE_BOOL && sv->u.boolean) want_stream = true;
+        json_buf_obj_key(&wjb, "stream");
+        json_buf_append_raw(&wjb, want_stream ? "true" : "false", want_stream ? 4 : 5);
+        const char* gbnf = json_obj_get_str(doc.root, "grammar");
+        if (gbnf && gbnf[0]) {
+            json_buf_obj_key(&wjb, "grammar");
+            json_buf_append_str(&wjb, gbnf);
+        } else {
+            const json_val_t* jschema = json_obj_get(doc.root, "json_schema");
+            if (jschema && jschema->type == JSON_TYPE_OBJECT) {
+                json_buf_obj_key(&wjb, "json_schema");
+                serialize_json_val(jschema, &wjb);
+            }
+        }
+        json_buf_obj_end(&wjb);
+        size_t rlen = strlen(req_line);
+        req_line[rlen++] = '\n';
+        req_line[rlen] = '\0';
+
+        ssize_t wn = write(s_llama_in_fd, req_line, rlen);
+        if (wn != (ssize_t)rlen) {
+            llama_worker_stop();
+            snprintf(err_buf, err_cap, "Failed to write to llama-myos worker");
+            return -1;
+        }
+
+        int streamed_chunks = 0;
+        char resp_line[8192];
+        while (1) {
+            int n = read_fd_line(s_llama_out_fd, resp_line, sizeof(resp_line), 120000);
+            if (n <= 0) {
+                llama_worker_stop();
+                snprintf(err_buf, err_cap, "llama-myos worker timed out or crashed");
+                return -1;
+            }
+            static json_doc_t ldoc;
+            if (json_parse(&ldoc, resp_line, (size_t)n) != JSON_ERR_OK || !ldoc.root) continue;
+            const char* etype = json_obj_get_str(ldoc.root, "type");
+            if (etype && strcmp(etype, "token") == 0) {
+                streamed_chunks++;
+                continue;
+            }
+            if (etype && strcmp(etype, "error") == 0) {
+                const char* em = json_obj_get_str(ldoc.root, "error");
+                snprintf(err_buf, err_cap, "llama error: %s", em ? em : "unknown");
+                return (em && strcmp(em, "oom") == 0) ? -ENOMEM : -1;
+            }
+            if (etype && strcmp(etype, "done") == 0) {
+                const char* ptext = json_obj_get_str(ldoc.root, "text");
+                const json_val_t* uv = json_obj_get(ldoc.root, "usage");
+                if (uv) {
+                    json_obj_get_int(uv, "in", &in_tokens);
+                    json_obj_get_int(uv, "out", &out_tokens);
+                }
+                int kv_reused = 0;
+                json_obj_get_int(ldoc.root, "kv_reused", &kv_reused);
+                json_obj_get_int(ldoc.root, "rss_mb", &s_llama_rss_mb);
+                const char* var = json_obj_get_str(ldoc.root, "variant");
+                if (var) snprintf(s_llama_variant, sizeof(s_llama_variant), "%s", var);
+
+                json_buf_t jb;
+                json_buf_init(&jb, result_json, result_cap);
+                json_buf_obj_start(&jb);
+                json_buf_obj_key(&jb, "text");
+                json_buf_append_str(&jb, ptext ? ptext : "");
+                json_buf_obj_key(&jb, "backend_used");
+                json_buf_append_str(&jb, "llama");
+                json_buf_obj_key(&jb, "variant");
+                json_buf_append_str(&jb, s_llama_variant);
+                json_buf_obj_key(&jb, "kv_reused");
+                json_buf_append_int(&jb, kv_reused);
+                json_buf_obj_key(&jb, "streamed_chunks");
+                json_buf_append_int(&jb, streamed_chunks);
+                json_buf_obj_key(&jb, "rss_mb");
+                json_buf_append_int(&jb, s_llama_rss_mb);
+                json_buf_obj_key(&jb, "tool_calls");
+                json_buf_arr_start(&jb);
+                json_buf_arr_end(&jb);
+                json_buf_obj_key(&jb, "usage");
+                json_buf_obj_start(&jb);
+                json_buf_obj_key(&jb, "in");
+                json_buf_append_int(&jb, in_tokens);
+                json_buf_obj_key(&jb, "out");
+                json_buf_append_int(&jb, out_tokens);
+                json_buf_obj_key(&jb, "total");
+                json_buf_append_int(&jb, in_tokens + out_tokens);
+                json_buf_obj_end(&jb);
+                json_buf_obj_end(&jb);
+
+                agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
+                char detail[64];
+                snprintf(detail, sizeof(detail), "model c:%u b:llama in:%u out:%u h:%.8s",
+                         (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
+                audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
+                return 0;
+            }
+        }
+    }
+
     /* Local model path */
     if (strcmp(backend_selected, "local") == 0) {
         char prompt_flat[1024];
@@ -719,6 +1061,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "modeld: warning: failed to register as model daemon\n");
     }
 
+    load_modeld_conf();
+
     /* Load local model */
     if (llm_load(&s_local_model, "/share/stories.bin", "/share/tokenizer.bin") == 0) {
         s_local_loaded = true;
@@ -757,6 +1101,7 @@ int main(int argc, char** argv) {
     fflush(stdout);
 
     intent_serve(bus_fd);
+    llama_worker_stop();
     intent_close(bus_fd);
     close_bridge_serial();
     if (s_local_loaded) llm_free(&s_local_model);

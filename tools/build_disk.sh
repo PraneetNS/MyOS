@@ -55,6 +55,16 @@ mmd -i "$IMAGE" "::/var/mem" || true
 mmd -i "$IMAGE" "::/var/index" || true
 mmd -i "$IMAGE" "::/var/log" || true
 mmd -i "$IMAGE" "::/var/lib" || true
+mmd -i "$IMAGE" "::/var/models" || true
+mmd -i "$IMAGE" "::/etc/models.d" || true
+if [ -d "userland/data/models.d" ]; then
+    echo "Copying /etc/models.d/*.conf..."
+    for f in userland/data/models.d/*.conf; do
+        if [ -f "$f" ]; then
+            mcopy -o -i "$IMAGE" "$f" "::/etc/models.d/$(basename "$f")"
+        fi
+    done
+fi
 mmd -i "$IMAGE" "::/share/docs" || true
 
 echo "Installing /etc/memory.conf, /etc/index.conf and sample docs..."
@@ -294,6 +304,13 @@ if [ "${MYOS_INCLUDE_STAGEC:-1}" = "1" ] && [ -d "$STAGEC_DIR" ]; then
         "git.elf::/bin/git" \
         "make.elf::/bin/make" \
         "jq.elf::/bin/jq" \
+        "cpptest.elf::/bin/cpptest" \
+        "llama-dispatch.elf::/bin/llama-cli" \
+        "llama-dispatch.elf::/bin/llama-myos" \
+        "llama-cli-sse2.elf::/bin/llama-cli-sse2" \
+        "llama-cli-avx2.elf::/bin/llama-cli-avx2" \
+        "llama-myos-sse2.elf::/bin/llama-myos-sse2" \
+        "llama-myos-avx2.elf::/bin/llama-myos-avx2" \
         "python312.zip::/usr/lib/python312.zip"; do
         src="$STAGEC_DIR/${pair%%::*}"
         dst="::${pair#*::}"
