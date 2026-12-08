@@ -762,24 +762,24 @@ int vfs_close(open_file_t* of) {
     return 0;
 }
 
-int vfs_lseek(open_file_t* of, int offset, int whence) {
+int64_t vfs_lseek(open_file_t* of, int64_t offset, int whence) {
     if (!of) return -EBADF;
     if (of->type == OPEN_FILE_CONSOLE || of->type == OPEN_FILE_PIPE || of->type == OPEN_FILE_SOCKET) return -ESPIPE;
     if (of->type != OPEN_FILE_VNODE || !of->vnode) return -EBADF;
 
-    int new_offset;
+    int64_t new_offset;
     if (whence == SEEK_SET) {
         new_offset = offset;
     } else if (whence == SEEK_CUR) {
-        new_offset = (int)of->offset + offset;
+        new_offset = (int64_t)of->offset + offset;
     } else if (whence == SEEK_END) {
-        new_offset = (int)of->vnode->size + offset;
+        new_offset = (int64_t)of->vnode->size + offset;
     } else {
         return -EINVAL;
     }
 
-    if (new_offset < 0) return -EINVAL;
-    of->offset = (uint32_t) new_offset;
+    if (new_offset < 0 || new_offset > 0xFFFFFFFFLL) return -EINVAL;
+    of->offset = (uint32_t)new_offset;
     return new_offset;
 }
 

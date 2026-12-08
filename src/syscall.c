@@ -1886,17 +1886,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
         case SYS_LSEEK: {
             int fd = (int) regs->ebx;
-            int offset = (int) regs->ecx;
+            int64_t offset = (int64_t) regs->ecx;
             int whence = (int) regs->edx;
 
             process_t* me = scheduler_current();
             if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) {
-                regs->eax = (uint32_t) -EBADF;
+                regs->eax = (uint64_t) -EBADF;
                 break;
             }
 
-            int ret = vfs_lseek(me->fds[fd], offset, whence);
-            regs->eax = (uint32_t) ret;
+            int64_t ret = vfs_lseek(me->fds[fd], offset, whence);
+            regs->eax = (uint64_t) ret;
             break;
         }
 
