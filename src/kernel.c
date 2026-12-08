@@ -311,8 +311,9 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     kprintf("[ok] VFS initialized\n");
 
     if (fat16_init() == 0) {
-        vfs_mount_type("/dev/root", "/", "fat16", fat16_get_root());
-        kprintf("[ok] Mounted FAT16 filesystem at /\n");
+        const char* ftype = fat16_is_fat32() ? "fat32" : "fat16";
+        vfs_mount_type("/dev/root", "/", ftype, fat16_get_root());
+        kprintf("[ok] Mounted %s filesystem at /\n", fat16_is_fat32() ? "FAT32" : "FAT16");
     } else {
         kprintf("[err] FAT16 init failed, falling back to MyFS\n");
         fs_init();

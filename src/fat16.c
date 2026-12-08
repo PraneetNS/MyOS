@@ -135,7 +135,17 @@ static __attribute__((unused)) int fat_lfn_utf8_to_ucs2(const char* utf8, uint16
 
 
 typedef struct {
-    uint16_t first_cluster;
+    uint32_t sectors_per_fat_32;
+    uint16_t ext_flags;
+    uint16_t fs_version;
+    uint32_t root_cluster;
+    uint16_t fs_info_sector;
+    uint16_t backup_boot_sector;
+    uint8_t  reserved[12];
+} __attribute__((packed)) fat32_ebpb_t;
+
+typedef struct {
+    uint32_t first_cluster;
     uint32_t file_size;
     int is_dir;
     int is_root;
@@ -144,18 +154,47 @@ typedef struct {
     /* Directory entry location on disk */
     uint32_t dir_sector;
     uint32_t dir_offset;
+
+    /* Sequential cluster walk cursor cache (O(1) for multi-GB files & 5000+ entry dirs) */
+    uint32_t cached_clus_idx;
+    uint32_t cached_clus_num;
 } fat_node_t;
 
 static kmutex_t fat_mutex;
-static void fat_free_chain(uint16_t cluster);
+static void fat_free_chain(uint32_t cluster);
 
 static fat_bpb_t bpb;
+static fat32_ebpb_t bpb32;
+static int is_fat32 = 0;
+static uint32_t fat_sectors_per_fat = 0;
 static uint32_t fat_start_lba;
 static uint32_t root_dir_start_lba;
 static uint32_t root_dir_sectors;
 static uint32_t data_start_lba;
 static uint32_t total_data_clusters;
+static uint32_t fat32_root_cluster = 2;
+static uint16_t fat32_fsinfo_sector = 0;
+static uint32_t fsinfo_free_count = 0xFFFFFFFFU;
+static int fsinfo_dirty = 0;
 static fat_node_t fat16_root_node;
+
+static inline uint32_t fat_eoc_min(void) { return is_fat32 ? 0x0FFFFFF8U : 0xFFF8U; }
+static inline uint32_t fat_eoc_val(void) { return is_fat32 ? 0x0FFFFFFFU : 0xFFFFU; }
+static inline int fat_is_fixed_root(const fat_node_t* dir) { return dir->is_root && !is_fat32; }
+static inline uint32_t dirent_get_cluster(const fat_dirent_t* e) {
+    return is_fat32 ? ((((uint32_t)e->fst_clus_hi << 16) | (uint32_t)e->fst_clus_lo) & 0x0FFFFFFFU)
+                    : (uint32_t)e->fst_clus_lo;
+}
+static inline void dirent_set_cluster(fat_dirent_t* e, uint32_t clus) {
+    e->fst_clus_lo = (uint16_t)(clus & 0xFFFFU);
+    e->fst_clus_hi = is_fat32 ? (uint16_t)((clus >> 16) & 0x0FFFU) : 0;
+}
+static inline void fat_node_invalidate_cursor(fat_node_t* fn) {
+    if (fn) {
+        fn->cached_clus_idx = 0;
+        fn->cached_clus_num = 0;
+    }
+}
 
 static inline uint32_t fat16_slot_ino(uint32_t dir_sector, uint32_t dir_offset, int is_root) {
     if (is_root || dir_sector == 0) return 2;
@@ -172,6 +211,8 @@ static fat_node_t* alloc_fat_node(void) {
     n->unlinked = 0;
     n->dir_sector = 0;
     n->dir_offset = 0;
+    n->cached_clus_idx = 0;
+    n->cached_clus_num = 0;
     return n;
 }
 
@@ -190,63 +231,146 @@ static int fat16_cleanup(vnode_t* node) {
     return 0;
 }
 
-static uint32_t cluster_to_lba(uint16_t cluster) {
+static uint32_t cluster_to_lba(uint32_t cluster) {
     if (cluster < 2) return 0;
-    return data_start_lba + (uint32_t)(cluster - 2) * bpb.sectors_per_cluster;
+    return data_start_lba + (uint32_t)((uint64_t)(cluster - 2) * (uint64_t)bpb.sectors_per_cluster);
 }
 
-static uint16_t fat_get_entry(uint16_t cluster) {
-    uint32_t fat_offset = cluster * 2;
-    uint32_t sector = fat_start_lba + (fat_offset / 512);
-    uint32_t offset = fat_offset % 512;
+static uint32_t fat_get_entry(uint32_t cluster) {
+    if (cluster < 2 || cluster >= total_data_clusters + 2) return fat_eoc_val();
+    uint64_t fat_offset = is_fat32 ? ((uint64_t)cluster * 4ULL) : ((uint64_t)cluster * 2ULL);
+    uint32_t sector = fat_start_lba + (uint32_t)(fat_offset / 512ULL);
+    uint32_t offset = (uint32_t)(fat_offset % 512ULL);
 
     uint8_t buf[512];
-    if (bcache_read(sector, buf) != 0) return 0xFFFF;
-    return *(uint16_t*)&buf[offset];
+    if (bcache_read(sector, buf) != 0) return fat_eoc_val();
+    if (is_fat32) {
+        return (*(uint32_t*)&buf[offset]) & 0x0FFFFFFFU;
+    }
+    return (uint32_t)(*(uint16_t*)&buf[offset]);
 }
 
-static void fat_set_entry(uint16_t cluster, uint16_t val) {
-    uint32_t fat_offset = cluster * 2;
-    uint32_t sector = fat_start_lba + (fat_offset / 512);
-    uint32_t offset = fat_offset % 512;
+static void fat_set_entry(uint32_t cluster, uint32_t val) {
+    if (cluster < 2 || cluster >= total_data_clusters + 2) return;
+    uint64_t fat_offset = is_fat32 ? ((uint64_t)cluster * 4ULL) : ((uint64_t)cluster * 2ULL);
+    uint32_t sector = fat_start_lba + (uint32_t)(fat_offset / 512ULL);
+    uint32_t offset = (uint32_t)(fat_offset % 512ULL);
 
     uint8_t buf[512];
     if (bcache_read(sector, buf) == 0) {
-        *(uint16_t*)&buf[offset] = val;
+        if (is_fat32) {
+            uint32_t old = *(uint32_t*)&buf[offset];
+            *(uint32_t*)&buf[offset] = (old & 0xF0000000U) | (val & 0x0FFFFFFFU);
+        } else {
+            *(uint16_t*)&buf[offset] = (uint16_t)(val & 0xFFFFU);
+        }
         bcache_write(sector, buf);
         for (uint8_t f = 1; f < bpb.fats; f++) {
-            bcache_write(sector + f * bpb.sectors_per_fat, buf);
+            bcache_write(sector + (uint32_t)f * fat_sectors_per_fat, buf);
         }
     }
 }
 
-static uint16_t last_alloc_cluster = 2;
+static uint32_t last_alloc_cluster = 2;
 
-static uint16_t fat_alloc_cluster(void) {
-    uint32_t start = last_alloc_cluster;
-    if (start < 2 || start >= total_data_clusters + 2) start = 2;
-
-    for (uint32_t i = 0; i < total_data_clusters; i++) {
-        uint32_t c = start + i;
-        if (c >= total_data_clusters + 2) {
-            c = 2 + (c - (total_data_clusters + 2));
+void fat16_sync_fsinfo(void) {
+    if (!is_fat32 || !fat32_fsinfo_sector || !fsinfo_dirty) return;
+    uint8_t buf[512];
+    if (bcache_read(fat32_fsinfo_sector, buf) == 0) {
+        if (*(uint32_t*)&buf[0] == 0x41615252U &&
+            *(uint32_t*)&buf[484] == 0x61417272U &&
+            *(uint32_t*)&buf[508] == 0xAA550000U) {
+            *(uint32_t*)&buf[488] = fsinfo_free_count;
+            *(uint32_t*)&buf[492] = last_alloc_cluster;
+            bcache_write(fat32_fsinfo_sector, buf);
+            fsinfo_dirty = 0;
         }
-        if (fat_get_entry((uint16_t) c) == 0) {
-            uint16_t clus = (uint16_t) c;
-            fat_set_entry(clus, 0xFFFF);
-            last_alloc_cluster = clus + 1;
-            return clus;
+    }
+}
+
+static uint32_t fat_alloc_cluster(void) {
+    uint32_t max_clus = total_data_clusters + 2;
+    uint32_t start = last_alloc_cluster;
+    if (start < 2 || start >= max_clus) start = 2;
+
+    uint32_t entries_per_sec = is_fat32 ? 128U : 256U;
+    uint32_t total_fat_secs = (max_clus + entries_per_sec - 1U) / entries_per_sec;
+    uint32_t start_sec = start / entries_per_sec;
+    uint32_t start_ent = start % entries_per_sec;
+    uint32_t eoc = fat_eoc_val();
+    uint8_t buf[512];
+
+    for (uint32_t pass = 0; pass <= total_fat_secs; pass++) {
+        uint32_t sec_idx = (start_sec + pass) % total_fat_secs;
+        uint32_t first_e = (pass == 0) ? start_ent : 0U;
+        uint32_t end_e = (pass == total_fat_secs) ? start_ent : entries_per_sec;
+        if (first_e >= end_e) continue;
+
+        uint32_t lba = fat_start_lba + sec_idx;
+        if (bcache_read(lba, buf) != 0) return 0;
+
+        for (uint32_t e = first_e; e < end_e; e++) {
+            uint32_t clus = sec_idx * entries_per_sec + e;
+            if (clus < 2 || clus >= max_clus) continue;
+            uint32_t val = is_fat32 ? (((uint32_t*)buf)[e] & 0x0FFFFFFFU) : (uint32_t)((uint16_t*)buf)[e];
+            if (val == 0) {
+                if (is_fat32) {
+                    ((uint32_t*)buf)[e] = (((uint32_t*)buf)[e] & 0xF0000000U) | (eoc & 0x0FFFFFFFU);
+                } else {
+                    ((uint16_t*)buf)[e] = (uint16_t)eoc;
+                }
+                bcache_write(lba, buf);
+                for (uint8_t f = 1; f < bpb.fats; f++) {
+                    bcache_write(lba + (uint32_t)f * fat_sectors_per_fat, buf);
+                }
+                last_alloc_cluster = (clus + 1 < max_clus) ? (clus + 1) : 2;
+                if (is_fat32) {
+                    if (fsinfo_free_count != 0xFFFFFFFFU && fsinfo_free_count > 0) fsinfo_free_count--;
+                    fsinfo_dirty = 1;
+                }
+                return clus;
+            }
         }
     }
     return 0; /* No space */
 }
 
-static void fat_free_chain(uint16_t cluster) {
-    while (cluster >= 2 && cluster < 0xFFF8) {
-        uint16_t next = fat_get_entry(cluster);
+static void fat_free_chain(uint32_t cluster) {
+    uint32_t eoc_min = fat_eoc_min();
+    uint32_t max_clus = total_data_clusters + 2;
+    while (cluster >= 2 && cluster < eoc_min && cluster < max_clus) {
+        uint32_t next = fat_get_entry(cluster);
         fat_set_entry(cluster, 0);
+        if (is_fat32) {
+            if (fsinfo_free_count != 0xFFFFFFFFU) fsinfo_free_count++;
+            if (cluster < last_alloc_cluster) last_alloc_cluster = cluster;
+            fsinfo_dirty = 1;
+        }
         cluster = next;
     }
+}
+
+static uint32_t fat_walk_cluster(fat_node_t* fnode, uint32_t target_idx) {
+    uint32_t eoc_min = fat_eoc_min();
+    uint32_t curr = fnode->first_cluster;
+    uint32_t cur_idx = 0;
+
+    if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && target_idx >= fnode->cached_clus_idx) {
+        curr = fnode->cached_clus_num;
+        cur_idx = fnode->cached_clus_idx;
+    }
+
+    while (cur_idx < target_idx) {
+        if (curr < 2 || curr >= eoc_min) return eoc_min;
+        curr = fat_get_entry(curr);
+        cur_idx++;
+    }
+
+    if (curr >= 2 && curr < eoc_min) {
+        fnode->cached_clus_idx = target_idx;
+        fnode->cached_clus_num = curr;
+    }
+    return curr;
 }
 
 static char to_upper(char c) {
@@ -385,7 +509,7 @@ static int lfn_accum_get_name(fat_lfn_accum_t* acc, const fat_dirent_t* short_e,
 static int read_dir_entry(fat_node_t* dir, uint32_t entry_idx, fat_dirent_t* out, uint32_t* out_sec, uint32_t* out_off) {
     uint32_t sector, offset;
 
-    if (dir->is_root) {
+    if (fat_is_fixed_root(dir)) {
         if (entry_idx >= bpb.root_entries) return 0;
         uint32_t byte_off = entry_idx * 32;
         sector = root_dir_start_lba + (byte_off / 512);
@@ -396,12 +520,8 @@ static int read_dir_entry(fat_node_t* dir, uint32_t entry_idx, fat_dirent_t* out
         uint32_t cluster_idx = entry_idx / entries_per_cluster;
         uint32_t entry_in_cluster = entry_idx % entries_per_cluster;
 
-        uint16_t curr = dir->first_cluster;
-        for (uint32_t i = 0; i < cluster_idx; i++) {
-            if (curr < 2 || curr >= 0xFFF8) return 0;
-            curr = fat_get_entry(curr);
-        }
-        if (curr < 2 || curr >= 0xFFF8) return 0;
+        uint32_t curr = fat_walk_cluster(dir, cluster_idx);
+        if (curr < 2 || curr >= fat_eoc_min()) return 0;
 
         uint32_t byte_off = entry_in_cluster * 32;
         sector = cluster_to_lba(curr) + (byte_off / 512);
@@ -686,13 +806,17 @@ static __attribute__((unused)) int alloc_entry_in_dir(fat_node_t* dir, uint32_t*
         }
     }
 
-    /* If not root, extend subdirectory with a new cluster */
-    if (!dir->is_root) {
-        uint16_t last_clus = dir->first_cluster;
-        while (fat_get_entry(last_clus) >= 2 && fat_get_entry(last_clus) < 0xFFF8) {
-            last_clus = fat_get_entry(last_clus);
+    /* If not fixed FAT16 root, extend directory (including FAT32 root) with a new cluster */
+    if (!fat_is_fixed_root(dir)) {
+        uint32_t eoc_min = fat_eoc_min();
+        uint32_t last_clus = (dir->cached_clus_num >= 2 && dir->cached_clus_num < eoc_min)
+                             ? dir->cached_clus_num : dir->first_cluster;
+        while (1) {
+            uint32_t nxt = fat_get_entry(last_clus);
+            if (nxt < 2 || nxt >= eoc_min) break;
+            last_clus = nxt;
         }
-        uint16_t new_clus = fat_alloc_cluster();
+        uint32_t new_clus = fat_alloc_cluster();
         if (new_clus == 0) return -ENOSPC;
         fat_set_entry(last_clus, new_clus);
 
@@ -729,14 +853,18 @@ static int alloc_contiguous_entries_in_dir(fat_node_t* dir, int count, uint32_t*
 
     for (;;) {
         if (!read_dir_entry(dir, idx, &e, &sec, &off)) {
-            if (dir->is_root) {
+            if (fat_is_fixed_root(dir)) {
                 return -ENOSPC;
             }
-            uint16_t last_clus = dir->first_cluster;
-            while (fat_get_entry(last_clus) >= 2 && fat_get_entry(last_clus) < 0xFFF8) {
-                last_clus = fat_get_entry(last_clus);
+            uint32_t eoc_min = fat_eoc_min();
+            uint32_t last_clus = (dir->cached_clus_num >= 2 && dir->cached_clus_num < eoc_min)
+                                 ? dir->cached_clus_num : dir->first_cluster;
+            while (1) {
+                uint32_t nxt = fat_get_entry(last_clus);
+                if (nxt < 2 || nxt >= eoc_min) break;
+                last_clus = nxt;
             }
-            uint16_t new_clus = fat_alloc_cluster();
+            uint32_t new_clus = fat_alloc_cluster();
             if (new_clus == 0) return -ENOSPC;
             fat_set_entry(last_clus, new_clus);
 
@@ -847,7 +975,7 @@ static int fat16_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     fat_node_t* fnode = alloc_fat_node();
     if (!fnode) return -ENOMEM;
 
-    fnode->first_cluster = e.fst_clus_lo;
+    fnode->first_cluster = dirent_get_cluster(&e);
     fnode->file_size = e.file_size;
     fnode->is_dir = (e.attr & FAT_ATTR_DIRECTORY) ? 1 : 0;
     fnode->is_root = 0;
@@ -868,22 +996,20 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode) return -EIO;
     if (offset >= node->size) return 0;
-    if (offset + count > node->size) count = node->size - offset;
+    if ((uint64_t)offset + (uint64_t)count > (uint64_t)node->size) count = node->size - offset;
     if (count == 0) return 0;
 
     uint32_t spc = bpb.sectors_per_cluster;
     uint32_t bytes_per_cluster = spc * 512;
     uint32_t cluster_idx = offset / bytes_per_cluster;
     uint32_t cluster_off = offset % bytes_per_cluster;
+    uint32_t eoc_min = fat_eoc_min();
 
-    uint16_t curr = fnode->first_cluster;
-    for (uint32_t i = 0; i < cluster_idx; i++) {
-        if (curr < 2 || curr >= 0xFFF8) return 0;
-        curr = fat_get_entry(curr);
-    }
+    uint32_t curr = fat_walk_cluster(fnode, cluster_idx);
+    if (curr < 2 || curr >= eoc_min) return 0;
 
     uint32_t done = 0;
-    while (done < count && curr >= 2 && curr < 0xFFF8) {
+    while (done < count && curr >= 2 && curr < eoc_min) {
         uint32_t sec_in_clus = cluster_off / 512;
         uint32_t sec_off = cluster_off % 512;
         uint32_t rem = count - done;
@@ -896,12 +1022,12 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
 
             uint32_t avail_secs = spc - sec_in_clus;
             uint32_t run_secs = (avail_secs < max_full_secs) ? avail_secs : max_full_secs;
-            uint16_t end_clus = curr;
+            uint32_t end_clus = curr;
 
             /* Advance across contiguous clusters while still needing more full sectors */
             while (run_secs < max_full_secs && (sec_in_clus + run_secs) % spc == 0) {
-                uint16_t nxt = fat_get_entry(end_clus);
-                if (nxt < 2 || nxt >= 0xFFF8 || nxt != end_clus + 1) break;
+                uint32_t nxt = fat_get_entry(end_clus);
+                if (nxt < 2 || nxt >= eoc_min || nxt != end_clus + 1) break;
                 end_clus = nxt;
                 uint32_t add = spc;
                 if (run_secs + add > max_full_secs) add = max_full_secs - run_secs;
@@ -918,7 +1044,12 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
             uint32_t new_sec_in_clus = total_sec_pos % spc;
             for (uint32_t c = 0; c < clus_adv; c++) {
                 curr = fat_get_entry(curr);
-                if (curr < 2 || curr >= 0xFFF8) break;
+                cluster_idx++;
+                if (curr < 2 || curr >= eoc_min) break;
+            }
+            if (curr >= 2 && curr < eoc_min) {
+                fnode->cached_clus_idx = cluster_idx;
+                fnode->cached_clus_num = curr;
             }
             cluster_off = new_sec_in_clus * 512;
             continue;
@@ -937,6 +1068,11 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
         if (cluster_off >= bytes_per_cluster) {
             cluster_off = 0;
             curr = fat_get_entry(curr);
+            cluster_idx++;
+            if (curr >= 2 && curr < eoc_min) {
+                fnode->cached_clus_idx = cluster_idx;
+                fnode->cached_clus_num = curr;
+            }
         }
     }
     return (int) done;
@@ -946,28 +1082,42 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode) return -EIO;
     if (count == 0) return 0;
+    if (offset >= 0xFFFFFFFFU) return -EFBIG;
+    if ((uint64_t)offset + (uint64_t)count > 0xFFFFFFFFULL) {
+        count = 0xFFFFFFFFU - offset;
+    }
 
     uint32_t spc = bpb.sectors_per_cluster;
     uint32_t bytes_per_cluster = spc * 512;
+    uint32_t eoc_min = fat_eoc_min();
 
     if (fnode->first_cluster == 0) {
         fnode->first_cluster = fat_alloc_cluster();
         if (fnode->first_cluster == 0) return -ENOSPC;
+        fnode->cached_clus_idx = 0;
+        fnode->cached_clus_num = fnode->first_cluster;
     }
 
     uint32_t cluster_idx = offset / bytes_per_cluster;
     uint32_t cluster_off = offset % bytes_per_cluster;
 
-    uint16_t curr = fnode->first_cluster;
-    for (uint32_t i = 0; i < cluster_idx; i++) {
-        uint16_t next = fat_get_entry(curr);
-        if (next < 2 || next >= 0xFFF8) {
+    uint32_t curr = fnode->first_cluster;
+    uint32_t walk_i = 0;
+    if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && cluster_idx >= fnode->cached_clus_idx) {
+        curr = fnode->cached_clus_num;
+        walk_i = fnode->cached_clus_idx;
+    }
+    for (; walk_i < cluster_idx; walk_i++) {
+        uint32_t next = fat_get_entry(curr);
+        if (next < 2 || next >= eoc_min) {
             next = fat_alloc_cluster();
             if (next == 0) return -ENOSPC;
             fat_set_entry(curr, next);
         }
         curr = next;
     }
+    fnode->cached_clus_idx = cluster_idx;
+    fnode->cached_clus_num = curr;
 
     uint32_t done = 0;
     while (done < count) {
@@ -975,35 +1125,74 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
         uint32_t sec_off = cluster_off % 512;
         uint32_t rem = count - done;
 
-        /* Fast path: aligned multi-sector write within current cluster */
+        /* Fast path: aligned multi-sector write coalesced across contiguous clusters up to 128KB */
         if (sec_off == 0 && rem >= 512) {
+            uint32_t start_lba = cluster_to_lba(curr) + sec_in_clus;
+            uint32_t max_full_secs = rem / 512;
+            if (max_full_secs > 256U) max_full_secs = 256U;
+
             uint32_t avail_secs = spc - sec_in_clus;
-            uint32_t run_secs = rem / 512;
-            if (run_secs > avail_secs) run_secs = avail_secs;
-            if (run_secs > 256U) run_secs = 256U;
-            uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
-            if (bcache_write_sectors(lba, run_secs, buf + done) != 0) break;
+            uint32_t run_secs = (avail_secs < max_full_secs) ? avail_secs : max_full_secs;
+            uint32_t end_clus = curr;
+
+            while (run_secs < max_full_secs && (sec_in_clus + run_secs) % spc == 0) {
+                uint32_t nxt = fat_get_entry(end_clus);
+                if (nxt < 2 || nxt >= eoc_min) {
+                    nxt = fat_alloc_cluster();
+                    if (nxt == 0) break;
+                    fat_set_entry(end_clus, nxt);
+                }
+                if (nxt != end_clus + 1) break;
+                end_clus = nxt;
+                uint32_t add = spc;
+                if (run_secs + add > max_full_secs) add = max_full_secs - run_secs;
+                run_secs += add;
+            }
+
+            if (bcache_write_sectors(start_lba, run_secs, buf + done) != 0) break;
             uint32_t written = run_secs * 512;
             done += written;
-            cluster_off += written;
-        } else {
-            uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
-            uint32_t chunk = 512 - sec_off;
-            if (chunk > rem) chunk = rem;
 
-            uint8_t sbuf[512];
-            bcache_read(lba, sbuf);
-            memcpy(sbuf + sec_off, buf + done, chunk);
-            if (bcache_write(lba, sbuf) != 0) break;
-
-            done += chunk;
-            cluster_off += chunk;
+            uint32_t total_sec_pos = sec_in_clus + run_secs;
+            uint32_t clus_adv = total_sec_pos / spc;
+            uint32_t new_sec_in_clus = total_sec_pos % spc;
+            for (uint32_t c = 0; c < clus_adv; c++) {
+                uint32_t next = fat_get_entry(curr);
+                if (next < 2 || next >= eoc_min) {
+                    if (done < count) {
+                        next = fat_alloc_cluster();
+                        if (next == 0) { curr = eoc_min; break; }
+                        fat_set_entry(curr, next);
+                    }
+                }
+                curr = next;
+                cluster_idx++;
+            }
+            if (curr >= 2 && curr < eoc_min) {
+                fnode->cached_clus_idx = cluster_idx;
+                fnode->cached_clus_num = curr;
+            }
+            cluster_off = new_sec_in_clus * 512;
+            if (curr < 2 || curr >= eoc_min) break;
+            continue;
         }
+
+        uint32_t lba = cluster_to_lba(curr) + sec_in_clus;
+        uint32_t chunk = 512 - sec_off;
+        if (chunk > rem) chunk = rem;
+
+        uint8_t sbuf[512];
+        bcache_read(lba, sbuf);
+        memcpy(sbuf + sec_off, buf + done, chunk);
+        if (bcache_write(lba, sbuf) != 0) break;
+
+        done += chunk;
+        cluster_off += chunk;
 
         if (cluster_off >= bytes_per_cluster) {
             cluster_off = 0;
-            uint16_t next = fat_get_entry(curr);
-            if (next < 2 || next >= 0xFFF8) {
+            uint32_t next = fat_get_entry(curr);
+            if (next < 2 || next >= eoc_min) {
                 if (done < count) {
                     next = fat_alloc_cluster();
                     if (next == 0) break;
@@ -1011,20 +1200,26 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
                 }
             }
             curr = next;
+            cluster_idx++;
+            if (curr >= 2 && curr < eoc_min) {
+                fnode->cached_clus_idx = cluster_idx;
+                fnode->cached_clus_num = curr;
+            }
         }
     }
 
+    uint64_t end_pos = (uint64_t)offset + (uint64_t)done;
     if (done > 0 && fnode->dir_sector) {
         fat_dirent_t e;
         uint8_t sbuf[512];
         if (bcache_read(fnode->dir_sector, sbuf) == 0) {
             e = *(fat_dirent_t*)&sbuf[fnode->dir_offset];
-            if (offset + done > node->size) {
-                node->size = offset + done;
+            if (end_pos > (uint64_t)node->size) {
+                node->size = (uint32_t)end_pos;
                 fnode->file_size = node->size;
                 e.file_size = node->size;
-                e.fst_clus_lo = fnode->first_cluster;
             }
+            dirent_set_cluster(&e, fnode->first_cluster);
             uint16_t cur_date, cur_time;
             epoch_to_fat_datetime(rtc_get_epoch(), &cur_date, &cur_time);
             e.wrt_date = cur_date;
@@ -1032,8 +1227,8 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
             *(fat_dirent_t*)&sbuf[fnode->dir_offset] = e;
             bcache_write(fnode->dir_sector, sbuf);
         }
-    } else if (offset + done > node->size) {
-        node->size = offset + done;
+    } else if (end_pos > (uint64_t)node->size) {
+        node->size = (uint32_t)end_pos;
         fnode->file_size = node->size;
 
         if (fnode->dir_sector) {
@@ -1042,7 +1237,7 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
             if (bcache_read(fnode->dir_sector, sbuf) == 0) {
                 e = *(fat_dirent_t*)&sbuf[fnode->dir_offset];
                 e.file_size = node->size;
-                e.fst_clus_lo = fnode->first_cluster;
+                dirent_set_cluster(&e, fnode->first_cluster);
                 *(fat_dirent_t*)&sbuf[fnode->dir_offset] = e;
                 bcache_write(fnode->dir_sector, sbuf);
             }
@@ -1121,7 +1316,7 @@ static int fat16_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     int err = fat16_generate_short_alias(dnode, name, short_83);
     if (err != 0) return err;
 
-    uint16_t new_clus = fat_alloc_cluster();
+    uint32_t new_clus = fat_alloc_cluster();
     if (new_clus == 0) return -ENOSPC;
 
     /* Initialize "." and ".." in new directory cluster */
@@ -1132,12 +1327,12 @@ static int fat16_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     fat_dirent_t* dot = (fat_dirent_t*)&sbuf[0];
     to_dos_name(".", dot->name);
     dot->attr = FAT_ATTR_DIRECTORY;
-    dot->fst_clus_lo = new_clus;
+    dirent_set_cluster(dot, new_clus);
 
     fat_dirent_t* dotdot = (fat_dirent_t*)&sbuf[32];
     to_dos_name("..", dotdot->name);
     dotdot->attr = FAT_ATTR_DIRECTORY;
-    dotdot->fst_clus_lo = dnode->is_root ? 0 : dnode->first_cluster;
+    dirent_set_cluster(dotdot, dnode->is_root ? 0 : dnode->first_cluster);
 
     bcache_write(clus_lba, sbuf);
     for (int i = 0; i < 512; i++) sbuf[i] = 0;
@@ -1155,10 +1350,9 @@ static int fat16_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     e.crt_time = cur_time;
     e.crt_date = cur_date;
     e.lst_acc_date = cur_date;
-    e.fst_clus_hi = 0;
     e.wrt_time = cur_time;
     e.wrt_date = cur_date;
-    e.fst_clus_lo = new_clus;
+    dirent_set_cluster(&e, new_clus);
     e.file_size = 0;
 
     uint32_t sec, off;
@@ -1236,7 +1430,8 @@ static int fat16_unlink(vnode_t* dir, const char* name) {
     vfs_for_each_vnode(fat_unlink_cb, &m);
 
     if (!m.found_open) {
-        if (e.fst_clus_lo) fat_free_chain(e.fst_clus_lo);
+        uint32_t clus = dirent_get_cluster(&e);
+        if (clus) fat_free_chain(clus);
     }
 
     delete_entry_and_lfn(dnode, short_idx, (int)lfn_slots);
@@ -1255,7 +1450,8 @@ static int fat16_rmdir(vnode_t* dir, const char* name) {
 
     /* Check that directory is empty (only "." and "..") */
     fat_node_t sub;
-    sub.first_cluster = e.fst_clus_lo;
+    memset(&sub, 0, sizeof(sub));
+    sub.first_cluster = dirent_get_cluster(&e);
     sub.is_dir = 1;
     sub.is_root = 0;
 
@@ -1271,7 +1467,8 @@ static int fat16_rmdir(vnode_t* dir, const char* name) {
         return -ENOTEMPTY;
     }
 
-    if (e.fst_clus_lo) fat_free_chain(e.fst_clus_lo);
+    uint32_t clus = dirent_get_cluster(&e);
+    if (clus) fat_free_chain(clus);
 
     delete_entry_and_lfn(dnode, short_idx, (int)lfn_slots);
     return 0;
@@ -1305,7 +1502,8 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
                 if (!(exist_e.attr & FAT_ATTR_DIRECTORY)) return -ENOTDIR;
                 /* Check if existing directory is empty (only . and ..) */
                 fat_node_t exist_node;
-                exist_node.first_cluster = exist_e.fst_clus_lo;
+                memset(&exist_node, 0, sizeof(exist_node));
+                exist_node.first_cluster = dirent_get_cluster(&exist_e);
                 exist_node.is_dir = 1;
                 exist_node.is_root = 0;
                 uint32_t s_idx = 0;
@@ -1323,13 +1521,15 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
                 if (entry_count > 0) return -ENOTEMPTY;
                 struct fat_unlink_match m = { exist_sec, exist_off, 0 };
                 vfs_for_each_vnode(fat_unlink_cb, &m);
-                if (!m.found_open && exist_e.fst_clus_lo) fat_free_chain(exist_e.fst_clus_lo);
+                uint32_t ec = dirent_get_cluster(&exist_e);
+                if (!m.found_open && ec) fat_free_chain(ec);
                 delete_entry_and_lfn(ndnode, exist_idx, (int)exist_lfn_slots);
             } else {
                 if (exist_e.attr & FAT_ATTR_DIRECTORY) return -EISDIR;
                 struct fat_unlink_match m = { exist_sec, exist_off, 0 };
                 vfs_for_each_vnode(fat_unlink_cb, &m);
-                if (!m.found_open && exist_e.fst_clus_lo) fat_free_chain(exist_e.fst_clus_lo);
+                uint32_t ec = dirent_get_cluster(&exist_e);
+                if (!m.found_open && ec) fat_free_chain(ec);
                 delete_entry_and_lfn(ndnode, exist_idx, (int)exist_lfn_slots);
             }
         }
@@ -1362,13 +1562,13 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
 
     /* If directory was moved across directories, update its ".." pointer */
     if ((old_e.attr & FAT_ATTR_DIRECTORY) && odnode != ndnode) {
-        uint16_t sub_clus = old_e.fst_clus_lo;
-        if (sub_clus >= 2 && sub_clus < 0xFFF8) {
+        uint32_t sub_clus = dirent_get_cluster(&old_e);
+        if (sub_clus >= 2 && sub_clus < fat_eoc_min()) {
             uint32_t clba = cluster_to_lba(sub_clus);
             uint8_t sbuf[512];
             if (bcache_read(clba, sbuf) == 0) {
                 fat_dirent_t* dotdot = (fat_dirent_t*)&sbuf[32];
-                dotdot->fst_clus_lo = ndnode->is_root ? 0 : ndnode->first_cluster;
+                dirent_set_cluster(dotdot, ndnode->is_root ? 0 : ndnode->first_cluster);
                 bcache_write(clba, sbuf);
             }
         }
@@ -1434,6 +1634,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
             fat_free_chain(fnode->first_cluster);
             fnode->first_cluster = 0;
         }
+        fat_node_invalidate_cursor(fnode);
         node->size = 0;
         fnode->file_size = 0;
 
@@ -1443,7 +1644,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
             if (bcache_read(fnode->dir_sector, sbuf) == 0) {
                 e = *(fat_dirent_t*)&sbuf[fnode->dir_offset];
                 e.file_size = 0;
-                e.fst_clus_lo = 0;
+                dirent_set_cluster(&e, 0);
                 *(fat_dirent_t*)&sbuf[fnode->dir_offset] = e;
                 bcache_write(fnode->dir_sector, sbuf);
             }
@@ -1465,20 +1666,19 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
     }
     /* Shrink to 0 < length < node->size */
     uint32_t bpc = bpb.sectors_per_cluster * 512U;
-    uint32_t keep = (length + bpc - 1U) / bpc;
+    uint32_t keep = (uint32_t)(((uint64_t)length + (uint64_t)bpc - 1ULL) / (uint64_t)bpc);
+    uint32_t eoc_min = fat_eoc_min();
     if (fnode->first_cluster && keep > 0) {
-        uint16_t cur = fnode->first_cluster;
-        for (uint32_t i = 1; i < keep && cur >= 2 && cur < 0xFFF8; i++) {
-            cur = fat_get_entry(cur);
-        }
-        if (cur >= 2 && cur < 0xFFF8) {
-            uint16_t rest = fat_get_entry(cur);
-            if (rest >= 2 && rest < 0xFFF8) {
-                fat_set_entry(cur, 0xFFFF);
+        uint32_t cur = fat_walk_cluster(fnode, keep - 1);
+        if (cur >= 2 && cur < eoc_min) {
+            uint32_t rest = fat_get_entry(cur);
+            if (rest >= 2 && rest < eoc_min) {
+                fat_set_entry(cur, fat_eoc_val());
                 fat_free_chain(rest);
             }
         }
     }
+    fat_node_invalidate_cursor(fnode);
     node->size = length;
     fnode->file_size = length;
     if (fnode->dir_sector) {
@@ -1500,7 +1700,7 @@ static int fat16_stat(vnode_t* node, struct stat* st) {
     st->st_nlink = 1;
     st->st_size = node->size;
     st->st_blksize = 512;
-    st->st_blocks = (node->size + 511) / 512;
+    st->st_blocks = (uint32_t)(((uint64_t)node->size + 511ULL) / 512ULL);
 
     uint32_t mtime = 0;
     uint32_t ctime = 0;
@@ -1637,20 +1837,50 @@ int fat16_init(void) {
         return -1;
     }
 
+    bpb32 = *(fat32_ebpb_t*)(boot_sector + 36);
+    fat_sectors_per_fat = bpb.sectors_per_fat ? (uint32_t)bpb.sectors_per_fat : bpb32.sectors_per_fat_32;
+    if (fat_sectors_per_fat == 0) return -1;
+
     fat_start_lba = bpb.reserved_sectors;
-    root_dir_start_lba = fat_start_lba + ((uint32_t) bpb.fats * bpb.sectors_per_fat);
+    root_dir_start_lba = fat_start_lba + ((uint32_t) bpb.fats * fat_sectors_per_fat);
     root_dir_sectors = (((uint32_t) bpb.root_entries * 32) + 511) / 512;
     data_start_lba = root_dir_start_lba + root_dir_sectors;
 
-    uint32_t total_sectors = bpb.total_sectors_16 ? bpb.total_sectors_16 : bpb.total_sectors_32;
+    uint32_t total_sectors = bpb.total_sectors_16 ? (uint32_t)bpb.total_sectors_16 : bpb.total_sectors_32;
+    if (total_sectors <= data_start_lba) return -1;
     total_data_clusters = (total_sectors - data_start_lba) / bpb.sectors_per_cluster;
 
-    fat16_root_node.first_cluster = 0;
+    is_fat32 = (bpb.sectors_per_fat == 0 && bpb.root_entries == 0 && total_data_clusters >= 65525U) ? 1 : 0;
+    fat32_root_cluster = is_fat32 ? (bpb32.root_cluster >= 2 ? bpb32.root_cluster : 2) : 0;
+    fat32_fsinfo_sector = 0;
+    fsinfo_free_count = 0xFFFFFFFFU;
+    fsinfo_dirty = 0;
+    last_alloc_cluster = 2;
+
+    if (is_fat32 && bpb32.fs_info_sector > 0 && bpb32.fs_info_sector < bpb.reserved_sectors) {
+        uint8_t fsibuf[512];
+        if (bcache_read(bpb32.fs_info_sector, fsibuf) == 0 &&
+            *(uint32_t*)&fsibuf[0] == 0x41615252U &&
+            *(uint32_t*)&fsibuf[484] == 0x61417272U &&
+            *(uint32_t*)&fsibuf[508] == 0xAA550000U) {
+            fat32_fsinfo_sector = bpb32.fs_info_sector;
+            fsinfo_free_count = *(uint32_t*)&fsibuf[488];
+            uint32_t next_hint = *(uint32_t*)&fsibuf[492];
+            if (next_hint >= 2 && next_hint < total_data_clusters + 2) {
+                last_alloc_cluster = next_hint;
+            }
+        }
+    }
+
+    fat16_root_node.first_cluster = is_fat32 ? fat32_root_cluster : 0;
     fat16_root_node.file_size = 0;
     fat16_root_node.is_dir = 1;
     fat16_root_node.is_root = 1;
+    fat16_root_node.unlinked = 0;
     fat16_root_node.dir_sector = 0;
     fat16_root_node.dir_offset = 0;
+    fat16_root_node.cached_clus_idx = 0;
+    fat16_root_node.cached_clus_num = fat16_root_node.first_cluster;
 
     fat16_root_vnode.type = VNODE_DIR;
     fat16_root_vnode.size = 0;
@@ -1659,7 +1889,14 @@ int fat16_init(void) {
     fat16_root_vnode.refcount = 1000;
     fat16_root_vnode.parent = 0;
 
+    serial_printf("[fat] Mounted %s (clusters=%u, spc=%u, cluster_bytes=%u, root_clus=%u, fsinfo=%u)\n",
+                  is_fat32 ? "FAT32" : "FAT16", total_data_clusters, bpb.sectors_per_cluster,
+                  bpb.sectors_per_cluster * 512U, fat32_root_cluster, fat32_fsinfo_sector);
     return 0;
+}
+
+int fat16_is_fat32(void) {
+    return is_fat32;
 }
 
 uint32_t fat16_total_sectors(void) {
