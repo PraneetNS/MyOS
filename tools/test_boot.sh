@@ -4,7 +4,9 @@ export PATH="$HOME/.local/bin:$PATH"
 cd "$(dirname "$0")/.."
 
 SUITE_T0=$(date +%s)
-WORKDIR=$(mktemp -d /tmp/myos_suite.XXXXXX)
+TMPBASE="${MYOS_TMPDIR:-/var/tmp}"
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE="/tmp"
+WORKDIR=$(mktemp -d "${TMPBASE}/myos_suite.XXXXXX")
 PIDS_TO_KILL=()
 
 cleanup() {
@@ -30,10 +32,59 @@ if [ ! -f disk.img ]; then
     exit 1
 fi
 
+# Create one sparse local base copy so parallel workers do fast local sparse clones (avoids repeated 4GB reads over WSL drvfs).
+BASE_DISK="$WORKDIR/base_disk.img"
+cp --sparse=always disk.img "$BASE_DISK"
+
 mk_disk() {
     local dst="$WORKDIR/disk_${1}.img"
-    cp disk.img "$dst"
+    cp --sparse=always "$BASE_DISK" "$dst"
     echo "$dst"
+}
+
+disk_contains() {
+    python3 -c '
+import os, sys, errno
+needle = sys.argv[1].encode("utf-8")
+path = sys.argv[2]
+fd = os.open(path, os.O_RDONLY)
+try:
+    size = os.fstat(fd).st_size
+    off = 0
+    chunk = 4 * 1024 * 1024
+    overlap = max(len(needle) - 1, 0)
+    prev = b""
+    while off < size:
+        try:
+            data_off = os.lseek(fd, off, os.SEEK_DATA)
+        except OSError as e:
+            if e.errno == errno.ENXIO:
+                break
+            data_off = off
+        if data_off > off:
+            prev = b""
+            off = data_off
+        try:
+            hole_off = os.lseek(fd, off, os.SEEK_HOLE)
+        except OSError:
+            hole_off = size
+        os.lseek(fd, off, os.SEEK_SET)
+        rem = hole_off - off
+        while rem > 0:
+            buf = os.read(fd, min(chunk, rem))
+            if not buf:
+                rem = 0
+                break
+            if needle in (prev + buf):
+                sys.exit(0)
+            prev = buf[-overlap:] if overlap else b""
+            off += len(buf)
+            rem -= len(buf)
+        off = hole_off
+finally:
+    os.close(fd)
+sys.exit(1)
+' "$1" "$2"
 }
 
 record_pass() {
@@ -727,7 +778,7 @@ EOF
     done
     mdir -i "$DISK" ::/home/out | grep -qi "agent-.*log" || { echo "FAIL: S18 /home/out/agent-*.log missing"; return 1; }
     grep -q "MOCK_SECRET_KEY_NOT_IN_GUEST_998877" "$LOG" && { echo "FAIL: S18 secret leaked to logs"; return 1; }
-    grep -a -q "MOCK_SECRET_KEY_NOT_IN_GUEST_998877" "$DISK" && { echo "FAIL: S18 secret leaked to disk"; return 1; }
+    disk_contains "MOCK_SECRET_KEY_NOT_IN_GUEST_998877" "$DISK" && { echo "FAIL: S18 secret leaked to disk"; return 1; }
     record_pass "18" "Model Daemon, host bridge, token budgets, and agent loop" "$(( $(date +%s) - T0 ))"
 }
 
@@ -792,8 +843,8 @@ EOF
              "Provenance:" "Crash safety" "mem.forget physically" "indexd: fs.search filtered" "Audit chain records"; do
         grep -q "PASSED: $t" "$LOG" || { echo "FAIL: S20 missing '$t'"; return 1; }
     done
-    if grep -a -q "ROTATION123" "$DISK"; then echo "FAIL: S20 deleted memory on disk"; return 1; fi
-    grep -a -q "LIVEMARKER_KEEP_7788" "$DISK" || { echo "FAIL: S20 live marker missing"; return 1; }
+    if disk_contains "ROTATION123" "$DISK"; then echo "FAIL: S20 deleted memory on disk"; return 1; fi
+    disk_contains "LIVEMARKER_KEEP_7788" "$DISK" || { echo "FAIL: S20 live marker missing"; return 1; }
     mdir -i "$DISK" ::/etc | grep -qi "memory.*conf" && mdir -i "$DISK" ::/etc | grep -qi "index.*conf" || { echo "FAIL: S20 conf files"; return 1; }
     record_pass "20" "Persistent agent memory (principals, memd, memctl) and semantic file index (indexd)" "$(( $(date +%s) - T0 ))"
 }
@@ -893,6 +944,13 @@ run_session_26() {
     record_pass "26" "Stage C Real Software Ecosystem & Agent Sandboxes" "$(( $(date +%s) - T0 ))"
 }
 
+run_session_27() {
+    local T0=$(date +%s)
+    local DISK=$(mk_disk "s27")
+    MYOS_DISK="$DISK" bash tools/test_session27.sh || return 1
+    record_pass "27" "FAT32 Big Files (1.5GB), 5000-Entry Dir, 64KB Clusters & Bcache Throughput" "$(( $(date +%s) - T0 ))"
+}
+
 # =============================================================================
 # Parallel scheduler (per-worker disk copies, zero shared state)
 # =============================================================================
@@ -904,7 +962,7 @@ if [ -n "${MYOS_SESSIONS:-}" ]; then
     read -r -a WORK_UNITS <<< "$MYOS_SESSIONS"
 else
     # Order longest tasks first for optimal parallel packing
-    WORK_UNITS=(1_4 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
+    WORK_UNITS=(1_4 27 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
 fi
 
 echo "[SUITE] Running ${#WORK_UNITS[@]} session unit(s) with MYOS_JOBS=$MAX_JOBS (KVM=$([ -r /dev/kvm ] && [ -w /dev/kvm ] && [ "${MYOS_NO_KVM:-0}" != "1" ] && echo yes || echo no))"
@@ -969,7 +1027,7 @@ echo ""
 echo "============================================================"
 echo "ONE-LINE-PER-SESSION SUMMARY"
 echo "============================================================"
-CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26)
+CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27)
 for s in "${CANONICAL_ORDER[@]}"; do
     if [ -f "$WORKDIR/status_${s}.txt" ]; then
         cat "$WORKDIR/status_${s}.txt"
