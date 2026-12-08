@@ -10,6 +10,9 @@ int fpu_has_fpu(void);
 int fpu_has_fxsr(void);
 int fpu_has_sse(void);
 int fpu_has_sse2(void);
+int fpu_has_avx(void);
+int fpu_has_avx2(void);
+int fpu_has_xsave(void);
 
 void fpu_init_proc(process_t* p);
 void fpu_copy(process_t* dst, process_t* src);

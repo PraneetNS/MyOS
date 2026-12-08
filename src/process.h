@@ -181,7 +181,7 @@ typedef struct process {
     int nice;                   /* Scheduling nice value (-20 to 19) */
 
     /* FPU / SSE state area (512 bytes + 64 bytes alignment pad) */
-    uint8_t fpu_buffer[512 + 64];
+    uint8_t fpu_buffer[832 + 64];
 
 #define MAX_POLL_CHANNELS 128
     void* poll_channels[MAX_POLL_CHANNELS];
