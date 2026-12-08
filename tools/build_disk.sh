@@ -6,13 +6,29 @@ cd "$(dirname "$0")/.."
 IMAGE_FINAL="disk.img"
 IMAGE="/tmp/myos_disk_build_$$.img"
 trap 'rm -f "$IMAGE"' EXIT
-DISK_SIZE_MB="${DISK_SIZE_MB:-256}"
-echo "Creating ${DISK_SIZE_MB}MB disk image..."
+MYOS_FS="${MYOS_FS:-fat32}"
+if [ -z "${DISK_SIZE_MB:-}" ]; then
+    if [ "$MYOS_FS" = "fat16" ]; then
+        DISK_SIZE_MB=256
+    else
+        DISK_SIZE_MB=4096
+    fi
+fi
+echo "Creating ${DISK_SIZE_MB}MB sparse disk image (fs=${MYOS_FS})..."
 rm -f "$IMAGE" "$IMAGE_FINAL"
-dd if=/dev/zero of="$IMAGE" bs=1M count="$DISK_SIZE_MB" status=none
+truncate -s "${DISK_SIZE_MB}M" "$IMAGE"
 
-echo "Formatting disk image with FAT16..."
-mkfs.fat -F 16 -n "MYOS" "$IMAGE"
+if [ "$MYOS_FS" = "fat16" ]; then
+    echo "Formatting disk image with FAT16..."
+    mkfs.fat -F 16 -n "MYOS" "$IMAGE"
+elif [ "$MYOS_FS" = "fat32" ]; then
+    CLUSTER_SECTORS="${MYOS_CLUSTER_SECTORS:-8}"
+    echo "Formatting disk image with FAT32 (${CLUSTER_SECTORS} sectors/cluster)..."
+    mkfs.fat -F 32 -s "$CLUSTER_SECTORS" -n "MYOS" "$IMAGE"
+else
+    echo "ERROR: Unsupported MYOS_FS='$MYOS_FS' (expected fat32 or fat16)" >&2
+    exit 1
+fi
 
 echo "Creating /bin, /tmp, /dev, /etc, /proc, and /home directories..."
 mmd -i "$IMAGE" "::/bin"
@@ -365,7 +381,7 @@ mcopy -i "$IMAGE" /tmp/big.txt "::/big.txt"
 mcopy -i "$IMAGE" /tmp/big.txt "::/big"
 rm -f /tmp/big.txt
 
-cp "$IMAGE" "$IMAGE_FINAL"
+cp --sparse=always "$IMAGE" "$IMAGE_FINAL"
 rm -f "$IMAGE"
-echo "Disk image built successfully:"
+echo "Disk image built successfully (fs=${MYOS_FS}, logical=${DISK_SIZE_MB}MB, on-disk=$(du -h "$IMAGE_FINAL" | cut -f1)):"
 mdir -i "$IMAGE_FINAL" :: | tail -n 15

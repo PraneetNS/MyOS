@@ -84,8 +84,8 @@ disk.img: $(wildcard userland/*.c) tools/build_disk.sh
 release: $(ISO) disk.img
 	mkdir -p dist
 	cp $(ISO) dist/myos.iso
-	cp disk.img dist/disk.img
-	cd dist && sha256sum myos.iso disk.img > SHA256SUMS
+	gzip -c -6 disk.img > dist/disk.img.gz
+	cd dist && sha256sum myos.iso disk.img.gz > SHA256SUMS
 
 clean:
 	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO)

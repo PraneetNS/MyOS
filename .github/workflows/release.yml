@@ -164,9 +164,10 @@ jobs:
             echo "### Quickstart Verification"
             echo '```bash'
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/myos.iso"
-            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/disk.img"
+            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/disk.img.gz"
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS"
             echo "sha256sum -c SHA256SUMS"
+            echo "gunzip -f disk.img.gz"
             echo '```'
           } > dist/RELEASE_NOTES.md
 
@@ -176,7 +177,7 @@ jobs:
         with:
           files: |
             dist/myos.iso
-            dist/disk.img
+            dist/disk.img.gz
             dist/SHA256SUMS
           body_path: dist/RELEASE_NOTES.md
           fail_on_unmatched_files: true
