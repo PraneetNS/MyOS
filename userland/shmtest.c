@@ -56,15 +56,20 @@ static void test_anon_shared(void) {
 }
 
 static void test_fat_rejection(void) {
-    printf("[2] Testing MAP_SHARED rejection on FAT file (-ENODEV)...\n");
-    int fd = open("/hello.txt", O_RDONLY);
+    printf("[2] Testing writable MAP_SHARED rejection on FAT file (-ENODEV)...\n");
+    int fd = open("/hello.txt", O_RDWR);
     TEST_ASSERT(fd >= 0, "open /hello.txt");
 
-    void* ptr = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
-    TEST_ASSERT(ptr == MAP_FAILED, "mmap MAP_SHARED on FAT must fail");
-    TEST_ASSERT(errno == ENODEV, "errno must be ENODEV on FAT MAP_SHARED");
+    void* ptr = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    TEST_ASSERT(ptr == MAP_FAILED, "writable mmap MAP_SHARED on FAT must fail");
+    TEST_ASSERT(errno == ENODEV, "errno must be ENODEV on writable FAT MAP_SHARED");
+
+    /* Read-only MAP_SHARED on FAT is supported via demand paging (e.g. GGUF weights) */
+    void* ro = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    TEST_ASSERT(ro != MAP_FAILED, "read-only mmap MAP_SHARED on FAT must succeed");
+    TEST_ASSERT(munmap(ro, 4096) == 0, "munmap read-only FAT MAP_SHARED");
     close(fd);
-    printf("    PASSED: FAT MAP_SHARED rejected with ENODEV\n");
+    printf("    PASSED: writable FAT MAP_SHARED rejected with ENODEV; read-only MAP_SHARED OK\n");
 }
 
 static void test_tmpfs_shm(void) {
