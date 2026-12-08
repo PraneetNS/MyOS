@@ -105,12 +105,12 @@ static void test_tmpfs_operations(void) {
     if (unlink("/run/test_dir/renamed.txt") != 0) TEST_FAIL("tmpfs unlink", "unlink failed");
     if (rmdir("/run/test_dir") != 0) TEST_FAIL("tmpfs rmdir", "rmdir failed");
 
-    /* 1.6 Verify MAP_SHARED rejection on FAT file system */
-    int fat_fd = open("/hello.txt", O_RDONLY);
+    /* 1.6 Verify writable MAP_SHARED rejection on FAT file system (read-only MAP_SHARED is supported) */
+    int fat_fd = open("/hello.txt", O_RDWR);
     if (fat_fd >= 0) {
-        void* bad_map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fat_fd, 0);
+        void* bad_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fat_fd, 0);
         if (bad_map != MAP_FAILED || errno != ENODEV) {
-            TEST_FAIL("FAT MAP_SHARED rejection", "expected -ENODEV");
+            TEST_FAIL("FAT writable MAP_SHARED rejection", "expected -ENODEV");
         }
         close(fat_fd);
     }
