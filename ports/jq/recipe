@@ -1,0 +1,7 @@
+NAME=jq
+VERSION=1.7.1
+LICENSE=MIT
+DEPS=
+PREBUILT=/opt/myos-thirdparty/jq.elf
+INSTALL_PATH=/usr/bin/jq
+MODE=0755

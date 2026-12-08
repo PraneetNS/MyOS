@@ -1,0 +1,7 @@
+NAME=tree
+VERSION=1.0.0
+LICENSE=MIT
+DEPS=
+SOURCE=tree.c
+INSTALL_PATH=/usr/bin/tree
+MODE=0755

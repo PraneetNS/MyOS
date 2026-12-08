@@ -1,0 +1,7 @@
+NAME=sqlite3
+VERSION=3.47.2
+LICENSE=Public-Domain
+DEPS=
+PREBUILT=/opt/myos-thirdparty/sqlite3.elf
+INSTALL_PATH=/usr/bin/sqlite3
+MODE=0755

@@ -1,0 +1,7 @@
+NAME=make
+VERSION=4.4.1
+LICENSE=GPL-3.0
+DEPS=
+PREBUILT=/opt/myos-thirdparty/make.elf
+INSTALL_PATH=/usr/bin/make
+MODE=0755

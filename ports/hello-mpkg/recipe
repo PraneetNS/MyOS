@@ -1,0 +1,7 @@
+NAME=hello-mpkg
+VERSION=1.0.0
+LICENSE=MIT
+DEPS=tree
+SOURCE=hello_mpkg.c
+INSTALL_PATH=/usr/bin/hello-mpkg
+MODE=0755

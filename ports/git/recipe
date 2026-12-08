@@ -1,0 +1,7 @@
+NAME=git
+VERSION=2.47.1
+LICENSE=GPL-2.0
+DEPS=
+PREBUILT=/opt/myos-thirdparty/git.elf
+INSTALL_PATH=/usr/bin/git
+MODE=0755

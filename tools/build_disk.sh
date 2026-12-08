@@ -49,12 +49,24 @@ mmd -i "$IMAGE" "::/usr/share/keymaps" || true
 
 mmd -i "$IMAGE" "::/etc/myos" || true
 mmd -i "$IMAGE" "::/etc/ssl" || true
+mmd -i "$IMAGE" "::/etc/ssl/certs" || true
+if [ -f "/etc/ssl/certs/ca-certificates.crt" ]; then
+    echo "Installing Mozilla CA bundle (/etc/ssl/certs/ca-bundle.crt)..."
+    mcopy -o -i "$IMAGE" /etc/ssl/certs/ca-certificates.crt "::/etc/ssl/certs/ca-bundle.crt"
+fi
+mmd -i "$IMAGE" "::/etc/mpkg" || true
+mmd -i "$IMAGE" "::/etc/mpkg/keys" || true
+mmd -i "$IMAGE" "::/usr/bin" || true
 mmd -i "$IMAGE" "::/etc/net-secrets.d" || true
 mmd -i "$IMAGE" "::/var" || true
+mmd -i "$IMAGE" "::/var/cache" || true
+mmd -i "$IMAGE" "::/var/cache/mpkg" || true
+mmd -i "$IMAGE" "::/var/cache/mpkg/repo" || true
 mmd -i "$IMAGE" "::/var/mem" || true
 mmd -i "$IMAGE" "::/var/index" || true
 mmd -i "$IMAGE" "::/var/log" || true
 mmd -i "$IMAGE" "::/var/lib" || true
+mmd -i "$IMAGE" "::/var/lib/mpkg" || true
 mmd -i "$IMAGE" "::/var/models" || true
 mmd -i "$IMAGE" "::/etc/models.d" || true
 if [ -d "userland/data/models.d" ]; then
@@ -311,6 +323,9 @@ if [ "${MYOS_INCLUDE_STAGEC:-1}" = "1" ] && [ -d "$STAGEC_DIR" ]; then
         "llama-cli-avx2.elf::/bin/llama-cli-avx2" \
         "llama-myos-sse2.elf::/bin/llama-myos-sse2" \
         "llama-myos-avx2.elf::/bin/llama-myos-avx2" \
+        "openssl.elf::/bin/openssl" \
+        "ssltest.elf::/bin/ssltest" \
+        "mpkg.elf::/bin/mpkg" \
         "python312.zip::/usr/lib/python312.zip"; do
         src="$STAGEC_DIR/${pair%%::*}"
         dst="::${pair#*::}"
@@ -360,6 +375,13 @@ if [ "${MYOS_INCLUDE_STAGEC:-1}" = "1" ] && [ -d "$STAGEC_DIR" ]; then
                 [ -f "$ih" ] && mcopy -o -i "$IMAGE" "$ih" "::/usr/src/tcc/include/$(basename "$ih")"
             done
         fi
+    fi
+    if [ -d "$STAGEC_DIR/mpkg-repo" ]; then
+        echo "Installing signed mpkg repository & Ed25519 public key..."
+        [ -f "$STAGEC_DIR/mpkg-repo/repo.pub" ] && mcopy -o -i "$IMAGE" "$STAGEC_DIR/mpkg-repo/repo.pub" "::/etc/mpkg/keys/repo.pub"
+        for rf in "$STAGEC_DIR/mpkg-repo"/*; do
+            [ -f "$rf" ] && mcopy -o -i "$IMAGE" "$rf" "::/var/cache/mpkg/repo/$(basename "$rf")"
+        done
     fi
 fi
 

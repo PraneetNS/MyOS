@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# tools/mkrepo
+# Builds declarative .tar.gz packages from ports/*/recipe, generates INDEX.tsv,
+# and signs INDEX.tsv + every package tarball with an Ed25519 keypair.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT_DIR="${1:-/opt/myos-thirdparty/mpkg-repo}"
+KEY_DIR="${MYOS_MPKG_KEY_DIR:-/opt/myos-thirdparty/mpkg-keys}"
+CC="${MYOS_THIRDPARTY_DIR:-/opt/myos-thirdparty}/musl-cpp/bin/x86_64-buildroot-linux-musl-gcc"
+[ -x "$CC" ] || CC="musl-gcc"
+
+mkdir -p "$OUT_DIR" "$KEY_DIR"
+
+PRIV_KEY="$KEY_DIR/repo.key"
+PUB_KEY="$KEY_DIR/repo.pub"
+if [ ! -f "$PRIV_KEY" ] || [ ! -f "$PUB_KEY" ]; then
+    echo "[mkrepo] Generating Ed25519 repository signing keypair..."
+    openssl genpkey -algorithm ED25519 -out "$PRIV_KEY"
+    openssl pkey -in "$PRIV_KEY" -pubout -out "$PUB_KEY"
+    chmod 600 "$PRIV_KEY"
+fi
+cp -f "$PUB_KEY" "$OUT_DIR/repo.pub"
+
+INDEX_FILE="$OUT_DIR/INDEX.tsv"
+printf "# name\tversion\tlicense\ttarball\tsha256\tdeps\n" > "$INDEX_FILE"
+
+TMP_WORK=$(mktemp -d /tmp/myos_mkrepo.XXXXXX)
+trap 'rm -rf "$TMP_WORK"' EXIT
+
+for recipe in "$REPO_ROOT"/ports/*/recipe; do
+    [ -f "$recipe" ] || continue
+    PDIR="$(dirname "$recipe")"
+    NAME="" VERSION="" LICENSE="" DEPS="" SOURCE="" PREBUILT="" INSTALL_PATH="" MODE="0755"
+    # shellcheck disable=SC1090
+    source "$recipe"
+
+    STG="$TMP_WORK/pkg_${NAME}"
+    rm -rf "$STG"
+    mkdir -p "$STG/root$(dirname "$INSTALL_PATH")"
+
+    TARGET_BIN="$STG/root${INSTALL_PATH}"
+    if [ -n "$SOURCE" ]; then
+        "$CC" -O2 -static "$PDIR/$SOURCE" -o "$TARGET_BIN"
+        strip "$TARGET_BIN"
+    elif [ -n "$PREBUILT" ]; then
+        if [ ! -f "$PREBUILT" ]; then
+            echo "[mkrepo] Skipping $NAME (prebuilt $PREBUILT not found)"
+            continue
+        fi
+        cp -f "$PREBUILT" "$TARGET_BIN"
+    else
+        echo "[mkrepo] ERROR: recipe $recipe has neither SOURCE nor PREBUILT" >&2
+        exit 1
+    fi
+    chmod "$MODE" "$TARGET_BIN"
+
+    FSHA="$(sha256sum "$TARGET_BIN" | awk '{print $1}')"
+    {
+        echo "name=${NAME}"
+        echo "version=${VERSION}"
+        echo "license=${LICENSE}"
+        if [ -n "$DEPS" ]; then
+            IFS=',' read -ra DA <<< "$DEPS"
+            for d in "${DA[@]}"; do
+                [ -n "$d" ] && echo "dep=${d}"
+            done
+        fi
+        echo "file=${INSTALL_PATH}:${MODE}:${FSHA}"
+    } > "$STG/manifest.conf"
+
+    TGZ_NAME="${NAME}-${VERSION}.tar.gz"
+    TGZ_PATH="$OUT_DIR/$TGZ_NAME"
+    tar --format=ustar -czf "$TGZ_PATH" -C "$STG" manifest.conf root
+    openssl pkeyutl -sign -inkey "$PRIV_KEY" -rawin -in "$TGZ_PATH" -out "${TGZ_PATH}.sig"
+    TGZ_SHA="$(sha256sum "$TGZ_PATH" | awk '{print $1}')"
+
+    DEPS_COL="${DEPS:-"-"}"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$NAME" "$VERSION" "$LICENSE" "$TGZ_NAME" "$TGZ_SHA" "$DEPS_COL" >> "$INDEX_FILE"
+    echo "[mkrepo] Built & signed ${TGZ_NAME} (${TGZ_SHA:0:12}...)"
+done
+
+openssl pkeyutl -sign -inkey "$PRIV_KEY" -rawin -in "$INDEX_FILE" -out "${INDEX_FILE}.sig"
+echo "[mkrepo] Signed INDEX.tsv ($(wc -l < "$INDEX_FILE") lines) -> $OUT_DIR"
