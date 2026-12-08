@@ -85,7 +85,12 @@ release: $(ISO) disk.img
 	mkdir -p dist
 	cp $(ISO) dist/myos.iso
 	gzip -c -6 disk.img > dist/disk.img.gz
-	cd dist && sha256sum myos.iso disk.img.gz > SHA256SUMS
+	@if [ -d /opt/myos-thirdparty/mpkg-repo ]; then \
+		tar -czf dist/mpkg-repo.tar.gz -C /opt/myos-thirdparty mpkg-repo; \
+		cd dist && sha256sum myos.iso disk.img.gz mpkg-repo.tar.gz > SHA256SUMS; \
+	else \
+		cd dist && sha256sum myos.iso disk.img.gz > SHA256SUMS; \
+	fi
 
 clean:
 	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO)

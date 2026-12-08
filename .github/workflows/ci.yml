@@ -62,7 +62,7 @@ jobs:
           make all
           userland/build.sh
 
-      - name: Build FAT16 Disk Image
+      - name: Build FAT32 Disk Image
         run: |
           ./tools/build_disk.sh
 
@@ -136,7 +136,7 @@ jobs:
             disk.img
 
   nightly-tests:
-    name: Nightly Full Regression (Sessions 1-26, 3x Consistency)
+    name: Nightly Full Regression (Sessions 1-29, 3x Consistency)
     runs-on: ubuntu-24.04
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 180
@@ -147,7 +147,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf fonts-dejavu-core bzip2 zip curl xz-utils
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc ovmf fonts-dejavu-core bzip2 zip curl xz-utils cmake
 
       - name: Cache Cross Toolchain
         id: cache-cross-nightly
@@ -161,7 +161,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/myos-thirdparty
-          key: ${{ runner.os }}-thirdparty-musl-v2
+          key: ${{ runner.os }}-thirdparty-musl-v3
 
       - name: Fallback Toolchain Setup
         if: steps.cache-cross-nightly.outputs.cache-hit != 'true'
@@ -248,8 +248,11 @@ jobs:
           sudo chmod -R a+rX /root/bb
           sudo rm -rf /root/tinycc
           sudo ln -sf /opt/myos-thirdparty/tinycc /root/tinycc
-          chmod +x tools/toolchain/build_stagec.sh
+          chmod +x tools/toolchain/build_stagec.sh tools/toolchain/build_cpp.sh tools/toolchain/build_openssl.sh tools/mkrepo
           MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_stagec.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_cpp.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_openssl.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/mkrepo /opt/myos-thirdparty/mpkg-repo
 
       - name: Build Everything
         run: |

@@ -32,7 +32,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso python3 musl-tools tcc fonts-dejavu-core bzip2 zip curl xz-utils
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso python3 musl-tools tcc fonts-dejavu-core bzip2 zip curl xz-utils cmake
 
       - name: Cache Cross Toolchain
         id: cache-cross
@@ -68,7 +68,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/myos-thirdparty
-          key: ${{ runner.os }}-thirdparty-musl-v2
+          key: ${{ runner.os }}-thirdparty-musl-v3
+          restore-keys: |
+            ${{ runner.os }}-thirdparty-musl-v2
 
       - name: Build Stage C & Thirdparty Tools
         run: |
@@ -133,8 +135,11 @@ jobs:
           sudo chmod -R a+rX /root/bb
           sudo rm -rf /root/tinycc
           sudo ln -sf /opt/myos-thirdparty/tinycc /root/tinycc
-          chmod +x tools/toolchain/build_stagec.sh
+          chmod +x tools/toolchain/build_stagec.sh tools/toolchain/build_cpp.sh tools/toolchain/build_openssl.sh tools/mkrepo
           MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_stagec.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_cpp.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_openssl.sh
+          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/mkrepo /opt/myos-thirdparty/mpkg-repo
 
       - name: Build Kernel, Userland & Release Bundle
         run: |
@@ -178,6 +183,7 @@ jobs:
           files: |
             dist/myos.iso
             dist/disk.img.gz
+            dist/mpkg-repo.tar.gz
             dist/SHA256SUMS
           body_path: dist/RELEASE_NOTES.md
           fail_on_unmatched_files: true
