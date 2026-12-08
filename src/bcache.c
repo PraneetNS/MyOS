@@ -41,6 +41,8 @@ static kmutex_t       bcache_mutex;
 static uint64_t       bcache_hits = 0;
 static uint64_t       bcache_misses = 0;
 static uint64_t       bcache_ra_sectors = 0;
+static uint64_t       bcache_evictions = 0;
+static uint64_t       bcache_bypass_sectors = 0;
 
 /* Sequential read-ahead tracking */
 static uint32_t       s_last_miss_end = 0;
@@ -67,10 +69,17 @@ void bcache_get_stats(uint64_t* hits, uint64_t* misses) {
     if (misses) *misses = bcache_misses;
 }
 
+void bcache_get_ext_stats(uint64_t* evictions, uint64_t* bypass_sectors) {
+    if (evictions) *evictions = bcache_evictions;
+    if (bypass_sectors) *bypass_sectors = bcache_bypass_sectors;
+}
+
 void bcache_reset_stats(void) {
     bcache_hits = 0;
     bcache_misses = 0;
     bcache_ra_sectors = 0;
+    bcache_evictions = 0;
+    bcache_bypass_sectors = 0;
 }
 
 static void lru_remove(int32_t slot) {
@@ -217,6 +226,7 @@ static int32_t pick_victim(void) {
     lru_remove(victim);
     s_meta[victim].valid = 0;
     s_meta[victim].dirty = 0;
+    bcache_evictions++;
     return victim;
 }
 
@@ -268,6 +278,21 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
         while (i + miss_cnt < count && miss_cnt < max_req) {
             if (find_slot(cur_lba + miss_cnt) >= 0) break;
             miss_cnt++;
+        }
+
+        /* Streaming bypass: large contiguous uncached reads (>= 32 KB) DMA directly into caller's
+           buffer without evicting hot FAT/directory/binary metadata from the 2 MB bcache. */
+        if (miss_cnt >= 64U) {
+            bcache_misses += miss_cnt;
+            bcache_bypass_sectors += miss_cnt;
+            kmutex_begin_long_op(&bcache_mutex);
+            if (blkdev_read(cur_lba, miss_cnt, out + i * BCACHE_BLOCK_SIZE) != 0) {
+                kmutex_unlock(&bcache_mutex);
+                return -1;
+            }
+            s_last_miss_end = cur_lba + miss_cnt;
+            i += miss_cnt;
+            continue;
         }
 
         /* Sequential read-ahead: prefetch extra sectors in the same DMA request */
@@ -330,6 +355,34 @@ int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
     if (!s_meta || !s_io_buf) return -1;
 
     kmutex_lock(&bcache_mutex);
+    /* Streaming bypass: large contiguous writes (>= 32 KB) DMA directly in up-to-128KB bursts so
+       multi-GB writes do not thrash LRU; any already-cached overlapping blocks are refreshed cleanly. */
+    if (count >= 64U) {
+        uint32_t max_req = blkdev_max_sectors();
+        if (max_req > BLKDEV_MAX_SECTORS) max_req = BLKDEV_MAX_SECTORS;
+        uint32_t done = 0;
+        kmutex_begin_long_op(&bcache_mutex);
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > max_req) chunk = max_req;
+            if (blkdev_write(lba + done, chunk, in + done * BCACHE_BLOCK_SIZE) != 0) {
+                kmutex_unlock(&bcache_mutex);
+                return -1;
+            }
+            done += chunk;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            int32_t slot = find_slot(lba + i);
+            if (slot >= 0) {
+                memcpy(slot_data(slot), in + i * BCACHE_BLOCK_SIZE, BCACHE_BLOCK_SIZE);
+                s_meta[slot].dirty = 0;
+            }
+        }
+        bcache_bypass_sectors += count;
+        kmutex_unlock(&bcache_mutex);
+        return 0;
+    }
+
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cur_lba = lba + i;
         int32_t slot = find_slot(cur_lba);
@@ -357,9 +410,12 @@ int bcache_write(uint32_t lba, const uint8_t* in) {
     return bcache_write_sectors(lba, 1, in);
 }
 
+extern void fat16_sync_fsinfo(void);
+
 int bcache_sync(void) {
     if (!s_meta || !s_io_buf || !s_dirty_slots) return 0;
 
+    fat16_sync_fsinfo();
     kmutex_lock(&bcache_mutex);
     kmutex_begin_long_op(&bcache_mutex);
     uint32_t ndirty = 0;

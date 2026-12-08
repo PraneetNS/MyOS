@@ -24,6 +24,7 @@
 #include "kheap.h"
 #include "kmutex.h"
 #include "stress.h"
+#include "bcache.h"
 
 static vnode_t proc_root_vnode;
 static vnode_t proc_meminfo_vnode;
@@ -162,12 +163,15 @@ static int procfs_read_helper(const char* text, int len, uint32_t offset, uint8_
 /* /proc/meminfo */
 static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
-    char text[512];
+    char text[768];
     int pos = 0;
     uint32_t total_frames = pmm_total_count();
     uint32_t free_frames  = pmm_free_frame_count();
     uint32_t total_kb     = total_frames * 4;
     uint32_t free_kb      = free_frames * 4;
+    uint64_t bc_hits = 0, bc_misses = 0, bc_evict = 0, bc_bypass = 0;
+    bcache_get_stats(&bc_hits, &bc_misses);
+    bcache_get_ext_stats(&bc_evict, &bc_bypass);
 
     append_str(text, &pos, sizeof(text), "MemTotal:       ");
     append_uint(text, &pos, sizeof(text), total_kb);
@@ -201,6 +205,14 @@ static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
     append_int(text, &pos, sizeof(text), timer_sleep_queue_count());
     append_str(text, &pos, sizeof(text), "\nFutexWaiters:   ");
     append_int(text, &pos, sizeof(text), futex_get_active_waiter_count());
+    append_str(text, &pos, sizeof(text), "\nBcacheHits:     ");
+    append_uint(text, &pos, sizeof(text), (uint32_t)bc_hits);
+    append_str(text, &pos, sizeof(text), "\nBcacheMisses:   ");
+    append_uint(text, &pos, sizeof(text), (uint32_t)bc_misses);
+    append_str(text, &pos, sizeof(text), "\nBcacheEvictions:");
+    append_uint(text, &pos, sizeof(text), (uint32_t)bc_evict);
+    append_str(text, &pos, sizeof(text), "\nBcacheBypass:   ");
+    append_uint(text, &pos, sizeof(text), (uint32_t)bc_bypass);
     append_str(text, &pos, sizeof(text), "\n");
 
     return procfs_read_helper(text, pos, offset, buf, count);

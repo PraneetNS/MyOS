@@ -23,6 +23,7 @@ int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in);
 int bcache_sync(void);
 
 void bcache_get_stats(uint64_t* hits, uint64_t* misses);
+void bcache_get_ext_stats(uint64_t* evictions, uint64_t* bypass_sectors);
 void bcache_reset_stats(void);
 uint32_t bcache_size_kb(void);
 
