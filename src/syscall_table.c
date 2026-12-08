@@ -165,6 +165,10 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { SYS_MPROTECT,     "mprotect",   sc_handle_mem, SC_CLASS_MEM, SC_HOOK_WX_CHECK,                                PROF_RUNTIME },
     { SYS_MSYNC,        "msync",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
     { __NR_madvise,     "madvise",    sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
+    { __NR_mlock,       "mlock",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
+    { __NR_munlock,     "munlock",    sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
+    { __NR_mlockall,    "mlockall",   sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
+    { __NR_munlockall,  "munlockall", sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
     { __NR_membarrier,  "membarrier", sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
     { __NR_futex,       "futex",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
 

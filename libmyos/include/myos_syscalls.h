@@ -115,6 +115,10 @@
 #define __NR_statfs              137
 #define __NR_fstatfs             138
 #define __NR_setpriority         141
+#define __NR_mlock               149
+#define __NR_munlock             150
+#define __NR_mlockall            151
+#define __NR_munlockall          152
 #define __NR_prctl               157
 #define __NR_arch_prctl          158
 #define __NR_setrlimit           160

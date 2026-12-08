@@ -2692,6 +2692,24 @@ void syscall_handler_internal(struct syscall_args* regs) {
             break;
         }
 
+        case __NR_mlock:
+        case __NR_munlock: {
+            uint64_t addr = regs->ebx;
+            uint64_t len = regs->ecx;
+            if (addr >= 0x0000800000000000ULL || (len > 0 && addr + len < addr) || addr + len > 0x0000800000000000ULL) {
+                regs->eax = (uint64_t) -ENOMEM;
+            } else {
+                regs->eax = 0;
+            }
+            break;
+        }
+
+        case __NR_mlockall:
+        case __NR_munlockall: {
+            regs->eax = 0;
+            break;
+        }
+
         case __NR_arch_prctl: {
             int code = (int) regs->ebx;
             uint64_t addr = regs->ecx;
