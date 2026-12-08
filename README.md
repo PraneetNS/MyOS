@@ -9,13 +9,14 @@
 
 ## ⚡ 30-Second Quickstart
 
-### 1. Download Pre-Built Release Artifacts (`v0.9.1`)
-Download `myos.iso`, `disk.img`, and `SHA256SUMS` from the [v0.9.1 Release](https://github.com/PraneetNS/MyOS/releases/tag/v0.9.1) and verify integrity:
+### 1. Download Pre-Built Release Artifacts (`v0.10.0`)
+Download `myos.iso`, `disk.img.gz` (4 GB sparse FAT32 image, ~55 MB compressed), and `SHA256SUMS` from the [v0.10.0 Release](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0), verify integrity, and decompress:
 ```bash
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/myos.iso
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/disk.img
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/SHA256SUMS
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/myos.iso
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/disk.img.gz
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/SHA256SUMS
 sha256sum -c SHA256SUMS
+gunzip -f disk.img.gz
 ```
 
 ### 2. Boot under QEMU (Linux, macOS, WSL)
@@ -25,7 +26,7 @@ qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
     -serial stdio
 ```
-> *Tip*: `-m 256` suffices for base OS daemons, shell utilities, and Sessions 1–25; use `-m 512` for CPython 3.12, Go/Rust workloads, and the Code Interpreter demo.
+> *Tip*: `-m 256` suffices for base OS daemons and Sessions 1–25; use `-m 512` for CPython 3.12 / Go / Rust / OpenSSL / `mpkg`; use `-m 4096` (with `-enable-kvm -cpu host` on Linux/WSL or `-cpu max` under TCG for AVX2) for local `llama.cpp` GGUF models.
 
 ### 3. Local One-Liner to Reproduce CI Locally
 ```bash

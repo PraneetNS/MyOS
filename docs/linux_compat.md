@@ -310,3 +310,10 @@ Evaluated by running the complete upstream BusyBox 1.36.1 testsuite (`bindir=/ru
    - `awk "cmd" | getline` (`popen` shell pipe edge case), `date-works-1` (hardcodes host GNU `/bin/date`), `cpio -p with absolute paths` (absolute root extraction onto FAT16), `pidof (exit with success)` (`/proc/<pid>/exe` resolves to `busybox`), `unzip (subdir only)`, and `xargs argument line too long` (Linux `ARG_MAX` > MyOS 96 KB `EXEC_POOL_SIZE`).
    - *Note*: 9 real MyOS kernel bugs uncovered during this testsuite run (`mkdir("/")`, mount-point `mkdir`, `tmpfs` parent vnode refcount leak, `tmpfs` `readdir` deletion-skip cookie bug, `tmpfs` hard links/`chmod`/rename-loop, `SYS_EXEC` arg/env limits, re-entrant `kmutex_lock`, `g_irq_nesting` across `switch_task`, and context-switch `cli` race) were fixed, raising MyOS from 612 (timeout) to **892/936 PASS** with zero panics.
 
+---
+
+## v0.10.0 Additions (FAT32, AVX2/XSAVE, C++17, `llama.cpp`, OpenSSL 3.4.0)
+- **FAT32 & 64-bit File Offsets**: Unified FAT16 + FAT32 driver (`src/fat16.c`) with BPB32, root-dir cluster chains, `FSInfo`, 4 KB–64 KB clusters, 64-bit `vfs_lseek`/`SYS_LSEEK`, files up to `4 GB - 1`, and streaming DMA bypass in `bcache` (1 GiB sequential read: **706–846 MB/s KVM** with `evict_delta=0`, **419.7 MB/s TCG**). Default disk image is 4 GB sparse FAT32 (~55 MB gzipped for release).
+- **AVX/AVX2 & Syscalls**: Kernel enables `CR4.OSXSAVE`, `XCR0` (`x87|SSE|AVX=0x7`), and 64-byte-aligned `XSAVE`/`XRSTOR` context switching (`src/fpu.c`); added `mlock`/`munlock`/`mlockall`/`munlockall`, `fadvise64`, and read-only `MAP_SHARED` demand paging on FAT files (197/197 syscalls audited, 0 gaps).
+- **Static C++17 & OpenSSL 3.4.0**: Pinned Bootlin `x86-64--musl--stable-2024.05-1` (GCC 13.3.0) builds static C++17 (`std::thread`, `std::mutex`, `iostream`, exceptions, RTTI, `std::filesystem` — verified by `cpptest`), CPU-only `llama.cpp b5092` (SSE2 + AVX2), and static OpenSSL 3.4.0 (`openssl`, `ssltest`, `mpkg`).
+

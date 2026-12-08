@@ -208,5 +208,13 @@ At agent creation (`agentctl` / `SYS_AGENT_CREATE`), humans assign one of 5 narr
   ```
 - **Races Uncovered & Fixed**: Pipe close/free UAF (`src/pipe.c`), `tmpfs` refcount race (`src/tmpfs.c`), COW/demand-page/PMM frame refcount races + `SYS_TEST_HARDENING` validation (`src/pmm.c`, `src/vmm.c`, `src/paging.c`), atomic `PROC_EMBRYO` process slot allocation (`src/process.c`), `futex` bucket/bad-timeout handling (`src/futex.c`), non-reentrant static `agent_create` caps buffer & `fd_get_ref` `ioctl` (`src/syscall.c`), TCP `tcp_send`/`tcp_recv`/`tcp_rx` lost wakeups & ring-count IRQ race (`src/net/tcp.c`), `KILLED` agent resumption guard (`src/agent.c`), and IRQ-safe `serial_printf`/`ksnprintf` (`src/serial.c`).
 
+---
+
+## v0.10.0 Security Additions
+- **`CAP_PKG_INSTALL` (`1 << 17`)**: Kernel-enforced gate on `/var/lib/mpkg` and `/etc/mpkg` writes in `agent_check_access()` (`src/agent.c`), verified by escape-matrix row `pkg_install without cap` and mutant `PKG_INSTALL` in `tools/mutation_check.sh` (24/24 mutants killed).
+- **Ed25519 Signed Packages (`mpkg`) & OpenSSL 3.4.0 CA Bundle**: `mpkg` verifies Ed25519 signatures on both `INDEX.tsv` and every `.tar.gz` archive against `/etc/mpkg/keys/repo.pub` and enforces declarative-only manifests (no install scripts). `ssltest` verifies `/etc/ssl/certs/ca-bundle.crt` (112 root CAs), fail-closed RTC validity, and expired certificate rejection.
+- **Real `max_mem_pages` Enforcement**: `SYS_MMAP`/`SYS_MUNMAP`/`SYS_BRK` enforce `agent_check_mem` returning `-ENOMEM` + `AUDIT_EVENT_BUDGET_EXCEEDED` (verified by `ADV-9` memory bomb and `ADV-10` output flood in the 10-case Code Interpreter demo).
+- **Immutable Releases**: `.github/workflows/release.yml` refuses to overwrite existing `v*` release tags and embeds `SHA256SUMS` directly in release notes.
+
 
 

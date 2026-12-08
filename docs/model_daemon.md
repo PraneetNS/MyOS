@@ -144,3 +144,39 @@ MyOS Phase 3 resolves these challenges through five core layers:
 
 > [!IMPORTANT]
 > **Honest Engineering Reality**: Local on-device LLMs running inside a 32-bit single-core x86 virtual machine under software TCG emulation are strictly demonstration and smoke-test fallbacks. Small 15M parameter models hallucinate JSON schemas and cannot reliably perform tool-calling loops. Real autonomous agent operations in MyOS are designed to be offloaded securely to the Host Bridge or direct HTTPS backend where credentials remain safely isolated outside the guest VM.
+
+---
+
+## 8. v0.10.0 Local `llama.cpp` Backend, GBNF Grammar & Measured Benchmarks
+
+MyOS v0.10.0 adds a real CPU-only static musl **`llama.cpp` (`b5092`)** backend (`"backend": "llama"`, also used automatically by `"local"` when a `.gguf` model is installed in `/var/models/`), with runtime CPUID selection between **AVX2+FMA+F16C** (`llama-myos-avx2`) and baseline **SSE2** (`llama-myos-sse2`).
+
+- **Kernel Support**: `CR4.OSXSAVE` + `XCR0` (`x87|SSE|AVX = 0x7`) + 64-byte-aligned `XSAVE`/`XRSTOR` context switching, read-only `MAP_SHARED` demand paging on FAT32, `fadvise64`, `madvise`, and `mlock`/`munlock`. Note: under QEMU TCG (`--no-kvm`), pass **`-cpu max`** to expose AVX2; under KVM, `-cpu host` passes host AVX2/FMA/F16C through automatically.
+- **Shared Model Memory & RSS Cap**: `modeld` runs a single persistent `llama-myos` worker that `mmap`s GGUF weights once system-wide (not charged per agent). Configurable `max_rss_mb` (`/etc/modeld.conf` or per-request) returns a clean `-ENOMEM` error instead of panicking.
+- **KV-Cache Prefix Reuse & Streaming**: `llama-myos` computes the longest common token prefix with the previous request (`llama_kv_cache_seq_rm`), reusing shared prompt prefixes (`kv_reused=15/17` verified in Session 28) and streaming tokens (`streamed_chunks`).
+- **Curated Model Catalogue (`/etc/models.d/*.conf` + `modelctl`)**:
+  - `smollm2-135m` (`SmolLM2-135M-Instruct-Q4_K_M.gguf`, 101 MB, **Apache-2.0**, SHA-256 `2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d`)
+  - `qwen2.5-0.5b` (`qwen2.5-0.5b-instruct-q4_k_m.gguf`, 469 MB, **Apache-2.0**, SHA-256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`)
+
+### Measured Inference Speed & RAM (Inside MyOS, 1 Thread)
+
+| Model (Q4_K_M GGUF) | Environment | Variant | Prompt (tok/s) | Generation (tok/s) | Measured RSS |
+|:---|:---|:---|---:|---:|---:|
+| **SmolLM2-135M** (101 MB) | QEMU KVM (`-m 1024`) | AVX2 | 8.73 (`llama-myos`) / 125.00 (`llama-cli`) | **75.00** (`llama-myos`) / **95.83** (`llama-cli`) | 172 MB |
+| **SmolLM2-135M** (101 MB) | QEMU KVM (`-m 2048`) | SSE2 | 15.15 (`llama-cli`) | **13.86** (`llama-cli`) | 172 MB |
+| **SmolLM2-135M** (101 MB) | QEMU TCG (`-m 4096 -cpu max`) | AVX2 | 0.27 | **0.25** | 172 MB |
+| **Qwen2.5-0.5B** (469 MB) | QEMU KVM (`-m 4096`) | AVX2 | 1.78 | **12.55** | 483 MB |
+| **Qwen2.5-0.5B** (469 MB) | QEMU KVM (`-m 4096`) | SSE2 | 1.32 | **3.87** | 455 MB |
+| **Qwen2.5-0.5B** (469 MB) | QEMU TCG (`-m 4096 -cpu max`) | AVX2 | 0.07 | **0.08** | 483 MB |
+
+### GBNF Grammar-Constrained Tool Calling & 30-Task Agent Evaluation
+
+- **200 Randomized Skill Schemas × Prompts (SmolLM2-135M inside MyOS)**: **`200/200 (100.0%)`** strictly schema-valid JSON (`tools/eval_llama_tasks.py verify-schemas`, checking required keys, types, enums, and `additionalProperties: false`).
+- **30 Scripted Agent Tool-Calling Tasks (Qwen2.5-0.5B inside MyOS, KVM `-m 4096`)**:
+
+| Mode | JSON Valid | Schema Valid | Tool Name Accuracy | Exact Tool + Path Accuracy |
+|:---|---:|---:|---:|---:|
+| **Without GBNF grammar** | 30/30 (100.0%) | 30/30 (100.0%) | 25/30 (83.3%) | 25/30 (83.3%) |
+| **With GBNF grammar** | 30/30 (100.0%) | 30/30 (100.0%) | 25/30 (83.3%) | 25/30 (83.3%) |
+
+*Honest note*: On `Qwen2.5-0.5B-Instruct` with a clear single-turn JSON prompt, the model already produced valid JSON on 30/30 tasks without grammar; the 5/30 errors in both modes were semantic tool-selection confusions (e.g. `mem.put` vs `fs.write`), which grammar constrains syntactically rather than semantically. On smaller/weaker models (like `SmolLM2-135M`) or randomized multi-type skill schemas, GBNF guarantees 100.0% (200/200) structural & type compliance.
