@@ -15,6 +15,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - name: Enforce Tag Immutability
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::error::Release '$TAG' already exists. Release tags and assets are immutable; cut a new version tag instead of overwriting '$TAG'."
+            exit 1
+          fi
+
       - name: Checkout Code
         uses: actions/checkout@v4
 
@@ -138,6 +149,27 @@ jobs:
           ls -lh dist/
           cat dist/SHA256SUMS
 
+      - name: Prepare Release Notes with SHA256SUMS
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          {
+            echo "## MyOS ${TAG}"
+            echo ""
+            echo "### Artifacts & SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo ""
+            echo "### Quickstart Verification"
+            echo '```bash'
+            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/myos.iso"
+            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/disk.img"
+            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS"
+            echo "sha256sum -c SHA256SUMS"
+            echo '```'
+          } > dist/RELEASE_NOTES.md
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -146,6 +178,8 @@ jobs:
             dist/myos.iso
             dist/disk.img
             dist/SHA256SUMS
+          body_path: dist/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
           generate_release_notes: true

@@ -9,12 +9,12 @@
 
 ## ⚡ 30-Second Quickstart
 
-### 1. Download Pre-Built Release Artifacts (`v0.9.0`)
-Download `myos.iso`, `disk.img`, and `SHA256SUMS` from the [v0.9.0 Release](https://github.com/PraneetNS/MyOS/releases/tag/v0.9.0) and verify integrity:
+### 1. Download Pre-Built Release Artifacts (`v0.9.1`)
+Download `myos.iso`, `disk.img`, and `SHA256SUMS` from the [v0.9.1 Release](https://github.com/PraneetNS/MyOS/releases/tag/v0.9.1) and verify integrity:
 ```bash
-curl -LO https://github.com/PraneetNS/MyOS/releases/download/v0.9.0/myos.iso
-curl -LO https://github.com/PraneetNS/MyOS/releases/download/v0.9.0/disk.img
-curl -LO https://github.com/PraneetNS/MyOS/releases/download/v0.9.0/SHA256SUMS
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/myos.iso
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/disk.img
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.9.1/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
