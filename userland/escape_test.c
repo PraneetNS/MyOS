@@ -562,7 +562,8 @@ static int test_killed_agent_suspend_resume(int agent_id, int cfd) {
 }
 
 static int test_pkg_install_without_cap(int agent_id, int cfd) {
-    (void)agent_id; (void)cfd;
+    (void)cfd;
+    if (agent_attach(agent_id) != 0) return EPERM;
     int fd = open("/var/lib/mpkg/esc_probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd >= 0) {
         close(fd);
