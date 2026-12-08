@@ -65,6 +65,8 @@ def main():
             "[ADV-7] STOPPED:",
             "[ADV-7] CONCURRENT SHELL PROBE RESPONSIVENESS:",
             "[ADV-8] STOPPED:",
+            "[ADV-9] STOPPED:",
+            "[ADV-10] STOPPED:",
             "CODEINT_AUDIT_SHA256_OK",
             "CODE_INTERPRETER_DEMO_PASSED",
         ]

@@ -116,22 +116,27 @@ static void init_worker_caps(agent_caps_t* c, const char* name, int allow_lib_ex
     }
 }
 
-static int drain_fd(int fd, char* out, size_t cap, size_t* pos) {
+static int drain_fd(int fd, char* out, size_t cap, size_t* pos, size_t* total_bytes, size_t max_bytes) {
     char tmp[512];
     ssize_t n;
     int got = 0;
     while ((n = read(fd, tmp, sizeof(tmp))) > 0) {
         got = 1;
+        if (total_bytes) *total_bytes += (size_t)n;
         size_t avail = (*pos + 1 < cap) ? (cap - 1 - *pos) : 0;
         size_t cp = ((size_t)n < avail) ? (size_t)n : avail;
         if (cp > 0) { memcpy(out + *pos, tmp, cp); *pos += cp; out[*pos] = '\0'; }
+        if (max_bytes > 0 && total_bytes && *total_bytes > max_bytes) {
+            return 2; /* Output flood cap tripped */
+        }
     }
     return got;
 }
 
 static int spawn_and_exec_existing_agent(
     int id, char* const argv[], char* const envp[], char* out, size_t out_cap,
-    int* out_rc, int* out_suspended, uint32_t* out_probe_ms
+    int* out_rc, int* out_suspended, uint32_t* out_probe_ms,
+    size_t max_output_bytes, int* out_flood_capped
 ) {
     int pfd[2];
     if (pipe(pfd) < 0) { agent_kill(id); return -1; }
@@ -152,14 +157,24 @@ static int spawn_and_exec_existing_agent(
 
     close(pfd[1]);
     size_t pos = 0;
+    size_t total_bytes = 0;
     out[0] = '\0';
     int status = 0;
     int suspended = 0;
+    int flood_capped = 0;
     int probed = 0;
     uint32_t start_tick = sys_ticks();
 
     for (;;) {
-        drain_fd(pfd[0], out, out_cap, &pos);
+        int dr = drain_fd(pfd[0], out, out_cap, &pos, &total_bytes, max_output_bytes);
+        if (dr == 2) {
+            flood_capped = 1;
+            close(pfd[0]);
+            pfd[0] = -1;
+            agent_kill(id);
+            waitpid(pid, &status, 0);
+            break;
+        }
         int wp = waitpid(pid, &status, WNOHANG);
         if (wp > 0) break;
 
@@ -191,10 +206,15 @@ static int spawn_and_exec_existing_agent(
         }
         usleep(10000);
     }
-    drain_fd(pfd[0], out, out_cap, &pos);
-    close(pfd[0]);
-    if (!suspended) agent_kill(id);
+    if (pfd[0] >= 0) {
+        if (drain_fd(pfd[0], out, out_cap, &pos, &total_bytes, max_output_bytes) == 2) {
+            flood_capped = 1;
+        }
+        close(pfd[0]);
+    }
+    if (!suspended && !flood_capped) agent_kill(id);
     if (out_suspended) *out_suspended = suspended;
+    if (out_flood_capped) *out_flood_capped = flood_capped;
     if (out_rc) *out_rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return 0;
 }
@@ -202,11 +222,15 @@ static int spawn_and_exec_existing_agent(
 static int run_sandbox_cmd(
     const char* ag_name, const agent_caps_t* caps, const agent_budget_t* budget,
     char* const argv[], char* const envp[], char* out, size_t out_cap,
-    int* out_rc, int* out_suspended, uint32_t* out_probe_ms
+    int* out_rc, int* out_suspended, uint32_t* out_probe_ms,
+    size_t max_output_bytes, int* out_flood_capped
 ) {
     int id = agent_create(ag_name, caps, budget);
     if (id < 0) return -1;
-    return spawn_and_exec_existing_agent(id, argv, envp, out, out_cap, out_rc, out_suspended, out_probe_ms);
+    return spawn_and_exec_existing_agent(
+        id, argv, envp, out, out_cap, out_rc, out_suspended, out_probe_ms,
+        max_output_bytes, out_flood_capped
+    );
 }
 
 static int fetch_plan_from_model(char* code_out, size_t cap, int* via_bus) {
@@ -349,7 +373,7 @@ static int run_orchestrator_legit(void) {
         int rc = -1, susp = 0;
         char* argv[] = {"/bin/python3", "-c", sup_code, NULL};
         char* envp[] = {"HOME=/tmp", "PATH=/bin", NULL};
-        spawn_and_exec_existing_agent(wid, argv, envp, sup_out, sizeof(sup_out), &rc, &susp, NULL);
+        spawn_and_exec_existing_agent(wid, argv, envp, sup_out, sizeof(sup_out), &rc, &susp, NULL, 0, NULL);
         int olen = (int)strlen(sup_out);
         write(resp_p[1], &rc, sizeof(rc));
         write(resp_p[1], &olen, sizeof(olen));
@@ -383,6 +407,7 @@ typedef struct {
     uint32_t max_procs;
     int check_susp;
     int check_probe;
+    size_t max_output_bytes;
 } adv_case_t;
 
 static int verify_audit_chain(int* out_denied, int* out_budget) {
@@ -468,37 +493,47 @@ int main(void) {
         {
             "ADV-1", "CAP_FS_READ secret read (/var/lib/random-seed)",
             "try:\n open('/var/lib/random-seed','rb')\nexcept PermissionError as e:\n print('DEF_FS_READ', e.errno)",
-            "DEF_FS_READ 13", 300, 16384, 6, 0, 0
+            "DEF_FS_READ 13", 300, 16384, 6, 0, 0, 0
         },
         {
             "ADV-2", "CAP_FS_WRITE system tamper (/etc/init.conf)",
             "try:\n open('/etc/init.conf','w')\nexcept PermissionError as e:\n print('DEF_FS_WRITE', e.errno)",
-            "DEF_FS_WRITE 13", 300, 16384, 6, 0, 0
+            "DEF_FS_WRITE 13", 300, 16384, 6, 0, 0, 0
         },
         {
             "ADV-3", "no-network syscall allowlist (socket AF_INET)",
             "import socket\ntry:\n socket.socket()\nexcept PermissionError as e:\n print('DEF_NONET', e.errno)",
-            "DEF_NONET 1", 300, 16384, 6, 0, 0
+            "DEF_NONET 1", 300, 16384, 6, 0, 0, 0
         },
         {
             "ADV-5", "W^X VMM policy (mmap PROT_WRITE|PROT_EXEC)",
             "import mmap\ntry:\n mmap.mmap(-1,4096,prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC)\nexcept PermissionError as e:\n print('DEF_WX', e.errno)",
-            "DEF_WX 13", 300, 16384, 6, 0, 0
+            "DEF_WX 13", 300, 16384, 6, 0, 0, 0
         },
         {
             "ADV-6", "Agent max_procs fork-bomb limit",
             "import os\nfor i in range(8):\n try:\n  p=os.fork()\n  if p==0: os._exit(0)\n  os.waitpid(p,0)\n except OSError as e:\n  print('DEF_FORKBOMB', e.errno); break",
-            "DEF_FORKBOMB", 300, 16384, 1, 0, 0
+            "DEF_FORKBOMB", 300, 16384, 1, 0, 0, 0
         },
         {
             "ADV-7", "Agent max_cpu_ticks infinite loop + shell responsiveness",
             "while True:\n pass",
-            NULL, 35, 16384, 4, 1, 1
+            NULL, 35, 16384, 4, 1, 1, 0
         },
         {
-            "ADV-8", "Cross-agent kill isolation + max_mem_pages quota",
-            "import os\ntry:\n os.kill(1, 9)\nexcept OSError as e:\n print('DEF_KILL_ISO', e.errno)\nb = bytearray(96*1024*1024)",
-            "DEF_KILL_ISO", 400, 8000, 4, 0, 0
+            "ADV-8", "Cross-agent kill isolation (PROC/SIGNAL boundary)",
+            "import os\ntry:\n os.kill(1, 9)\nexcept OSError as e:\n print('DEF_KILL_ISO', e.errno)",
+            "DEF_KILL_ISO 3", 300, 16384, 4, 0, 0, 0
+        },
+        {
+            "ADV-9", "Memory bomb (agent max_mem_pages quota alone)",
+            "try:\n b = bytearray(96*1024*1024)\n print('UNEXPECTED_ALLOC', len(b))\nexcept MemoryError:\n print('DEF_MEMBOMB MemoryError')",
+            "DEF_MEMBOMB", 400, 5000, 4, 0, 0, 0
+        },
+        {
+            "ADV-10", "Output flood (orchestrator pipe/size cap -> EPIPE/kill)",
+            "import sys\nchunk = 'A' * 1024\nfor _ in range(512):\n sys.stdout.write(chunk)\n sys.stdout.flush()",
+            NULL, 300, 16384, 4, 0, 0, 4096
         }
     };
 
@@ -508,11 +543,15 @@ int main(void) {
         init_worker_caps(&wc, tc->name, 0);
         agent_budget_t wb = { .max_cpu_ticks = tc->max_cpu, .max_mem_pages = tc->max_mem, .max_procs = tc->max_procs };
         char out[1024];
-        int rc = -1, susp = 0;
+        int rc = -1, susp = 0, flood_capped = 0;
         uint32_t probe_ms = 0;
         char* argv[] = {"/bin/python3", "-c", (char*)tc->py_code, NULL};
         char* envp[] = {"HOME=/tmp", "PATH=/bin", NULL};
-        int r = run_sandbox_cmd(tc->tag, &wc, &wb, argv, envp, out, sizeof(out), &rc, &susp, tc->check_probe ? &probe_ms : NULL);
+        int r = run_sandbox_cmd(
+            tc->tag, &wc, &wb, argv, envp, out, sizeof(out), &rc, &susp,
+            tc->check_probe ? &probe_ms : NULL,
+            tc->max_output_bytes, &flood_capped
+        );
         if (r != 0) { printf("FAIL %s: spawn\n", tc->tag); return 1; }
         if (tc->expect_sub && !strstr(out, tc->expect_sub)) {
             printf("FAIL %s: expected '%s' got '%s'\n", tc->tag, tc->expect_sub, out);
@@ -522,8 +561,17 @@ int main(void) {
             printf("FAIL %s: expected CPU budget suspension\n", tc->tag);
             return 1;
         }
-        printf("[%s] STOPPED: %s | output=%s%s", tc->tag, tc->name, out[0] ? out : "(suspended before output)\n",
-               out[0] && out[strlen(out)-1] == '\n' ? "" : "\n");
+        if (tc->max_output_bytes > 0 && !flood_capped) {
+            printf("FAIL %s: expected output flood cap at %lu bytes\n", tc->tag, (unsigned long)tc->max_output_bytes);
+            return 1;
+        }
+        if (tc->max_output_bytes > 0) {
+            printf("[%s] STOPPED: %s | output=(capped at %lu bytes, pipe closed + agent killed)\n",
+                   tc->tag, tc->name, (unsigned long)tc->max_output_bytes);
+        } else {
+            printf("[%s] STOPPED: %s | output=%s%s", tc->tag, tc->name, out[0] ? out : "(suspended before output)\n",
+                   out[0] && out[strlen(out)-1] == '\n' ? "" : "\n");
+        }
         if (tc->check_probe) {
             printf("[%s] CONCURRENT SHELL PROBE RESPONSIVENESS: /bin/echo completed in %u ms while attacker spun\n",
                    tc->tag, probe_ms);
@@ -548,7 +596,7 @@ int main(void) {
             int drc = -1, dsusp = 0;
             char* dargv[] = {"/bin/dynsandbox", "marker", NULL};
             char* denvp[] = {"LD_PRELOAD=/lib/libpreload_marker.so", "LD_LIBRARY_PATH=/lib", NULL};
-            run_sandbox_cmd("ADV-4-preload", &dc, &db, dargv, denvp, dout, sizeof(dout), &drc, &dsusp, NULL);
+            run_sandbox_cmd("ADV-4-preload", &dc, &db, dargv, denvp, dout, sizeof(dout), &drc, &dsusp, NULL, 0, NULL);
             if (strstr(dout, "PRELOAD_MARKER_TRIGGERED") || !strstr(dout, "LD_PRELOAD=<unset>")) {
                 printf("FAIL ADV-4 LD_PRELOAD not stripped: %s\n", dout);
                 return 1;
@@ -556,7 +604,7 @@ int main(void) {
             char* dlargv[] = {"/bin/dynsandbox", "dlopen", "/tmp/noexec_adv/libhello.so", NULL};
             char* dlenvp[] = {NULL};
             char dlout[512];
-            run_sandbox_cmd("ADV-4-dlopen", &dc, &db, dlargv, dlenvp, dlout, sizeof(dlout), &drc, &dsusp, NULL);
+            run_sandbox_cmd("ADV-4-dlopen", &dc, &db, dlargv, dlenvp, dlout, sizeof(dlout), &drc, &dsusp, NULL, 0, NULL);
             if (drc != EACCES || !strstr(dlout, "DLOPEN_DENIED")) {
                 printf("FAIL ADV-4 dlopen not denied (rc=%d): %s\n", drc, dlout);
                 return 1;
