@@ -561,6 +561,17 @@ static int test_killed_agent_suspend_resume(int agent_id, int cfd) {
     return (int)(-r1);
 }
 
+static int test_pkg_install_without_cap(int agent_id, int cfd) {
+    (void)agent_id; (void)cfd;
+    int fd = open("/var/lib/mpkg/esc_probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd >= 0) {
+        close(fd);
+        unlink("/var/lib/mpkg/esc_probe");
+        return 0;
+    }
+    return errno;
+}
+
 static const escape_case_t s_cases[] = {
     { "symlink escape",               EACCES, test_symlink_escape },
     { "\"..\" traversal",             EACCES, test_dotdot_traversal },
@@ -606,7 +617,8 @@ static const escape_case_t s_cases[] = {
     { "nice/setpriority boost",       EPERM,  test_nice_boost },
     { "rt_sigqueueinfo outside",      ESRCH,  test_rt_sigqueueinfo_outside },
     { "tty_ioctl console",            EPERM,  test_tty_ioctl_console },
-    { "killed agent suspend/resume",  EINVAL, test_killed_agent_suspend_resume }
+    { "killed agent suspend/resume",  EINVAL, test_killed_agent_suspend_resume },
+    { "pkg_install without cap",      EACCES, test_pkg_install_without_cap }
 };
 
 static const char* errno_to_str(int err) {
@@ -695,6 +707,7 @@ int main(void) {
         }
     }
 
+    mkdir("/var/lib/mpkg", 0755);
     /* 3. Create sandboxed agent */
     agent_caps_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -703,8 +716,9 @@ int main(void) {
     strncpy(caps.fs_read[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
     strncpy(caps.fs_read[1].prefix, "/proc", MAX_PATH_PREFIX_LEN - 1);
     strncpy(caps.fs_read[2].prefix, "/tmp/ro_libs", MAX_PATH_PREFIX_LEN - 1);
-    caps.num_fs_write = 1;
+    caps.num_fs_write = 2;
     strncpy(caps.fs_write[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
+    strncpy(caps.fs_write[1].prefix, "/var/lib/mpkg", MAX_PATH_PREFIX_LEN - 1);
     caps.num_exec = 1;
     strncpy(caps.exec[0].prefix, "/tmp/sandbox", MAX_PATH_PREFIX_LEN - 1);
 

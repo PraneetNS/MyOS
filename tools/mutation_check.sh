@@ -36,6 +36,7 @@ MUTATIONS=(
     "RT_SIGQUEUEINFO:rt_sigqueueinfo sandbox vis:rt_sigqueueinfo outside"
     "TTY_IOCTL:tty_ioctl console mutation gate:tty_ioctl console"
     "AGENT_KILLED_SUSPEND:killed agent suspend/resume:killed agent suspend/resume"
+    "PKG_INSTALL:CAP_PKG_INSTALL gate:pkg_install without cap"
 )
 
 SUMMARY_TABLE=""

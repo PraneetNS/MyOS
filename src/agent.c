@@ -782,6 +782,13 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
                 }
             }
         } else if (cap_bit == CAP_FS_WRITE) {
+#ifndef MYOS_MUTATE_PKG_INSTALL
+            if ((path_matches_prefix(canon, "/var/lib/mpkg") || path_matches_prefix(canon, "/etc/mpkg")) &&
+                !(ag->caps.mask & CAP_PKG_INSTALL)) {
+                agent_audit_log(ag->id, AUDIT_EVENT_DENIED, "pkg_install: missing CAP_PKG_INSTALL");
+                return -EACCES;
+            }
+#endif
             for (uint32_t i = 0; i < ag->caps.num_fs_write && i < MAX_PATH_RULES; i++) {
                 if (path_matches_prefix(canon, ag->caps.fs_write[i].prefix)) {
                     ok = 1; break;

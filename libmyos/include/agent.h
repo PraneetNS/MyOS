@@ -31,6 +31,7 @@ extern "C" {
 #define CAP_MEM_WRITE       (1 << 14)
 #define CAP_NET_RAW_INET    (1 << 15)
 #define CAP_NET_HTTP        (1 << 16)
+#define CAP_PKG_INSTALL     (1 << 17)
 
 /* Model backend capability flags */
 #define MODEL_BACKEND_LOCAL  (1 << 0)

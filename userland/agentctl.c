@@ -39,6 +39,7 @@ static void print_usage(const char* prog) {
     printf("    --connect <prefix>       Allow socket connect to path prefix\n");
     printf("    --window                 Allow window management capability\n");
     printf("    --spawn                  Allow spawning/delegating child agents\n");
+    printf("    --pkg-install            Allow mpkg package installation (/var/lib/mpkg, /etc/mpkg)\n");
     printf("    --net-proxy              Allow network proxy capability\n");
     printf("    --net-raw                Allow raw/AF_INET socket capability\n");
     printf("    --bus-call <prefix>      Allow calling intent bus skills with prefix\n");
@@ -114,6 +115,8 @@ static int cmd_create(int argc, char** argv) {
             caps.mask |= CAP_WINDOW;
         } else if (strcmp(argv[i], "--spawn") == 0) {
             caps.mask |= CAP_SPAWN;
+        } else if (strcmp(argv[i], "--pkg-install") == 0) {
+            caps.mask |= CAP_PKG_INSTALL;
         } else if (strcmp(argv[i], "--net-proxy") == 0) {
             caps.mask |= CAP_NET_PROXY;
         } else if (strcmp(argv[i], "--net-raw") == 0) {
