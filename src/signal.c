@@ -6,9 +6,69 @@
 #include "uaccess.h"
 #include "timer.h"
 #include "fpu.h"
+#include <string.h>
+
+#define UC_FP_XSTATE 1u
+#define FP_XSTATE_MAGIC1 0x46505853u
+#define FP_XSTATE_MAGIC2 0x46505845u
+#define FP_LEGACY_SIZE 512
+#define FP_SW_RESERVED_OFFSET 464
+#define AMD64_RED_ZONE_SIZE 128
+
+struct signal_xstate_info {
+    uint32_t magic;
+    uint32_t extended_size;
+    uint64_t features;
+    uint32_t state_size;
+    uint32_t reserved[7];
+};
+
+static size_t signal_fp_size(void) {
+    return fpu_state_size() + (fpu_has_xsave() ? sizeof(uint32_t) : 0);
+}
+
+static int signal_save_fp(process_t* p, void* user_state) {
+    uint8_t state[FPU_STATE_CAPACITY + sizeof(uint32_t)];
+    size_t size = fpu_state_size();
+    fpu_save(p);
+    memcpy(state, fpu_get_state_ptr(p), size);
+    if (fpu_has_xsave()) {
+        struct signal_xstate_info info = {
+            .magic = FP_XSTATE_MAGIC1,
+            .extended_size = size + sizeof(uint32_t),
+            .features = fpu_xfeatures(),
+            .state_size = size,
+        };
+        uint32_t end_magic = FP_XSTATE_MAGIC2;
+        memcpy(state + FP_SW_RESERVED_OFFSET, &info, sizeof(info));
+        memcpy(state + size, &end_magic, sizeof(end_magic));
+    }
+    return copy_to_user(user_state, state, signal_fp_size());
+}
+
+static int signal_restore_fp(process_t* p, const struct linux_ucontext* context) {
+    uint64_t user_state = context->uc_mcontext.fpregs;
+    if (!user_state) return 0;
+    uint8_t state[FPU_STATE_CAPACITY + sizeof(uint32_t)];
+    size_t size = FP_LEGACY_SIZE;
+    if (context->uc_flags & UC_FP_XSTATE) {
+        if (!fpu_has_xsave() || user_state % FPU_STATE_ALIGNMENT) return -EFAULT;
+        size = fpu_state_size();
+        if (copy_from_user(state, (const void*)user_state, signal_fp_size()) != 0) return -EFAULT;
+        struct signal_xstate_info info;
+        uint32_t end_magic;
+        memcpy(&info, state + FP_SW_RESERVED_OFFSET, sizeof(info));
+        memcpy(&end_magic, state + size, sizeof(end_magic));
+        if (info.magic != FP_XSTATE_MAGIC1 || info.extended_size != signal_fp_size() ||
+            info.state_size != size || info.features != fpu_xfeatures() ||
+            end_magic != FP_XSTATE_MAGIC2) return -EFAULT;
+    } else if (copy_from_user(state, (const void*)user_state, size) != 0) {
+        return -EFAULT;
+    }
+    return fpu_set_signal_state(p, state, size) == 0 ? 0 : -EFAULT;
+}
 #include "agent.h"
 #include "epoll.h"
-#include <string.h>
 
 typedef enum {
     ACT_TERM,
@@ -230,7 +290,7 @@ void signal_handle_pending(struct registers* regs) {
                   sig, me->pid, sa->sa_handler);
 
     /* Align SysV stack frame: (sp + 8) is 16-byte aligned at handler entry */
-    uint64_t sp = regs->rsp;
+    uint64_t sp = regs->rsp - AMD64_RED_ZONE_SIZE;
     if ((sa->sa_flags & SA_ONSTACK) && me->sigaltstack.ss_sp && !(me->sigaltstack.ss_flags & SS_DISABLE)) {
         uint64_t ss_start = (uint64_t) me->sigaltstack.ss_sp;
         uint64_t ss_end = ss_start + me->sigaltstack.ss_size;
@@ -241,11 +301,10 @@ void signal_handle_pending(struct registers* regs) {
     if (!(sa->sa_flags & SA_ONSTACK) && sp >= 0x00007fffffffffffULL) {
         sp &= ~15ULL;
     }
-    uint64_t info_base = (sp - (sizeof(struct sigframe) - sizeof(uint64_t))) & ~15ULL;
+    uint64_t fp_base = (sp - signal_fp_size()) & ~(uint64_t)(FPU_STATE_ALIGNMENT - 1);
+    uint64_t info_base = (fp_base - (sizeof(struct sigframe) - sizeof(uint64_t))) & ~15ULL;
     sp = info_base - sizeof(uint64_t);
 
-    static struct sigframe frame __attribute__((aligned(16)));
-    /* Zero per-frame using stack local safely sized (~1000B) */
     struct sigframe kframe;
     memset(&kframe, 0, sizeof(kframe));
 
@@ -260,7 +319,7 @@ void signal_handle_pending(struct registers* regs) {
     kframe.info.si_code = (sig == SIGSEGV || sig == SIGBUS) ? 1 /* SEGV_MAPERR */ : 0;
     kframe.info.si_addr = (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL) ? me->fault_addr : 0;
 
-    kframe.uc.uc_flags = 0;
+    kframe.uc.uc_flags = fpu_has_xsave() ? UC_FP_XSTATE : 0;
     kframe.uc.uc_link = 0;
     kframe.uc.uc_stack = me->sigaltstack;
     kframe.uc.uc_sigmask = old_mask;
@@ -288,10 +347,7 @@ void signal_handle_pending(struct registers* regs) {
     kframe.uc.uc_mcontext.gregs[LREG_TRAPNO]  = regs->int_no;
     kframe.uc.uc_mcontext.gregs[LREG_OLDMASK] = old_mask;
     kframe.uc.uc_mcontext.gregs[LREG_CR2]     = me->fault_addr;
-    kframe.uc.uc_mcontext.fpregs = sp + (uint64_t) offsetof(struct sigframe, fpu_state);
-
-    fpu_save(me);
-    memcpy(kframe.fpu_state, fpu_get_state_ptr(me), 512);
+    kframe.uc.uc_mcontext.fpregs = fp_base;
 
     /* Trampoline: mov $15, %rax (__NR_rt_sigreturn); syscall; int $0x80 */
     kframe.trampoline[0] = 0x48;
@@ -314,12 +370,12 @@ void signal_handle_pending(struct registers* regs) {
         kframe.ret_addr = sp + (uint64_t) offsetof(struct sigframe, trampoline);
     }
 
-    if (copy_to_user((void*)sp, &kframe, sizeof(struct sigframe)) != 0) {
+    if (signal_save_fp(me, (void*)fp_base) != 0 ||
+        copy_to_user((void*)sp, &kframe, sizeof(kframe)) != 0) {
         serial_printf("[signal] PID %d stack fault building signal frame\n", me->pid);
         scheduler_exit_current(139);
         return;
     }
-    (void) frame;
 
     regs->rsp = sp;
     regs->rip = (uint64_t) sa->sa_handler;
@@ -404,6 +460,7 @@ int sys_sigreturn(struct registers* regs) {
     if (new_rip >= 0x0000800000000000ULL || new_rsp >= 0x0000800000000000ULL) {
         return -EFAULT;
     }
+    if (signal_restore_fp(me, &uc) != 0) return -EFAULT;
 
     regs->r8  = uc.uc_mcontext.gregs[LREG_R8];
     regs->r9  = uc.uc_mcontext.gregs[LREG_R9];
@@ -425,13 +482,6 @@ int sys_sigreturn(struct registers* regs) {
     regs->rflags = (uc.uc_mcontext.gregs[LREG_EFL] & 0x003F0CD5ULL) | 0x202ULL;
 
     me->sig_blocked = uc.uc_sigmask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
-
-    if (uc.uc_mcontext.fpregs && uc.uc_mcontext.fpregs < 0x0000800000000000ULL) {
-        uint8_t* p_fpu = fpu_get_state_ptr(me);
-        if (p_fpu && copy_from_user(p_fpu, (const void*)uc.uc_mcontext.fpregs, 512) == 0) {
-            fpu_restore(me);
-        }
-    }
 
     serial_printf("[signal] PID %d sigreturn restored rip=0x%016lx rsp=0x%016lx\n",
                   me->pid, regs->rip, regs->rsp);

@@ -8,6 +8,8 @@
 
 #define MAX_PROCESSES 128
 #define PROC_KERNEL_STACK_SIZE 65536
+#define FPU_STATE_CAPACITY 832
+#define FPU_STATE_ALIGNMENT 64
 #define MAX_FDS 128              /* 128 fds per process; 0=stdin, 1=stdout, 2=stderr reserved */
 
 /* Canonical 64-bit Address Layout:
@@ -181,7 +183,7 @@ typedef struct process {
     int nice;                   /* Scheduling nice value (-20 to 19) */
 
     /* FPU / SSE state area (512 bytes + 64 bytes alignment pad) */
-    uint8_t fpu_buffer[832 + 64];
+    uint8_t fpu_buffer[FPU_STATE_CAPACITY + FPU_STATE_ALIGNMENT - 1];
 
 #define MAX_POLL_CHANNELS 128
     void* poll_channels[MAX_POLL_CHANNELS];

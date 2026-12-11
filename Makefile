@@ -12,7 +12,7 @@ endif
 MYOS_COMPILER_NAME ?= $(notdir $(CC))
 
 CFLAGS  = -m64 -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
-          -mno-sse -mno-mmx -fno-pie -fno-pic -fno-stack-protector \
+          -mno-sse -mno-mmx -mno-avx -fno-pie -fno-pic -fno-stack-protector \
           -fno-strict-aliasing -O2 -Wall -Wextra -nostdlib -MMD -MP \
           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DMYOS_TESTING=1 \
           -DMYOS_COMPILER_NAME='"$(MYOS_COMPILER_NAME)"' -Iinclude -Isrc -Isrc/net $(EXTRA_CFLAGS)

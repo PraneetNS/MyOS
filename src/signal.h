@@ -120,7 +120,6 @@ struct sigframe {
     uint64_t              ret_addr;
     struct linux_siginfo  info;
     struct linux_ucontext uc;
-    uint8_t               fpu_state[512];
     uint8_t               trampoline[16];
 };
 

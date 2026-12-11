@@ -6,7 +6,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR"
 
 cleanup() {
-    touch src/pipe.c src/paging.c src/fat16.c src/agent.c src/futex.c
+    touch src/pipe.c src/paging.c src/fat16.c src/agent.c src/futex.c src/fpu.c
     make -j"$(nproc)" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -24,22 +24,32 @@ CANARIES=(
     "MYOS_CANARY_FAT16_RENAME_NOFLUSH:fat16_rename skips disk flush:1_4"
     "MYOS_CANARY_CAP_ALLOW:agent_check_access returns allow:16"
     "MYOS_CANARY_FUTEX_LOST:futex_wake drops pending wakeups:24"
+    "MYOS_CANARY_XSAVE_SKIP_YMM:XSAVE omits YMM upper halves:xsave"
 )
 
 ALL_CAUGHT=1
 
 for entry in "${CANARIES[@]}"; do
     IFS=":" read -r flag desc sess <<< "$entry"
-    touch src/pipe.c src/paging.c src/fat16.c src/agent.c src/futex.c
+    touch src/pipe.c src/paging.c src/fat16.c src/agent.c src/futex.c src/fpu.c
     make EXTRA_CFLAGS="-D${flag}=1" -j"$(nproc)" > /dev/null 2>&1
 
     LOG_FILE=$(mktemp)
     set +e
-    MYOS_SKIP_DISK_BUILD=1 MYOS_SESSIONS="$sess" bash tools/test_boot.sh > "$LOG_FILE" 2>&1
+    if [[ "$sess" == xsave ]]; then
+        bash tools/test_xsave.sh > "$LOG_FILE" 2>&1
+    else
+        MYOS_SKIP_DISK_BUILD=1 MYOS_SESSIONS="$sess" bash tools/test_boot.sh > "$LOG_FILE" 2>&1
+    fi
     RC=$?
     set -e
 
-    if [ "$RC" -ne 0 ]; then
+    if [[ "$sess" == xsave ]] && ! grep -q 'XSAVE_FAIL thread AVX2 register checksum' "$LOG_FILE"; then
+        STATUS="FAIL"
+        OBS="WRONG RESULT"
+        ALL_CAUGHT=0
+        cat "$LOG_FILE"
+    elif [ "$RC" -ne 0 ]; then
         STATUS="PASS"
         OBS="RED (rc=$RC)"
     else

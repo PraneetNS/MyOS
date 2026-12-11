@@ -955,6 +955,7 @@ run_session_28() {
     local T0=$(date +%s)
     local DISK=$(mk_disk "s28")
     MYOS_DISK="$DISK" bash tools/test_session28.sh || return 1
+    MYOS_DISK="$DISK" bash tools/test_xsave.sh || return 1
     record_pass "28" "C++ Toolchain, llama.cpp (AVX2/SSE2), modeld, modelctl & GBNF Grammar" "$(( $(date +%s) - T0 ))"
 }
 
