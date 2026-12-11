@@ -183,7 +183,9 @@ MyOS v0.10.0 adds a real CPU-only static musl **`llama.cpp` (`b5092`)** backend 
 
 The exact-call failures in the scripted set include confusion between `mem.put` and `fs.write`. Treat Qwen2.5-0.5B as suitable for scripted demonstrations with review. This run gives insufficient evidence for unattended agent work. [Raw prompts and outputs, GBNF off](evals/qwen-0.5b-30-grammar-off.jsonl) · [Raw prompts and outputs, GBNF on](evals/qwen-0.5b-30-grammar-on.jsonl)
 
-The fixed 100-task evaluation covers nested arguments, enum selection, optional fields, ordered call sequences, and adversarial phrasing. The held-out set uses templated tasks and scores generated plans. It executes no tools. Run either set with `bash tools/run_llama_eval.sh MODEL_NAME GGUF_FILE 30|100 OUTPUT_DIR`, substituting the task count. The runner keeps the generated cases, original guest output, scored records, and serial transcript.
+The fixed 100-task evaluation covers nested arguments, enum selection, optional fields, ordered call sequences, and adversarial phrasing. The held-out set uses templated tasks and scores generated plans. It executes no tools. Both modes use identical prompts. The constrained worker stops at the end of the first complete JSON object. Unconstrained generation stops at the model's end token or token limit, and scoring checks the entire response.
+
+Run either set with `bash tools/run_llama_eval.sh MODEL_NAME GGUF_FILE TASK_COUNT OUTPUT_DIR [off|on|both]`, using a task count of 30 or 100. Each mode saves its generated cases, original guest output, scored records, and serial transcript before the runner starts another mode. If the runner fails, it reports the temporary disk path so the guest output can be recovered.
 
 | Held-out model (Q4_K_M) | Mode | Valid JSON | Exact tool and arguments | Generation tok/s | Estimated RAM |
 |:---|:---|---:|---:|---:|---:|
