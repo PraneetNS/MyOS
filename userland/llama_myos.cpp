@@ -137,6 +137,7 @@ struct LlamaEngine {
 
     struct GenResult {
         bool ok = false;
+        bool grammar_applied = false;
         std::string error;
         std::string text;
         int in_tokens = 0;
@@ -233,6 +234,7 @@ struct LlamaEngine {
                 return res;
             }
             llama_sampler_chain_add(smpl, grm);
+            res.grammar_applied = true;
         }
         if (temp <= 0.0f) {
             llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -400,7 +402,13 @@ int main(int argc, char** argv) {
                         parsed = false;
                     }
                 }
-                json ev = {{"case", total}, {"ok", parsed}, {"text", r.text}, {"out_tokens", r.out_tokens}};
+                json ev = {
+                    {"case", total}, {"ok", parsed}, {"prompt", prompt}, {"text", r.text},
+                    {"generation_ok", r.ok}, {"generation_error", r.error},
+                    {"grammar_applied", r.grammar_applied}, {"out_tokens", r.out_tokens},
+                    {"gen_ms", r.gen_ms}, {"tok_per_sec", r.tok_per_sec},
+                    {"estimated_rss_mb", r.rss_mb}, {"variant", LLAMA_VARIANT_NAME}
+                };
                 std::cout << ev.dump() << "\n" << std::flush;
             } catch (const std::exception& e) {
                 json ev = {{"case", total}, {"ok", false}, {"error", e.what()}};

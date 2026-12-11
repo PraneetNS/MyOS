@@ -5,6 +5,7 @@ Generator & strict validator for:
   2. 30 scripted agent tool-calling tasks (honest eval: without grammar vs with grammar)
 """
 import argparse
+from collections import Counter
 import json
 import random
 import sys
@@ -180,6 +181,97 @@ def gen_30_agent_tasks(with_grammar: bool):
     return cases, tool_schema
 
 
+def load_jsonl(path):
+    with open(path, encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+def strict_json(text):
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid JSON constant {value}")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def score_agent_tasks(cases, outputs, expected_count, evidence):
+    with open(outputs, encoding="utf-8") as stream:
+        records = [json.loads(line) for line in stream if line.startswith('{"case":')]
+    expected_ids = list(range(1, expected_count + 1))
+    if [case["id"] for case in cases] != expected_ids or [
+        record["case"] for record in records
+    ] != expected_ids:
+        raise ValueError(f"expected cases and results numbered 1 through {expected_count}")
+    modes = {"json_schema" in case for case in cases}
+    if len(modes) != 1:
+        raise ValueError("all rows must use the same grammar mode")
+    grammar = modes.pop()
+    variants = {record.get("variant") for record in records}
+    if len(variants) != 1 or variants == {None}:
+        raise ValueError("expected a single identified runner variant")
+    variant = variants.pop()
+    _, old_schema = gen_30_agent_tasks(True)
+    counts = Counter()
+    totals = Counter()
+    measured = []
+    for case, record in zip(cases, records):
+        if record.get("generation_ok") is not True:
+            raise ValueError(f"case {case['id']} failed to generate: {record}")
+        if record.get("grammar_applied") is not grammar or record.get("prompt") != case["prompt"]:
+            raise ValueError(f"case {case['id']} has mismatched prompt or sampler evidence")
+        category = case.get("category", "scripted")
+        totals[category] += 1
+        exact = False
+        valid = False
+        schema_ok = False
+        tool_ok = False
+        try:
+            parsed = strict_json(record["text"])
+        except ValueError:
+            pass
+        else:
+            valid = True
+            if expected_count == 30:
+                expected = {"tool": case["expected_tool"], "path": case["expected_path"]}
+                schema_ok, _ = validate_against_schema(parsed, old_schema)
+                tool_ok = isinstance(parsed, dict) and parsed.get("tool") == expected["tool"]
+            else:
+                expected = case["expected"]
+            exact = json.dumps(parsed, sort_keys=True) == json.dumps(expected, sort_keys=True)
+        counts[("valid", category)] += valid
+        counts[("exact", category)] += exact
+        counts["schema"] += schema_ok
+        counts["tool"] += tool_ok
+        measured.append({**record, "task": case, "json_valid": valid, "exact": exact})
+    with open(evidence, "w", encoding="utf-8") as stream:
+        for record in measured:
+            stream.write(json.dumps(record) + "\n")
+    elapsed = sum(record["gen_ms"] for record in records)
+    tokens = sum(record["out_tokens"] for record in records)
+    rate = tokens * 1000 / elapsed if elapsed else 0
+    rss = max(record["estimated_rss_mb"] for record in records)
+    valid = sum(counts[("valid", key)] for key in totals)
+    exact = sum(counts[("exact", key)] for key in totals)
+    print(
+        f"EVAL{expected_count}_RESULT grammar={'on' if grammar else 'off'} variant={variant} "
+        f"json_valid={valid}/{expected_count} ({100 * valid / expected_count:.1f}%) "
+        f"exact_acc={exact}/{expected_count} ({100 * exact / expected_count:.1f}%) "
+        f"gen_tok_s={rate:.2f} peak_sampled_estimated_rss_mb={rss}"
+    )
+    if expected_count == 30:
+        print(f"schema_valid={counts['schema']}/30 tool_acc={counts['tool']}/30")
+    else:
+        for key, total in sorted(totals.items()):
+            print(f"  {key}: valid={counts[('valid', key)]}/{total} exact={counts[('exact', key)]}/{total}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -196,9 +288,14 @@ def main():
     e.add_argument("--grammar", choices=["on", "off"], required=True)
     e.add_argument("--out", required=True)
 
-    s = sub.add_parser("score-30")
-    s.add_argument("--cases", required=True)
-    s.add_argument("--outputs", required=True)
+    for size in (30, 100):
+        s = sub.add_parser(f"score-{size}")
+        s.add_argument("--cases", required=True)
+        s.add_argument("--outputs", required=True)
+        s.add_argument("--evidence", required=True)
+    heldout = sub.add_parser("gen-100")
+    heldout.add_argument("--grammar", choices=["on", "off"], required=True)
+    heldout.add_argument("--out", required=True)
 
     args = ap.parse_args()
     if args.cmd == "gen-schemas":
@@ -241,39 +338,19 @@ def main():
             for c in cases:
                 f.write(json.dumps(c) + "\n")
         print(f"Generated {len(cases)} agent tasks (grammar={args.grammar}) -> {args.out}")
-    elif args.cmd == "score-30":
-        _, tool_schema = gen_30_agent_tasks(True)
-        cases = [json.loads(line) for line in open(args.cases, encoding="utf-8") if line.strip()]
-        outs = []
-        for line in open(args.outputs, encoding="utf-8"):
-            line = line.strip()
-            if line.startswith('{"case":'):
-                outs.append(json.loads(line))
-        n = min(len(cases), len(outs))
-        json_ok = 0
-        schema_ok = 0
-        tool_ok = 0
-        exact_ok = 0
-        for c, o in zip(cases[:n], outs[:n]):
-            txt = o.get("text", "").strip()
-            try:
-                parsed = json.loads(txt)
-                json_ok += 1
-            except Exception:
-                continue
-            ok, _ = validate_against_schema(parsed, tool_schema)
-            if ok:
-                schema_ok += 1
-            if parsed.get("tool") == c["expected_tool"]:
-                tool_ok += 1
-                if parsed.get("path") == c["expected_path"]:
-                    exact_ok += 1
-        print(
-            f"EVAL30_RESULT total={n} json_valid={json_ok}/{n} ({100.0*json_ok/n:.1f}%) "
-            f"schema_valid={schema_ok}/{n} ({100.0*schema_ok/n:.1f}%) "
-            f"tool_acc={tool_ok}/{n} ({100.0*tool_ok/n:.1f}%) "
-            f"exact_acc={exact_ok}/{n} ({100.0*exact_ok/n:.1f}%)"
-        )
+    elif args.cmd == "gen-100":
+        from eval_llama_heldout import gen_heldout
+
+        cases = gen_heldout(args.grammar == "on")
+        with open(args.out, "w", encoding="utf-8") as stream:
+            for case in cases:
+                stream.write(json.dumps(case) + "\n")
+        print(f"Generated {len(cases)} held-out tasks (grammar={args.grammar}) -> {args.out}")
+    elif args.cmd in ("score-30", "score-100"):
+        try:
+            score_agent_tasks(load_jsonl(args.cases), args.outputs, int(args.cmd[6:]), args.evidence)
+        except ValueError as exc:
+            ap.exit(1, f"Invalid evaluation evidence: {exc}\n")
 
 
 if __name__ == "__main__":

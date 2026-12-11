@@ -157,6 +157,8 @@ MyOS v0.10.0 adds a real CPU-only static musl **`llama.cpp` (`b5092`)** backend 
 - **Curated Model Catalogue (`/etc/models.d/*.conf` + `modelctl`)**:
   - `smollm2-135m` (`SmolLM2-135M-Instruct-Q4_K_M.gguf`, 101 MB, **Apache-2.0**, SHA-256 `2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d`)
   - `qwen2.5-0.5b` (`qwen2.5-0.5b-instruct-q4_k_m.gguf`, 469 MB, **Apache-2.0**, SHA-256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`)
+  - `qwen2.5-1.5b` (`qwen2.5-1.5b-instruct-q4_k_m.gguf`, 1,117,320,736 bytes, **Apache-2.0**, SHA-256 `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`). [Qwen model and license](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/tree/91cad51170dc346986eccefdc2dd33a9da36ead9)
+  - `llama-3.2-3b` (`Llama-3.2-3B-Instruct-Q4_K_M.gguf`, 2,019,377,696 bytes, **Llama 3.2 Community License**, SHA-256 `6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff`). [Pinned GGUF](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/tree/5ab33fa94d1d04e903623ae72c95d1696f09f9e8) · [Meta license](https://www.llama.com/llama3_2/license/)
 
 ### Measured Inference Speed & RAM (Inside MyOS, 1 Thread)
 
@@ -172,11 +174,13 @@ MyOS v0.10.0 adds a real CPU-only static musl **`llama.cpp` (`b5092`)** backend 
 ### GBNF Grammar-Constrained Tool Calling & 30-Task Agent Evaluation
 
 - **200 Randomized Skill Schemas × Prompts (SmolLM2-135M inside MyOS)**: **`200/200 (100.0%)`** strictly schema-valid JSON (`tools/eval_llama_tasks.py verify-schemas`, checking required keys, types, enums, and `additionalProperties: false`).
-- **30 Scripted Agent Tool-Calling Tasks (Qwen2.5-0.5B inside MyOS, KVM `-m 4096`)**:
+- **30 scripted tool-call tasks**. The Qwen2.5-0.5B Q4_K_M rerun used MyOS under QEMU KVM, AVX2, 4 GiB guest RAM, one inference thread, and greedy decoding. The batch runner records `grammar_applied` when it adds the grammar sampler. The scorer checks this field and the full prompt on every row. Generation speed is total generated tokens divided by total generation time. The RAM column records the peak sampled drop in guest `MemFree`, an estimate of the worker's memory cost.
 
-| Mode | JSON Valid | Schema Valid | Tool Name Accuracy | Exact Tool + Path Accuracy |
-|:---|---:|---:|---:|---:|
-| **Without GBNF grammar** | 30/30 (100.0%) | 30/30 (100.0%) | 25/30 (83.3%) | 25/30 (83.3%) |
-| **With GBNF grammar** | 30/30 (100.0%) | 30/30 (100.0%) | 25/30 (83.3%) | 25/30 (83.3%) |
+| Mode | Valid JSON | Schema-valid | Correct tool | Exact tool and arguments | Generation tok/s | Estimated RAM |
+|:---|---:|---:|---:|---:|---:|---:|
+| GBNF off | 30/30 | 30/30 | 25/30 | 25/30 | 14.62 | 487 MiB |
+| GBNF on | 30/30 | 30/30 | 25/30 | 25/30 | 1.50 | 487 MiB |
 
-*Honest note*: On `Qwen2.5-0.5B-Instruct` with a clear single-turn JSON prompt, the model already produced valid JSON on 30/30 tasks without grammar; the 5/30 errors in both modes were semantic tool-selection confusions (e.g. `mem.put` vs `fs.write`), which grammar constrains syntactically rather than semantically. On smaller/weaker models (like `SmolLM2-135M`) or randomized multi-type skill schemas, GBNF guarantees 100.0% (200/200) structural & type compliance.
+The exact-call failures in the scripted set include confusion between `mem.put` and `fs.write`. Treat Qwen2.5-0.5B as suitable for scripted demonstrations with review. This run gives insufficient evidence for unattended agent work. [Raw prompts and outputs, GBNF off](evals/qwen-0.5b-30-grammar-off.jsonl) · [Raw prompts and outputs, GBNF on](evals/qwen-0.5b-30-grammar-on.jsonl)
+
+The fixed 100-task evaluation covers nested arguments, enum selection, optional fields, ordered call sequences, and adversarial phrasing. The held-out set uses templated tasks and scores generated plans. It executes no tools. Run either set with `bash tools/run_llama_eval.sh MODEL_NAME GGUF_FILE 30|100 OUTPUT_DIR`, substituting the task count. The runner keeps the generated cases, original guest output, scored records, and serial transcript.
