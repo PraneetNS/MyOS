@@ -91,13 +91,46 @@ for entry in "${MUTATIONS[@]}"; do
     rm -f "$LOG_FILE"
 done
 
-# Restore clean build
+# Restore the unmodified policy before testing each independent charge point.
 touch src/syscall.c src/procfs.c src/vfs.c src/tty.c src/agent.c
+make -j"$(nproc)" > /dev/null 2>&1
+
+MEMORY_MUTATIONS=(
+    "MEM_DEMAND:src/paging.c:demand"
+    "MEM_STACK:src/paging.c:stack"
+    "MEM_COW:src/paging.c:cow"
+    "MEM_SHARED:src/syscall.c:shared"
+    "MEM_TABLES:src/vmm.c:tables"
+    "MEM_KSTACK:src/kstack.c:threads"
+    "MEM_PIPE:src/pipe.c:pipe"
+    "MEM_SOCKET:src/socket.c:socket"
+    "MEM_TMPFS:src/tmpfs.c:shm"
+)
+previous=src/syscall.c
+for entry in "${MEMORY_MUTATIONS[@]}"; do
+    IFS=: read -r mutant source case_name <<< "$entry"
+    touch "$previous" "$source"
+    make MYOS_MUTATE="$mutant" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    if bash tools/test_mem_budget.sh "$case_name" > "$LOG_FILE" 2>&1; then
+        echo "$mutant FAIL: allocation passed with its charge disabled"
+        ALL_MUTANTS_PASSED=0
+    elif grep -q "^MEM_BUDGET_FAIL $case_name " "$LOG_FILE"; then
+        echo "$mutant PASS: $(grep -m1 "^MEM_BUDGET_FAIL $case_name " "$LOG_FILE")"
+    else
+        echo "$mutant FAIL: wrong failure in memory budget test"
+        cat "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    fi
+    rm -f "$LOG_FILE"
+    previous=$source
+done
+touch "$previous"
 make -j"$(nproc)" > /dev/null 2>&1
 
 echo ""
 if [ "$ALL_MUTANTS_PASSED" -eq 1 ]; then
-    echo "MUTATION_CHECK_ALL_PASSED: All ${#MUTATIONS[@]} mutants killed by exactly their corresponding matrix rows."
+    echo "MUTATION_CHECK_ALL_PASSED: ${#MUTATIONS[@]} policy mutations and ${#MEMORY_MUTATIONS[@]} memory mutations detected."
     exit 0
 else
     echo "MUTATION_CHECK_FAILED: One or more mutants survived or caused unexpected failures."

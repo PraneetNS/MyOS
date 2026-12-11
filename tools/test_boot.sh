@@ -687,6 +687,7 @@ EOF
              "cliagent" "Agent 1 killed"; do
         grep -q "$m" "$LOG" || { echo "FAIL: S16 missing '$m'"; cat "$LOG"; return 1; }
     done
+    MYOS_DISK="$DISK" bash tools/test_mem_budget.sh || return 1
     record_pass "16" "Kernel Agents (Capabilities, Delegation, Budgets, Audit Hash Chain, agentctl, -m 64 boot)" "$(( $(date +%s) - T0 ))"
 }
 
