@@ -170,6 +170,9 @@ jobs:
             echo '```bash'
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/myos.iso"
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/disk.img.gz"
+            if [ -f dist/mpkg-repo.tar.gz ]; then
+              echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/mpkg-repo.tar.gz"
+            fi
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS"
             echo "sha256sum -c SHA256SUMS"
             echo "gunzip -f disk.img.gz"

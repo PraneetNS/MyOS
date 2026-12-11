@@ -10,13 +10,14 @@
 ## ⚡ 30-Second Quickstart
 
 ### 1. Download Pre-Built Release Artifacts (`v0.10.0`)
-Download `myos.iso`, `disk.img.gz` (4 GB sparse FAT32 image, ~55 MB compressed), and `SHA256SUMS` from the [v0.10.0 Release](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0), verify integrity, and decompress:
+In a fresh directory, download the [v0.10.0 release assets](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0), including the package archive listed in `SHA256SUMS`. The disk image is about 99 MiB compressed and expands to 4 GiB.
 ```bash
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/myos.iso
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/disk.img.gz
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/SHA256SUMS
-sha256sum -c SHA256SUMS
-gunzip -f disk.img.gz
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/myos.iso &&
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/disk.img.gz &&
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/mpkg-repo.tar.gz &&
+curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/SHA256SUMS &&
+sha256sum -c SHA256SUMS &&
+gunzip disk.img.gz
 ```
 
 ### 2. Boot under QEMU (Linux, macOS, WSL)
