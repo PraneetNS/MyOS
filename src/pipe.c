@@ -7,6 +7,10 @@
 #include "signal.h"
 #include "io.h"
 #include "stress.h"
+#include "agent.h"
+#include "pmm.h"
+
+#define PIPE_BUFFER_PAGES ((PIPE_CAPACITY + FRAME_SIZE - 1) / FRAME_SIZE)
 
 static int active_pipe_count = 0;
 
@@ -18,14 +22,23 @@ int pipe_get_active_count(void) {
     return active_pipe_count;
 }
 
-int pipe_create(pipe_t** out_pipe) {
+int pipe_create(int agent_id, pipe_t** out_pipe) {
     if (!out_pipe) return -EINVAL;
 
     pipe_t* p = (pipe_t*) kmalloc(sizeof(pipe_t));
     if (!p) return -ENOMEM;
 
+#ifdef MYOS_MUTATE_MEM_PIPE
+    agent_id = 0;
+#endif
+    if (!agent_try_charge_mem(agent_id, PIPE_BUFFER_PAGES, "memory: pipe buffer")) {
+        kfree(p);
+        return -ENOMEM;
+    }
+    p->buffer_agent_id = agent_id;
     p->buffer = (uint8_t*) kmalloc(PIPE_CAPACITY);
     if (!p->buffer) {
+        agent_uncharge_mem(agent_id, PIPE_BUFFER_PAGES);
         kfree(p);
         return -ENOMEM;
     }
@@ -179,6 +192,7 @@ void pipe_close_end(pipe_t* p, int flags) {
 
     if (free_now) {
         if (buf_to_free) kfree(buf_to_free);
+        agent_uncharge_mem(p->buffer_agent_id, PIPE_BUFFER_PAGES);
         kfree(p);
     }
 }

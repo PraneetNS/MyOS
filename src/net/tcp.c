@@ -8,10 +8,13 @@
 #include "serial.h"
 #include "io.h"
 #include "idt.h"
+#include "agent.h"
+#include "pmm.h"
 #include <string.h>
 
 #define TCP_MAX_SOCKETS 64
 #define TCP_RX_BUF_SIZE (32 * 1024)
+#define TCP_RX_PAGES ((TCP_RX_BUF_SIZE + FRAME_SIZE - 1) / FRAME_SIZE)
 #define TCP_MSS         1460
 
 enum tcp_state {
@@ -59,6 +62,7 @@ typedef struct tcp_cb {
     socket_t* parent;     /* For accepted sockets */
 
     uint8_t* rx_buf;
+    int rx_agent_id;
     uint32_t rx_head;
     uint32_t rx_tail;
     uint32_t rx_count;
@@ -88,7 +92,7 @@ static uint16_t alloc_ephemeral_port(void) {
     return 0;
 }
 
-static tcp_cb_t* get_or_create_tcb(socket_t* sock) {
+static tcp_cb_t* get_or_create_tcb(socket_t* sock, int agent_id) {
     if (!sock->inet_data) {
         tcp_cb_t* tcb = (tcp_cb_t*) kmalloc(sizeof(tcp_cb_t));
         if (!tcb) return NULL;
@@ -100,8 +104,14 @@ static tcp_cb_t* get_or_create_tcb(socket_t* sock) {
         tcb->rto_backoff = 1;
         tcb->cwnd = TCP_MSS;
         tcb->ssthresh = 65535;
+        if (!agent_try_charge_mem(agent_id, TCP_RX_PAGES, "memory: TCP receive buffer")) {
+            kfree(tcb);
+            return NULL;
+        }
+        tcb->rx_agent_id = agent_id;
         tcb->rx_buf = (uint8_t*) kmalloc(TCP_RX_BUF_SIZE);
         if (!tcb->rx_buf) {
+            agent_uncharge_mem(agent_id, TCP_RX_PAGES);
             kfree(tcb);
             return NULL;
         }
@@ -186,6 +196,10 @@ static int tcp_bind(socket_t* sock, const struct sockaddr* addr, uint32_t addrle
         return -ENOMEM;
     }
 
+    if (!get_or_create_tcb(sock, sock->creator_agent_id)) {
+        kmutex_unlock(&sock->lock);
+        return -ENOMEM;
+    }
     sock->local_ip = sin->sin_addr.s_addr;
     if (sock->local_ip == 0) {
         netdev_t* def = netdev_get_default();
@@ -193,8 +207,6 @@ static int tcp_bind(socket_t* sock, const struct sockaddr* addr, uint32_t addrle
     }
     sock->local_port = port;
     s_tcp_sockets[slot] = sock;
-
-    get_or_create_tcb(sock);
 
     kmutex_unlock(&sock->lock);
     return 0;
@@ -209,7 +221,7 @@ static int tcp_listen(socket_t* sock, int backlog) {
         return -EINVAL;
     }
 
-    tcp_cb_t* tcb = get_or_create_tcb(sock);
+    tcp_cb_t* tcb = get_or_create_tcb(sock, sock->creator_agent_id);
     if (!tcb) {
         kmutex_unlock(&sock->lock);
         return -ENOMEM;
@@ -242,6 +254,7 @@ static int tcp_accept(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen, 
         uint64_t f = irq_save();
         if (sock->accept_count > 0) {
             socket_t* client = sock->accept_queue[sock->accept_head];
+            ((tcp_cb_t*)client->inet_data)->parent = NULL;
             sock->accept_head = (sock->accept_head + 1) % UNIX_BACKLOG_MAX;
             sock->accept_count--;
             irq_restore(f);
@@ -320,7 +333,7 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
         }
     }
 
-    tcp_cb_t* tcb = get_or_create_tcb(sock);
+    tcp_cb_t* tcb = get_or_create_tcb(sock, sock->creator_agent_id);
     if (!tcb) {
         kmutex_unlock(&sock->lock);
         return -ENOMEM;
@@ -701,6 +714,24 @@ static void tcp_close(socket_t* sock) {
 
     kmutex_lock(&sock->lock);
     tcp_cb_t* tcb = (tcp_cb_t*) sock->inet_data;
+    socket_t* pending[TCP_MAX_SOCKETS];
+    size_t pending_count = 0;
+    uint64_t f = irq_save();
+    if (sock->state == SS_LISTENING) {
+        for (int i = 0; i < TCP_MAX_SOCKETS; ++i) {
+            socket_t* child = s_tcp_sockets[i];
+            tcp_cb_t* connection = child ? child->inet_data : NULL;
+            if (connection && connection->parent == sock) {
+                connection->parent = NULL;
+                pending[pending_count++] = child;
+                s_tcp_sockets[i] = NULL;
+            }
+        }
+        sock->accept_count = 0;
+        if (tcb) tcb->state = TCP_STATE_CLOSED;
+    }
+    sock->state = SS_CLOSED;
+    irq_restore(f);
 
     if (tcb && tcb->state == TCP_STATE_TIME_WAIT) {
         if (timer_get_ticks() - tcb->time_wait_start >= 40) {
@@ -733,10 +764,17 @@ static void tcp_close(socket_t* sock) {
         void* rbuf = tcb->rx_buf;
         sock->inet_data = NULL;
         irq_restore(cf);
-        if (rbuf) kfree(rbuf);
+        if (rbuf) {
+            kfree(rbuf);
+            agent_uncharge_mem(tcb->rx_agent_id, TCP_RX_PAGES);
+        }
         kfree(tcb);
     }
     kmutex_unlock(&sock->lock);
+    for (size_t i = 0; i < pending_count; ++i) {
+        tcp_close(pending[i]);
+        socket_unref(pending[i]);
+    }
 }
 
 static int tcp_getsockname(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen) {
@@ -990,7 +1028,7 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                     s_tcp_sockets[child_slot] = child;
 
                     if (!is_isr) irq_restore(rx_irq_f);
-                    tcp_cb_t* c_tcb = get_or_create_tcb(child);
+                    tcp_cb_t* c_tcb = get_or_create_tcb(child, sock->creator_agent_id);
                     if (!is_isr) rx_irq_f = irq_save();
                     if (c_tcb) {
                         c_tcb->parent = sock;
@@ -1007,6 +1045,9 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                         if (!is_isr) irq_restore(rx_irq_f);
                         tcp_send_segment(child, TCP_SYN | TCP_ACK, send_seq, send_ack, NULL, 0);
                         if (!is_isr) rx_irq_f = irq_save();
+                    } else {
+                        s_tcp_sockets[child_slot] = NULL;
+                        socket_unref(child);
                     }
                 }
             }
@@ -1053,23 +1094,27 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             tcb->state = TCP_STATE_ESTABLISHED;
             sock->state = SS_CONNECTED;
 
-            if (tcb->parent) {
+            socket_t* listener = tcb->parent;
+            if (listener) {
+                socket_ref(listener);
                 if (!is_isr) {
                     irq_restore(rx_irq_f);
-                    kmutex_lock(&tcb->parent->lock);
+                    kmutex_lock(&listener->lock);
                     rx_irq_f = irq_save();
                 }
-                if (tcb->parent->accept_count < UNIX_BACKLOG_MAX) {
-                    tcb->parent->accept_queue[tcb->parent->accept_tail] = sock;
-                    tcb->parent->accept_tail = (tcb->parent->accept_tail + 1) % UNIX_BACKLOG_MAX;
-                    tcb->parent->accept_count++;
-                    scheduler_wake_channel(&tcb->parent->accept_wait);
+                if (tcb->parent == listener && listener->state == SS_LISTENING &&
+                    listener->accept_count < UNIX_BACKLOG_MAX) {
+                    listener->accept_queue[listener->accept_tail] = sock;
+                    listener->accept_tail = (listener->accept_tail + 1) % UNIX_BACKLOG_MAX;
+                    listener->accept_count++;
+                    scheduler_wake_channel(&listener->accept_wait);
                 }
                 if (!is_isr) {
                     irq_restore(rx_irq_f);
-                    kmutex_unlock(&tcb->parent->lock);
+                    kmutex_unlock(&listener->lock);
                     rx_irq_f = irq_save();
                 }
+                socket_unref(listener);
             }
         }
         irq_restore(rx_irq_f);

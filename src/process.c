@@ -156,7 +156,7 @@ void process_init_table(int use_kshell) {
 
     kstack_init();
     shell->kstack_slot = 0;
-    if (kstack_alloc(0, &shell->kernel_stack_base, &shell->kernel_stack_top) != 0) {
+    if (kstack_alloc(0, 0, &shell->kernel_stack_base, &shell->kernel_stack_top) != 0) {
         serial_printf("[process] Failed to allocate kstack for shell\n");
     }
     shell->is_kernel_task = 1;
@@ -310,7 +310,9 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->in_interrupt = 0;
     p->active_wait_of = NULL;
     p->num_poll_channels = 0;
-    p->as = vmm_create_address_space();
+    process_t* parent = parent_pid > 0 ? process_find_by_pid(parent_pid) : NULL;
+    int agent_id = parent ? parent->agent_id : 0;
+    p->as = vmm_create_address_space(agent_id);
     if (!p->as.pml4) { p->state = PROC_UNUSED; return 0; }
 
     uint64_t entry, stack_top;
@@ -350,8 +352,9 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     }
 
     p->kstack_slot = slot;
-    if (kstack_alloc(slot, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
+    if (kstack_alloc(slot, agent_id, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
         vmm_destroy_address_space(&p->as);
+        vma_free_list(p->vma_list);
         thread_group_free(tg);
         p->state = PROC_UNUSED;
         return 0;
@@ -365,7 +368,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     tg->heap_end = HEAP_BASE + p->aslr_brk_offset;
     tg->heap_mapped_up_to = tg->heap_end;
     tg->ppid = parent_pid;
-    tg->agent_id = (parent_pid > 0 && process_find_by_pid(parent_pid)) ? process_find_by_pid(parent_pid)->agent_id : 0;
+    tg->agent_id = agent_id;
     tg->rlim_nofile_cur = MAX_FDS;
     tg->rlim_nofile_max = MAX_FDS;
     tg->signalfd_wait = 0;
@@ -484,7 +487,8 @@ void process_destroy(process_t* p) {
     p->state = PROC_UNUSED;
 }
 
-process_t* process_fork(process_t* parent, const struct registers* parent_regs) {
+process_t* process_fork(process_t* parent, const struct registers* parent_regs, int* error) {
+    *error = -EAGAIN;
     if (parent->agent_id > 0) {
         if (!agent_can_fork(parent->agent_id)) {
             return 0;
@@ -511,7 +515,8 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     p->in_interrupt = 0;
     p->active_wait_of = NULL;
     p->num_poll_channels = 0;
-    p->as = vmm_create_address_space();
+    *error = -ENOMEM;
+    p->as = vmm_create_address_space(parent->agent_id);
     if (!p->as.pml4) {
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
         p->state = PROC_UNUSED;
@@ -546,8 +551,9 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs) 
     memset(&p->sigaltstack, 0, sizeof(p->sigaltstack));
 
     p->kstack_slot = slot;
-    if (kstack_alloc(slot, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
+    if (kstack_alloc(slot, parent->agent_id, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
         vmm_destroy_address_space(&p->as);
+        vma_free_list(p->vma_list);
         thread_group_free(tg);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
         p->state = PROC_UNUSED;
@@ -694,6 +700,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
 
     int slot = alloc_process_slot_embryo(1);
     if (slot < 0) {
+        if (!(clone_flags & CLONE_THREAD)) agent_proc_exited(parent->agent_id);
         return -EAGAIN;
     }
 
@@ -725,7 +732,11 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         }
     } else {
         thread_group_t* tg = thread_group_alloc();
-        if (!tg) { p->state = PROC_UNUSED; return -ENOMEM; }
+        if (!tg) {
+            agent_proc_exited(parent->agent_id);
+            p->state = PROC_UNUSED;
+            return -ENOMEM;
+        }
         p->group = tg;
         tg->tgid = next_pid++;
         tg->ref_count = 1;
@@ -750,15 +761,17 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
             p->vma_list = parent->vma_list;
             tg->vma_list = parent->vma_list;
         } else {
-            p->as = vmm_create_address_space();
+            p->as = vmm_create_address_space(parent->agent_id);
             if (!p->as.pml4) {
                 thread_group_free(tg);
+                agent_proc_exited(parent->agent_id);
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
             if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);
+                agent_proc_exited(parent->agent_id);
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
@@ -801,10 +814,6 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         p->heap_end = parent->heap_end;
         p->heap_mapped_up_to = parent->heap_mapped_up_to;
 
-        if (p->agent_id > 0) {
-            agent_t* ag = agent_get_by_id(p->agent_id);
-            if (ag) ag->usage.procs_count++;
-        }
     }
 
     p->aslr_mmap_offset = parent->aslr_mmap_offset;
@@ -819,9 +828,16 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     memset(&p->sigaltstack, 0, sizeof(p->sigaltstack));
 
     p->kstack_slot = slot;
-    if (kstack_alloc(slot, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
-        if (!(clone_flags & CLONE_THREAD)) thread_group_free(p->group);
-        else { p->group->ref_count--; p->group->num_threads--; }
+    if (kstack_alloc(slot, p->agent_id, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
+        if (clone_flags & CLONE_THREAD) {
+            p->group->ref_count--;
+            p->group->num_threads--;
+            agent_thread_exited(p->agent_id);
+        } else {
+            thread_group_free(p->group);
+            agent_proc_exited(p->agent_id);
+        }
+        p->group = NULL;
         p->state = PROC_UNUSED;
         return -ENOMEM;
     }

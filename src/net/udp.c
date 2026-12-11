@@ -7,10 +7,13 @@
 #include "console.h"
 #include "serial.h"
 #include "io.h"
+#include "agent.h"
+#include "pmm.h"
 #include <string.h>
 
 #define UDP_MAX_SOCKETS 64
 #define UDP_RX_RING_CAP 32
+#define UDP_PACKET_PAGES ((sizeof(pbuf_t) + FRAME_SIZE - 1) / FRAME_SIZE)
 
 typedef struct {
     pbuf_t*  pbuf;
@@ -253,7 +256,10 @@ static int udp_recvfrom(socket_t* sock, void* buf, uint32_t len, int flags, stru
         *addrlen = sizeof(struct sockaddr_in);
     }
 
-    if (slot.pbuf) pbuf_free(slot.pbuf);
+    if (slot.pbuf) {
+        pbuf_free(slot.pbuf);
+        agent_uncharge_mem(sock->creator_agent_id, UDP_PACKET_PAGES);
+    }
     kmutex_unlock(&sock->lock);
     return (int)to_copy;
 }
@@ -314,6 +320,7 @@ static void udp_close(socket_t* sock) {
         while (d->queue_count > 0) {
             if (d->ring[d->head].pbuf) {
                 pbuf_free(d->ring[d->head].pbuf);
+                agent_uncharge_mem(sock->creator_agent_id, UDP_PACKET_PAGES);
                 d->ring[d->head].pbuf = NULL;
             }
             d->head = (d->head + 1) % UDP_RX_RING_CAP;
@@ -429,7 +436,8 @@ void udp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
     int queued = 0;
     if (target && target->inet_data) {
         udp_sock_data_t* d = (udp_sock_data_t*) target->inet_data;
-        if (d->queue_count < UDP_RX_RING_CAP) {
+        if (d->queue_count < UDP_RX_RING_CAP &&
+            agent_try_charge_mem(target->creator_agent_id, UDP_PACKET_PAGES, "memory: queued UDP receive packet")) {
             d->ring[d->tail].pbuf = pbuf;
             d->ring[d->tail].src_ip = ip->src_ip;
             d->ring[d->tail].src_port = src_port;

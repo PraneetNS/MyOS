@@ -7,6 +7,7 @@
 
 typedef struct pipe {
     uint8_t* buffer;
+    int buffer_agent_id;
     uint32_t head;
     uint32_t tail;
     uint32_t count;
@@ -17,7 +18,7 @@ typedef struct pipe {
 } pipe_t;
 
 void pipe_init(void);
-int pipe_create(pipe_t** out_pipe);
+int pipe_create(int agent_id, pipe_t** out_pipe);
 int pipe_read(pipe_t* p, void* buf, uint32_t count, int nonblock);
 int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock);
 void pipe_close_end(pipe_t* p, int flags);

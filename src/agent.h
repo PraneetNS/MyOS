@@ -181,6 +181,7 @@ typedef struct {
     agent_budget_t budget;
     agent_usage_t usage;
     int in_use;
+    int reclaiming_memory;
 } agent_t;
 
 typedef struct {
@@ -198,7 +199,7 @@ int agent_resume_kernel(int agent_id);
 int agent_get_info(int agent_id, agent_info_t* info);
 void agent_charge_cpu(int agent_id, uint32_t ticks);
 int agent_check_mem(int agent_id, uint32_t additional_pages);
-void agent_charge_mem(int agent_id, uint32_t pages);
+int agent_try_charge_mem(int agent_id, uint32_t pages, const char* detail);
 void agent_uncharge_mem(int agent_id, uint32_t pages);
 int agent_can_fork(int agent_id);
 int agent_can_clone_thread(int agent_id);

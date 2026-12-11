@@ -6,12 +6,13 @@
 typedef struct {
     uint64_t* pml4;           /* kernel-virtual pointer to PML4 table (512 entries) */
     uint64_t  pml4_phys;      /* physical address to load into CR3 */
+    int       agent_id;       /* owner of new user page-table frames */
 } address_space_t;
 
 /* Allocates a fresh 4-level address space.
    Copies the higher-half kernel entries (256..511) from the master kernel PML4;
    user space entries (0..255) start unmapped. */
-address_space_t vmm_create_address_space(void);
+address_space_t vmm_create_address_space(int agent_id);
 
 /* Maps virtual page `vaddr` to physical frame `frame_phys` with given PTE flags */
 int vmm_map_page(address_space_t* as, uint64_t vaddr, uint64_t frame_phys, uint64_t pte_flags);

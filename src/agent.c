@@ -12,6 +12,7 @@
 #include "vga.h"
 #include "signal.h"
 #include "kheap.h"
+#include "tmpfs.h"
 
 static size_t kstrlen(const char* s) {
     size_t len = 0;
@@ -431,7 +432,10 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
         static int s_next_reuse_slot = 0;
         for (int i = 0; i < MAX_AGENTS; i++) {
             int candidate = (s_next_reuse_slot + i) % MAX_AGENTS;
-            if (s_agents[candidate].state == AGENT_STATE_KILLED && s_agents[candidate].usage.procs_count == 0) {
+            if (s_agents[candidate].state == AGENT_STATE_KILLED &&
+                !s_agents[candidate].reclaiming_memory &&
+                s_agents[candidate].usage.procs_count == 0 &&
+                s_agents[candidate].usage.mem_pages == 0) {
                 slot = candidate;
                 s_next_reuse_slot = (candidate + 1) % MAX_AGENTS;
                 break;
@@ -510,8 +514,10 @@ int agent_attach_proc(int agent_id, process_t* p) {
     }
 
     p->agent_id = agent_id;
+    p->as.agent_id = agent_id;
     if (p->group) {
         p->group->agent_id = agent_id;
+        p->group->as.agent_id = agent_id;
     }
     ag->usage.procs_count++;
     ag->usage.threads_count++;
@@ -548,7 +554,12 @@ int agent_kill_kernel(int agent_id) {
         return -EINVAL;
     }
 
+    if (ag->state == AGENT_STATE_KILLED) {
+        kmutex_unlock(&s_agent_lock);
+        return 0;
+    }
     ag->state = AGENT_STATE_KILLED;
+    ag->reclaiming_memory = 1;
     kmutex_unlock(&s_agent_lock);
 
     /* Terminate all processes in this agent */
@@ -559,7 +570,11 @@ int agent_kill_kernel(int agent_id) {
         }
     }
 
+    tmpfs_reclaim_agent(agent_id);
+    kmutex_lock(&s_agent_lock);
+    ag->reclaiming_memory = 0;
     agent_audit_log(agent_id, AUDIT_EVENT_KILL, "agent_kill");
+    kmutex_unlock(&s_agent_lock);
     serial_printf("[agent %d] Killed\n", agent_id);
     return 0;
 }
@@ -652,37 +667,51 @@ void agent_charge_cpu(int agent_id, uint32_t ticks) {
     }
 }
 
-int agent_check_mem(int agent_id, uint32_t additional_pages) {
-    if (agent_id <= 0 || agent_id > MAX_AGENTS) return 1;
-    agent_t* ag = &s_agents[agent_id - 1];
-    if (!ag->in_use) return 1;
-
-    if (ag->budget.max_mem_pages > 0 &&
-        (additional_pages > ag->budget.max_mem_pages ||
-         ag->usage.mem_pages + additional_pages > ag->budget.max_mem_pages)) {
-        agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "mem limit exceeded");
-        serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u\n",
-                agent_id, ag->usage.mem_pages, additional_pages, ag->budget.max_mem_pages);
+static int agent_reserve_mem(int agent_id, uint32_t pages, const char* detail, int commit) {
+    uint64_t flags = irq_save();
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (!ag) {
+        irq_restore(flags);
+        return 1;
+    }
+    if (ag->state == AGENT_STATE_KILLED) {
+        irq_restore(flags);
         return 0;
     }
+    uint64_t total = (uint64_t)ag->usage.mem_pages + pages;
+    uint32_t limit = ag->budget.max_mem_pages;
+    if (total > UINT32_MAX || (limit != 0 && total > limit)) {
+        agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, detail);
+        serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u\n",
+                      agent_id, ag->usage.mem_pages, pages, limit);
+        irq_restore(flags);
+        return 0;
+    }
+    if (commit) ag->usage.mem_pages = (uint32_t)total;
+    irq_restore(flags);
     return 1;
 }
 
-void agent_charge_mem(int agent_id, uint32_t pages) {
-    if (agent_id <= 0 || agent_id > MAX_AGENTS) return;
-    agent_t* ag = &s_agents[agent_id - 1];
-    if (!ag->in_use) return;
-    ag->usage.mem_pages += pages;
+int agent_check_mem(int agent_id, uint32_t pages) {
+    return agent_reserve_mem(agent_id, pages, "mem limit exceeded at allocation request", 0);
+}
+
+int agent_try_charge_mem(int agent_id, uint32_t pages, const char* detail) {
+    return agent_reserve_mem(agent_id, pages, detail, 1);
 }
 
 void agent_uncharge_mem(int agent_id, uint32_t pages) {
-    if (agent_id <= 0 || agent_id > MAX_AGENTS) return;
-    agent_t* ag = &s_agents[agent_id - 1];
-    if (!ag->in_use) return;
-    if (ag->usage.mem_pages >= pages)
-        ag->usage.mem_pages -= pages;
-    else
-        ag->usage.mem_pages = 0;
+    uint64_t flags = irq_save();
+    agent_t* ag = agent_get_by_id(agent_id);
+    if (ag) {
+        if (pages <= ag->usage.mem_pages) {
+            ag->usage.mem_pages -= pages;
+        } else {
+            serial_printf("[agent %d] ASSERTION FAILED: invalid memory refund (%u > %u)\n",
+                          agent_id, pages, ag->usage.mem_pages);
+        }
+    }
+    irq_restore(flags);
 }
 
 int agent_can_fork(int agent_id) {

@@ -12,6 +12,9 @@
 #include "tcp.h"
 #include "udp.h"
 #include "io.h"
+#include "pmm.h"
+
+#define UNIX_RING_PAGES ((UNIX_RING_SIZE + FRAME_SIZE - 1) / FRAME_SIZE)
 
 static socket_t* all_sockets_head = NULL;
 static uint32_t next_sock_inode = 10001;
@@ -25,16 +28,27 @@ static void kstrncpy(char* dst, const char* src, size_t n) {
     if (n > 0) dst[i] = '\0';
 }
 
-static void unix_ring_init(unix_ring_t* r) {
+static int unix_ring_init(unix_ring_t* r, int agent_id) {
+#ifdef MYOS_MUTATE_MEM_SOCKET
+    agent_id = 0;
+#endif
+    if (!agent_try_charge_mem(agent_id, UNIX_RING_PAGES, "memory: UNIX socket ring")) return -ENOMEM;
     r->buffer = (uint8_t*) kmalloc(UNIX_RING_SIZE);
+    if (!r->buffer) {
+        agent_uncharge_mem(agent_id, UNIX_RING_PAGES);
+        return -ENOMEM;
+    }
+    r->buffer_agent_id = agent_id;
     r->head = 0;
     r->tail = 0;
     r->count = 0;
+    return 0;
 }
 
 static void unix_ring_destroy(unix_ring_t* r) {
     if (r->buffer) {
         kfree(r->buffer);
+        agent_uncharge_mem(r->buffer_agent_id, UNIX_RING_PAGES);
         r->buffer = NULL;
     }
     r->head = 0;
@@ -369,8 +383,15 @@ int socket_connect(socket_t* s, const struct sockaddr* addr, uint32_t addrlen) {
         return -ENOMEM;
     }
 
-    unix_ring_init(&s->rx_ring);
-    unix_ring_init(&srv_conn->rx_ring);
+    int agent_id = me ? me->agent_id : 0;
+    if (unix_ring_init(&s->rx_ring, agent_id) < 0 ||
+        unix_ring_init(&srv_conn->rx_ring, agent_id) < 0) {
+        unix_ring_destroy(&s->rx_ring);
+        socket_unref(srv_conn);
+        vnode_unref(srv_vn);
+        kmutex_unlock(&s->lock);
+        return -ENOMEM;
+    }
 
     kstrncpy(s->peer_path, srv->sun_path, sizeof(s->peer_path));
     kstrncpy(srv_conn->sun_path, s->sun_path, sizeof(srv_conn->sun_path));
@@ -645,8 +666,12 @@ int socket_pair(int domain, int type, int protocol, socket_t** s1_out, socket_t*
         return -ENOMEM;
     }
 
-    unix_ring_init(&s1->rx_ring);
-    unix_ring_init(&s2->rx_ring);
+    if (unix_ring_init(&s1->rx_ring, s1->creator_agent_id) < 0 ||
+        unix_ring_init(&s2->rx_ring, s2->creator_agent_id) < 0) {
+        socket_unref(s1);
+        socket_unref(s2);
+        return -ENOMEM;
+    }
 
     s1->peer = s2; socket_ref(s2);
     s2->peer = s1; socket_ref(s1);

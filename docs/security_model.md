@@ -91,6 +91,12 @@ Agents operate under a capability bitmask inherited at creation from their paren
    - `CAP_MEM_READ:priv`: Read records matching the agent's principal or shared records.
    - `CAP_MEM_WRITE:priv`: Write records tied to the agent's assigned principal.
 
+The kernel measures an agent's memory budget in pages. It charges resident demand pages, copy-on-write copies, shared anonymous frames, page tables, and new kernel stacks to the agent that allocates them. A physical frame keeps its charge until the last reference is dropped. `mmap` and `brk` also reject a single anonymous request larger than the currently available budget. Other mappings can consume the budget before a reserved page is touched.
+
+Pipe buffers, UNIX socket rings, TCP receive buffers, and queued UDP packets count against the allocating or receiving agent. Each tmpfs mount gives an agent up to one-thirty-second of its shared frame cap, subject to the agent's overall memory budget. Killing an agent discards its tmpfs pages and invalidates matching shared mappings. The file names, lengths, and pages charged to other owners remain, and discarded pages read as zeroes.
+
+Allocation calls report memory or space exhaustion through their normal return codes. An instruction that exhausts its budget while faulting a page terminates with a memory fault. Budget refusals generate `BUDGET_EXCEEDED` audit entries. The memory regression checks that another agent and the shell stay responsive and that the tested agents' page counts return to zero.
+
 ---
 
 ## 5. Audit Log Guarantees and Limits

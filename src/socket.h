@@ -70,6 +70,7 @@ typedef enum {
 
 typedef struct unix_ring {
     uint8_t* buffer;
+    int buffer_agent_id;
     uint32_t head;
     uint32_t tail;
     uint32_t count;

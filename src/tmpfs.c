@@ -32,6 +32,16 @@ static char* tmpfs_strncpy(char* dest, const char* src, uint32_t n) {
 #define strncpy tmpfs_strncpy
 
 static uint32_t next_tmpfs_ino = 1000;
+static tmpfs_fs_t* mounts;
+
+static void tmpfs_release_frame(tmpfs_fs_t* fs, uint64_t phys) {
+    uint64_t flags = irq_save();
+    int agent_id = pmm_frame_agent_id(phys);
+    if (agent_id > 0) fs->agent_frames[agent_id - 1]--;
+    fs->used_frames--;
+    pmm_unref(phys);
+    irq_restore(flags);
+}
 
 static void tmpfs_free_page_blocks(tmpfs_node_t* node) {
     if (!node || !node->fs) return;
@@ -40,10 +50,7 @@ static void tmpfs_free_page_blocks(tmpfs_node_t* node) {
             for (int p = 0; p < TMPFS_PAGES_PER_BLOCK; p++) {
                 uint64_t phys = node->page_blocks[b][p];
                 if (phys != 0) {
-                    pmm_unref(phys);
-                    if (node->fs->used_frames > 0) {
-                        node->fs->used_frames--;
-                    }
+                    tmpfs_release_frame(node->fs, phys);
                     node->page_blocks[b][p] = 0;
                 }
             }
@@ -66,6 +73,11 @@ void tmpfs_node_unref(tmpfs_node_t* node) {
     uint64_t f = irq_save();
     node->refcount--;
     int free_now = (node->refcount <= 0);
+    if (free_now && node->type == TMPFS_NODE_REG) {
+        if (node->prev_file) node->prev_file->next_file = node->next_file;
+        else node->fs->files = node->next_file;
+        if (node->next_file) node->next_file->prev_file = node->prev_file;
+    }
     irq_restore(f);
     if (free_now) {
         if (node->type == TMPFS_NODE_REG) {
@@ -84,7 +96,7 @@ void tmpfs_node_unref(tmpfs_node_t* node) {
     }
 }
 
-uint64_t tmpfs_get_or_alloc_frame(tmpfs_node_t* node, uint32_t page_idx, int allocate, int* err_out) {
+static uint64_t tmpfs_get_or_alloc_frame(tmpfs_node_t* node, uint32_t page_idx, int allocate, int* err_out) {
     if (!node || !node->fs) {
         if (err_out) *err_out = -EINVAL;
         return 0;
@@ -98,21 +110,8 @@ uint64_t tmpfs_get_or_alloc_frame(tmpfs_node_t* node, uint32_t page_idx, int all
         return 0;
     }
 
-    if (!node->page_blocks[block_idx]) {
-        if (!allocate) {
-            if (err_out) *err_out = 0;
-            return 0; /* Hole */
-        }
-        uint64_t* blk = (uint64_t*) kmalloc(TMPFS_PAGES_PER_BLOCK * sizeof(uint64_t));
-        if (!blk) {
-            if (err_out) *err_out = -ENOMEM;
-            return 0;
-        }
-        memset(blk, 0, TMPFS_PAGES_PER_BLOCK * sizeof(uint64_t));
-        node->page_blocks[block_idx] = blk;
-    }
-
-    uint64_t phys = node->page_blocks[block_idx][page_in_block];
+    uint64_t* block = node->page_blocks[block_idx];
+    uint64_t phys = block ? block[page_in_block] : 0;
     if (phys != 0) {
         if (err_out) *err_out = 0;
         return phys;
@@ -123,29 +122,73 @@ uint64_t tmpfs_get_or_alloc_frame(tmpfs_node_t* node, uint32_t page_idx, int all
         return 0; /* Hole */
     }
 
+    process_t* me = scheduler_current();
+    int agent_id = me ? me->agent_id : 0;
     /* Check size cap */
     if (node->fs->used_frames >= node->fs->max_frames) {
+        if (agent_id > 0) agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "memory: tmpfs mount full");
         if (err_out) *err_out = -ENOSPC;
         return 0;
     }
 
-    phys = pmm_alloc_frame();
-    if (phys == 0) {
-        if (err_out) *err_out = -ENOSPC;
+#ifdef MYOS_MUTATE_MEM_TMPFS
+    agent_id = 0;
+#endif
+    uint32_t quota = node->fs->max_frames / MAX_AGENTS;
+    if (agent_id > 0 && node->fs->agent_frames[agent_id - 1] >= quota) {
+        agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, "memory: tmpfs quota");
+        if (err_out) *err_out = -EDQUOT;
         return 0;
+    }
+    phys = pmm_alloc_agent_frame(agent_id, "memory: tmpfs page");
+    if (phys == 0) {
+        if (err_out) *err_out = -ENOMEM;
+        return 0;
+    }
+    if (!block) {
+        block = (uint64_t*)kmalloc(TMPFS_PAGES_PER_BLOCK * sizeof(uint64_t));
+        if (!block) {
+            pmm_unref(phys);
+            if (err_out) *err_out = -ENOMEM;
+            return 0;
+        }
+        memset(block, 0, TMPFS_PAGES_PER_BLOCK * sizeof(uint64_t));
+        node->page_blocks[block_idx] = block;
     }
 
     /* Zero the newly allocated page */
     memset(P2V(phys), 0, FRAME_SIZE);
-    node->page_blocks[block_idx][page_in_block] = phys;
+    block[page_in_block] = phys;
+    uint64_t flags = irq_save();
     node->fs->used_frames++;
+    if (agent_id > 0) node->fs->agent_frames[agent_id - 1]++;
+    irq_restore(flags);
 
     if (err_out) *err_out = 0;
     return phys;
 }
 
-uint64_t tmpfs_get_frame(tmpfs_node_t* node, uint32_t page_idx) {
-    return tmpfs_get_or_alloc_frame(node, page_idx, 0, NULL);
+int tmpfs_map_shared_page(tmpfs_node_t* node, uint64_t offset, address_space_t* as,
+                          uint64_t address, uint64_t pte_flags) {
+    if (!node) return -EINVAL;
+    kmutex_lock(&node->fs->lock);
+    int error = -EFAULT;
+    if (offset < node->size) {
+        uint64_t frame = tmpfs_get_or_alloc_frame(node, offset / FRAME_SIZE, 1, &error);
+        if (frame) {
+            uint64_t flags = irq_save();
+            if (!vmm_virt_to_phys(as, address)) {
+                pmm_ref(frame);
+                if (vmm_map_page(as, address, frame, pte_flags) != 0) {
+                    pmm_unref(frame);
+                    error = -ENOMEM;
+                }
+            }
+            irq_restore(flags);
+        }
+    }
+    kmutex_unlock(&node->fs->lock);
+    return error;
 }
 
 static tmpfs_node_t* tmpfs_alloc_node(tmpfs_fs_t* fs, tmpfs_node_type_t type, uint32_t mode) {
@@ -166,7 +209,68 @@ static tmpfs_node_t* tmpfs_alloc_node(tmpfs_fs_t* fs, tmpfs_node_type_t type, ui
     node->mtime = now;
     node->ctime = now;
 
+    if (type == TMPFS_NODE_REG) {
+        uint64_t flags = irq_save();
+        node->next_file = fs->files;
+        if (fs->files) fs->files->prev_file = node;
+        fs->files = node;
+        irq_restore(flags);
+    }
+
     return node;
+}
+
+static void tmpfs_discard_shared_page(tmpfs_node_t* node, uint64_t offset, uint64_t phys) {
+    uint64_t flags = irq_save();
+    for (int i = 0; i < MAX_PROCESSES; ++i) {
+        process_t* proc = process_table_entry(i);
+        if (!proc || proc->state == PROC_UNUSED || proc->state == PROC_EMBRYO ||
+            proc->state == PROC_ZOMBIE || proc->exiting) continue;
+        for (vma_t* v = proc->vma_list; v; v = v->next) {
+            if (!(v->flags & VMA_FLAG_SHARED) || !v->file || v->file->fs_data != node ||
+                offset < v->offset || offset - v->offset >= v->end - v->start) continue;
+            uint64_t address = v->start + offset - v->offset;
+            if (vmm_virt_to_phys(&proc->as, address) == phys) {
+                vmm_unmap_user_page(&proc->as, address);
+            }
+        }
+    }
+    irq_restore(flags);
+}
+
+void tmpfs_reclaim_agent(int agent_id) {
+    for (tmpfs_fs_t* fs = mounts; fs; fs = fs->next) {
+        kmutex_lock(&fs->lock);
+        if (!fs->agent_frames[agent_id - 1]) {
+            kmutex_unlock(&fs->lock);
+            continue;
+        }
+        uint64_t flags = irq_save();
+        tmpfs_node_t* file = fs->files;
+        tmpfs_node_ref(file);
+        irq_restore(flags);
+        while (file) {
+            for (unsigned b = 0; b < TMPFS_MAX_BLOCKS; ++b) {
+                uint64_t* block = file->page_blocks[b];
+                if (!block) continue;
+                for (unsigned p = 0; p < TMPFS_PAGES_PER_BLOCK; ++p) {
+                    uint64_t frame = block[p];
+                    if (!frame || pmm_frame_agent_id(frame) != agent_id) continue;
+                    uint64_t offset = ((uint64_t)b * TMPFS_PAGES_PER_BLOCK + p) * FRAME_SIZE;
+                    tmpfs_discard_shared_page(file, offset, frame);
+                    block[p] = 0;
+                    tmpfs_release_frame(fs, frame);
+                }
+            }
+            flags = irq_save();
+            tmpfs_node_t* next = file->next_file;
+            tmpfs_node_ref(next);
+            irq_restore(flags);
+            tmpfs_node_unref(file);
+            file = next;
+        }
+        kmutex_unlock(&fs->lock);
+    }
 }
 
 /* VFS Operations */
@@ -264,6 +368,7 @@ static int tmpfs_op_write(vnode_t* node, uint32_t offset, const uint8_t* buf, ui
     kmutex_lock(&fs->lock);
 
     uint32_t bytes_written = 0;
+    int error = 0;
     while (bytes_written < count) {
         uint32_t cur_off = offset + bytes_written;
         uint32_t page_idx = cur_off / FRAME_SIZE;
@@ -273,25 +378,20 @@ static int tmpfs_op_write(vnode_t* node, uint32_t offset, const uint8_t* buf, ui
             chunk = count - bytes_written;
         }
 
-        int err = 0;
-        uint64_t phys = tmpfs_get_or_alloc_frame(tnode, page_idx, 1, &err);
-        if (phys == 0) {
-            kmutex_unlock(&fs->lock);
-            if (bytes_written > 0) return (int) bytes_written;
-            return err ? err : -ENOSPC;
-        }
+        uint64_t phys = tmpfs_get_or_alloc_frame(tnode, page_idx, 1, &error);
+        if (phys == 0) break;
 
         memcpy((uint8_t*)P2V(phys) + page_off, buf + bytes_written, chunk);
         bytes_written += chunk;
     }
 
-    if (offset + bytes_written > tnode->size) {
+    if (bytes_written > 0 && offset + bytes_written > tnode->size) {
         tnode->size = offset + bytes_written;
         node->size = tnode->size;
     }
 
     kmutex_unlock(&fs->lock);
-    return (int) bytes_written;
+    return bytes_written ? (int)bytes_written : error;
 }
 
 static int tmpfs_op_create(vnode_t* dir, const char* name, vnode_t** out) {
@@ -663,7 +763,7 @@ static int tmpfs_op_truncate(vnode_t* node, uint32_t length) {
             if (!proc || proc->state == PROC_UNUSED || proc->state == PROC_ZOMBIE) continue;
             vma_t* v = proc->vma_list;
             while (v) {
-                if (v->file == node) {
+                if (v->file && v->file->fs_data == tnode) {
                     for (uint64_t va = v->start; va < v->end; va += FRAME_SIZE) {
                         uint64_t off_in_vma = va - v->start;
                         uint64_t file_offset = v->offset + off_in_vma;
@@ -689,8 +789,7 @@ static int tmpfs_op_truncate(vnode_t* node, uint32_t length) {
             if (b < TMPFS_MAX_BLOCKS && tnode->page_blocks[b]) {
                 uint64_t phys = tnode->page_blocks[b][o];
                 if (phys != 0) {
-                    pmm_unref(phys);
-                    if (fs->used_frames > 0) fs->used_frames--;
+                    tmpfs_release_frame(fs, phys);
                     tnode->page_blocks[b][o] = 0;
                 }
             }
@@ -849,6 +948,8 @@ int tmpfs_mount(const char* mount_path) {
         return ret;
     }
 
+    fs->next = mounts;
+    mounts = fs;
     kprintf("[tmpfs] Mounted tmpfs on %s (cap: %u MB / %u frames)\n",
             mount_path, (fs->max_frames * 4) / 1024, fs->max_frames);
     return 0;

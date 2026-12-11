@@ -4,6 +4,7 @@
 #include "serial.h"
 #include "paging.h"
 #include "io.h"
+#include "agent.h"
 
 /* Support up to 16GB of physical RAM in x86-64 long mode:
    16GB / 4096 = 4,194,304 frames.
@@ -14,6 +15,8 @@
 
 static uint8_t frame_bitmap[MAX_FRAMES / 8];
 static uint16_t* frame_refcount = 0;
+static uint8_t* frame_owner = 0;
+_Static_assert(MAX_AGENTS <= UINT8_MAX, "agent IDs must fit in the frame owner table");
 static uint64_t highest_frame = 0;
 static uint64_t free_frames = 0;
 static uint64_t total_usable_frames = 0;
@@ -128,17 +131,19 @@ void pmm_init(uint64_t mb_info_addr) {
     uint64_t refcount_bytes = max_tracked_frames * sizeof(uint16_t);
 
     frame_refcount = (uint16_t*) P2V(safe_phys);
+    frame_owner = (uint8_t*) P2V(safe_phys + refcount_bytes);
 
     /* Initialize refcounts based on bitmap */
     for (uint64_t i = 0; i < max_tracked_frames; i++) {
         frame_refcount[i] = bitmap_test(i) ? 1 : 0;
+        frame_owner[i] = 0;
     }
 
     /* 1. Reserve low 1MB (BIOS/real-mode/VGA memory) */
     mark_region_used_bytes(0, 0x100000);
 
-    /* 2. Reserve kernel image + frame_refcount array */
-    mark_region_used_bytes(0x100000, (safe_phys + refcount_bytes) - 0x100000);
+    /* 2. Reserve kernel image and both frame metadata arrays */
+    mark_region_used_bytes(0x100000, (safe_phys + refcount_bytes + max_tracked_frames) - 0x100000);
 
     /* 3. Reserve Multiboot2 info structure */
     if (mb_info_addr && total_size > 0) {
@@ -179,6 +184,28 @@ uint64_t pmm_alloc_frame(void) {
     }
     irq_restore(flags);
     return 0; /* out of memory */
+}
+
+uint64_t pmm_alloc_agent_frame(int agent_id, const char* detail) {
+    if (agent_id <= 0) return pmm_alloc_frame();
+    uint64_t flags = irq_save();
+    if (!agent_try_charge_mem(agent_id, 1, detail)) {
+        irq_restore(flags);
+        return 0;
+    }
+    uint64_t frame = pmm_alloc_frame();
+    if (frame) {
+        frame_owner[frame / FRAME_SIZE] = (uint8_t)agent_id;
+    } else {
+        agent_uncharge_mem(agent_id, 1);
+    }
+    irq_restore(flags);
+    return frame;
+}
+
+int pmm_frame_agent_id(uint64_t phys_addr) {
+    uint64_t index = phys_addr / FRAME_SIZE;
+    return frame_owner && index <= highest_frame ? frame_owner[index] : 0;
 }
 
 /* Allocate a frame strictly below 4GB (0x100000000) for legacy 32-bit DMA (virtio-net, ATA) */
@@ -266,6 +293,10 @@ void pmm_unref(uint64_t phys_addr) {
 
     frame_refcount[frame]--;
     if (frame_refcount[frame] == 0) {
+        if (frame_owner[frame]) {
+            agent_uncharge_mem(frame_owner[frame], 1);
+            frame_owner[frame] = 0;
+        }
         bitmap_clear(frame);
         free_frames++;
     }

@@ -13,10 +13,17 @@
      PT index:   (vaddr >> 12) & 0x1FF  (512 entries)
 */
 
-address_space_t vmm_create_address_space(void) {
-    address_space_t as = {0, 0};
+static uint64_t alloc_page_table(int agent_id, const char* detail) {
+#ifdef MYOS_MUTATE_MEM_TABLES
+    agent_id = 0;
+#endif
+    return pmm_alloc_agent_frame(agent_id, detail);
+}
 
-    uint64_t pml4_phys = pmm_alloc_frame();
+address_space_t vmm_create_address_space(int agent_id) {
+    address_space_t as = {.agent_id = agent_id};
+
+    uint64_t pml4_phys = alloc_page_table(agent_id, "memory: page-table root");
     if (!pml4_phys) {
         serial_printf("[vmm] out of physical memory for PML4 table\n");
         return as;
@@ -50,51 +57,38 @@ int vmm_map_page(address_space_t* as, uint64_t vaddr, uint64_t frame_phys, uint6
     /* Disallow user space mappings above canonical lower half */
     if (pml4_idx >= 256) return -1;
 
-    uint64_t* pml4 = as->pml4;
-
-    /* 1. PML4 -> PDPT */
-    uint64_t* pdpt;
-    if (!(pml4[pml4_idx] & PAGE_PRESENT)) {
-        uint64_t pdpt_phys = pmm_alloc_frame();
-        if (!pdpt_phys) return -1;
-        pdpt = (uint64_t*) P2V(pdpt_phys);
-        for (int i = 0; i < 512; i++) pdpt[i] = 0;
-        pml4[pml4_idx] = pdpt_phys | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pdpt = (uint64_t*) P2V(pml4[pml4_idx] & ~0xFFFULL);
+    uint64_t flags = irq_save();
+    uint64_t indices[] = {pml4_idx, pdpt_idx, pd_idx};
+    uint64_t* table = as->pml4;
+    uint64_t* added[3];
+    size_t added_count = 0;
+    for (size_t level = 0; level < 3; ++level) {
+        uint64_t* entry = &table[indices[level]];
+        if (!(*entry & PAGE_PRESENT)) {
+            uint64_t frame = alloc_page_table(as->agent_id, "memory: page-table level");
+            if (!frame) {
+                while (added_count) {
+                    uint64_t* partial = added[--added_count];
+                    pmm_unref(*partial & ~0xFFFULL);
+                    *partial = 0;
+                }
+                irq_restore(flags);
+                return -1;
+            }
+            uint64_t* next = (uint64_t*)P2V(frame);
+            for (size_t i = 0; i < 512; ++i) next[i] = 0;
+            *entry = frame | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+            added[added_count++] = entry;
+        }
+        table = (uint64_t*)P2V(*entry & ~0xFFFULL);
     }
-
-    /* 2. PDPT -> PD */
-    uint64_t* pd;
-    if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) {
-        uint64_t pd_phys = pmm_alloc_frame();
-        if (!pd_phys) return -1;
-        pd = (uint64_t*) P2V(pd_phys);
-        for (int i = 0; i < 512; i++) pd[i] = 0;
-        pdpt[pdpt_idx] = pd_phys | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pd = (uint64_t*) P2V(pdpt[pdpt_idx] & ~0xFFFULL);
-    }
-
-    /* 3. PD -> PT */
-    uint64_t* pt;
-    if (!(pd[pd_idx] & PAGE_PRESENT)) {
-        uint64_t pt_phys = pmm_alloc_frame();
-        if (!pt_phys) return -1;
-        pt = (uint64_t*) P2V(pt_phys);
-        for (int i = 0; i < 512; i++) pt[i] = 0;
-        pd[pd_idx] = pt_phys | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pt = (uint64_t*) P2V(pd[pd_idx] & ~0xFFFULL);
-    }
-
-    /* 4. PT entry */
-    pt[pt_idx] = (frame_phys & ~0xFFFULL) | pte_flags;
+    table[pt_idx] = (frame_phys & ~0xFFFULL) | pte_flags;
+    irq_restore(flags);
     return 0;
 }
 
 uint64_t vmm_map_user_page(address_space_t* as, uint64_t vaddr) {
-    uint64_t frame_phys = pmm_alloc_frame();
+    uint64_t frame_phys = pmm_alloc_agent_frame(as->agent_id, "memory: initial user page");
     if (!frame_phys) return 0;
     if (vmm_map_page(as, vaddr, frame_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER | PAGE_NX) != 0) {
         pmm_unref(frame_phys);

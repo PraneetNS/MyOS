@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "vfs.h"
 #include "kmutex.h"
+#include "agent.h"
 
 #define TMPFS_MAX_BLOCKS 16
 #define TMPFS_PAGES_PER_BLOCK 1024 /* 1024 * 4KB = 4MB per block, up to 64MB per file */
@@ -25,8 +26,11 @@ typedef struct tmpfs_dirent {
 typedef struct tmpfs_fs {
     uint32_t used_frames;
     uint32_t max_frames;
+    uint32_t agent_frames[MAX_AGENTS];
     kmutex_t lock;
     struct tmpfs_node* root;
+    struct tmpfs_node* files;
+    struct tmpfs_fs* next;
 } tmpfs_fs_t;
 
 typedef struct tmpfs_node {
@@ -49,6 +53,8 @@ typedef struct tmpfs_node {
 
     /* Sparse frame array: two-level table (if type == TMPFS_NODE_REG) */
     uint64_t* page_blocks[TMPFS_MAX_BLOCKS];
+    struct tmpfs_node* prev_file;
+    struct tmpfs_node* next_file;
 
     /* Socket pointer (if type == TMPFS_NODE_SOCK) */
     void* sock_data;
@@ -59,8 +65,9 @@ typedef struct tmpfs_node {
 
 void tmpfs_init(void);
 int tmpfs_mount(const char* mount_path);
-uint64_t tmpfs_get_or_alloc_frame(tmpfs_node_t* node, uint32_t page_idx, int allocate, int* err_out);
-uint64_t tmpfs_get_frame(tmpfs_node_t* node, uint32_t page_idx);
+void tmpfs_reclaim_agent(int agent_id);
+int tmpfs_map_shared_page(tmpfs_node_t* node, uint64_t offset, address_space_t* as,
+                          uint64_t address, uint64_t pte_flags);
 void tmpfs_node_ref(tmpfs_node_t* node);
 void tmpfs_node_unref(tmpfs_node_t* node);
 

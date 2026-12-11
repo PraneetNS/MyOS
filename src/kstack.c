@@ -39,8 +39,11 @@ void kstack_init(void) {
                   (unsigned long long)KSTACK_AREA_BASE);
 }
 
-int kstack_alloc(int slot, uint8_t** out_base, uint64_t* out_top) {
+int kstack_alloc(int slot, int agent_id, uint8_t** out_base, uint64_t* out_top) {
     if (slot < 0 || slot >= MAX_PROCESSES) return -1;
+#ifdef MYOS_MUTATE_MEM_KSTACK
+    agent_id = 0;
+#endif
 
     uint64_t slot_base = KSTACK_AREA_BASE + (uint64_t)slot * KSTACK_SLOT_SIZE;
     uint64_t stack_base = slot_base + KSTACK_GUARD_SIZE;
@@ -78,17 +81,9 @@ int kstack_alloc(int slot, uint8_t** out_base, uint64_t* out_top) {
         uint64_t* p_pt = get_or_alloc_table(&p_pd[c_idx]);
         if (!p_pt) return -1;
 
-        uint64_t frame = pmm_alloc_frame();
+        uint64_t frame = pmm_alloc_agent_frame(agent_id, "memory: kernel stack");
         if (!frame) {
-            /* Cleanup already allocated frames in this slot */
-            for (uint64_t j = 0; j < i; j++) {
-                uint64_t clean_va = stack_base + j * 4096ULL;
-                uint64_t clean_t_idx = (clean_va >> 12) & 0x1FFULL;
-                uint64_t f = p_pt[clean_t_idx] & ~0xFFFULL;
-                if (f) pmm_free_frame(f);
-                p_pt[clean_t_idx] = 0;
-                invlpg_page(clean_va);
-            }
+            kstack_free(slot);
             return -1;
         }
 

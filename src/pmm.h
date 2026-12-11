@@ -9,6 +9,8 @@
 void     pmm_init(uint64_t mb_info_addr);
 uint64_t pmm_alloc_frame(void);   /* returns physical address of a free 4KB frame with refcount=1, or 0 */
 uint64_t pmm_alloc_contiguous_frames(size_t count);
+uint64_t pmm_alloc_agent_frame(int agent_id, const char* detail);
+int      pmm_frame_agent_id(uint64_t phys_addr);
 uint64_t pmm_alloc_frame_low(void); /* allocates a frame guaranteed below 4GB for legacy virtio DMA */
 void     pmm_free_frame(uint64_t phys_addr);
 void     pmm_free_contiguous_frames(uint64_t phys_addr, size_t count);

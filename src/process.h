@@ -221,7 +221,7 @@ void kernel_idle_task(void);
 process_t* process_spawn_by_name(const char* name, int parent_pid);
 process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64_t image_size, int parent_pid, vnode_t* vn);
 void process_destroy(process_t* p);
-process_t* process_fork(process_t* parent, const struct registers* parent_regs);
+process_t* process_fork(process_t* parent, const struct registers* parent_regs, int* error);
 int process_clone(process_t* parent, unsigned long clone_flags, void* child_stack, int* ptid, int* ctid, unsigned long newtls, const struct registers* parent_regs, process_t** out_child);
 
 #endif

@@ -921,8 +921,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_FORK:
         case __NR_vfork: {
             process_t* me = scheduler_current();
-            process_t* child = process_fork(me, regs->raw);
-            regs->eax = child ? (uint64_t) child->pid : (uint64_t) -EAGAIN;
+            int error;
+            process_t* child = process_fork(me, regs->raw, &error);
+            regs->eax = child ? (uint64_t) child->pid : (uint64_t) error;
             break;
         }
 
@@ -974,7 +975,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             pipe_t* p = 0;
-            err = pipe_create(&p);
+            err = pipe_create(me->agent_id, &p);
             if (err != 0) {
                 if (me->agent_id > 0) { agent_uncharge_open_fd(me->agent_id); agent_uncharge_open_fd(me->agent_id); }
                 regs->eax = (uint32_t) err;
@@ -1420,7 +1421,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             uint64_t t_map_start = rdtsc_cycles();
             uint64_t t0 = t_map_start;
-            address_space_t new_as = vmm_create_address_space();
+            address_space_t new_as = vmm_create_address_space(me->agent_id);
             uint64_t t_pml4 = rdtsc_cycles() - t0;
             if (!new_as.pml4) {
                 if (interp_buf) kfree(interp_buf);
@@ -1702,9 +1703,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 for (uint64_t va = new_page; va < old_page; va += 4096) {
                     vmm_unmap_user_page(&me->as, va);
                 }
-                if (me->agent_id > 0 && old_page > new_page) {
-                    agent_uncharge_mem(me->agent_id, (uint32_t)((old_page - new_page) >> 12));
-                }
             } else if (new_break > cur_break && me->agent_id > 0) {
                 uint64_t old_page = (cur_break + 4095ULL) & ~4095ULL;
                 uint64_t new_page = (new_break + 4095ULL) & ~4095ULL;
@@ -1714,7 +1712,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         regs->eax = cur_break;
                         break;
                     }
-                    agent_charge_mem(me->agent_id, (uint32_t)add_pages);
                 }
             }
 
@@ -3760,9 +3757,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if ((vma_flags & (VMA_FLAG_ANON | VMA_FLAG_SHARED)) == (VMA_FLAG_ANON | VMA_FLAG_SHARED)) {
                 uint32_t pte_flags = PAGE_PRESENT | PAGE_USER;
                 if (prot & PROT_WRITE) pte_flags |= PAGE_WRITE;
+                int owner = me->agent_id;
+#ifdef MYOS_MUTATE_MEM_SHARED
+                owner = 0;
+#endif
                 int alloc_fail = 0;
                 for (uint64_t va = target_addr; va < target_addr + len; va += 4096) {
-                    uint64_t fp = pmm_alloc_frame();
+                    uint64_t fp = pmm_alloc_agent_frame(owner, "memory: shared anonymous page");
                     if (!fp) {
                         alloc_fail = 1;
                         break;
@@ -3781,9 +3782,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            if ((flags & MAP_ANON) && me && me->agent_id > 0) {
-                agent_charge_mem(me->agent_id, (uint32_t)(len >> 12));
-            }
             regs->eax = target_addr;
             break;
         }
@@ -3798,9 +3796,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
             int r = vma_unmap_range(me, addr, len);
-            if (r == 0 && me && me->agent_id > 0) {
-                agent_uncharge_mem(me->agent_id, (uint32_t)((len + 4095ULL) >> 12));
-            }
             regs->eax = (uint64_t) r;
             break;
         }

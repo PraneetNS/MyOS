@@ -12,7 +12,7 @@
 struct process;
 
 void   kstack_init(void);
-int    kstack_alloc(int slot, uint8_t** out_base, uint64_t* out_top);
+int    kstack_alloc(int slot, int agent_id, uint8_t** out_base, uint64_t* out_top);
 void   kstack_free(int slot);
 size_t kstack_get_hwm(struct process* p);
 int    is_kstack_guard_fault(uint64_t fault_addr, struct process* p);

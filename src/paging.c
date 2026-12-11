@@ -31,6 +31,14 @@ static volatile int test_smep_active = 0;
 static volatile int test_smep_fault_occurred = 0;
 static volatile uint64_t test_smep_resume_rip = 0;
 
+static void page_fault_out_of_memory(struct registers* regs, int in_uaccess) {
+    if (in_uaccess) {
+        regs->rip = (uint64_t)copy_user_fault;
+        return;
+    }
+    scheduler_exit_current(139);
+}
+
 static void page_fault_handler(struct registers* regs) {
     uint64_t faulting_addr;
     asm volatile ("mov %%cr2, %0" : "=r"(faulting_addr));
@@ -92,11 +100,16 @@ static void page_fault_handler(struct registers* regs) {
                             /* Deliberate canary bug: grant write access without copying COW frame */
                             pt[pt_idx] = old_frame | flags | nx;
 #else
-                            uint64_t new_frame = pmm_alloc_frame();
+                            int owner = proc->agent_id;
+#ifdef MYOS_MUTATE_MEM_COW
+                            owner = 0;
+#endif
+                            uint64_t new_frame = pmm_alloc_agent_frame(owner, "memory: COW copy");
                             if (!new_frame) {
                                 irq_restore(cow_flags);
                                 serial_printf("[pf] OOM during COW write fault for PID %d\n", proc->pid);
-                                scheduler_exit_current(139);
+                                page_fault_out_of_memory(regs, in_uaccess);
+                                return;
                             }
                             const uint8_t* src_ptr = (const uint8_t*) P2V(old_frame);
                             uint8_t* dst_ptr = (uint8_t*) P2V(new_frame);
@@ -166,29 +179,16 @@ static void page_fault_handler(struct registers* regs) {
                     }
 
                     if (vma->flags & VMA_FLAG_SHARED) {
-                        uint32_t page_idx = (uint32_t)(file_offset / FRAME_SIZE);
-                        int alloc_err = 0;
-                        uint64_t frame_phys = tmpfs_get_or_alloc_frame(tnode, page_idx, 1, &alloc_err);
-                        if (!frame_phys || alloc_err != 0) {
+                        uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
+                        if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
+                        if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
+                        if (tmpfs_map_shared_page(tnode, file_offset, &proc->as, page_va, pte_flags) != 0) {
                             if (from_usermode) {
                                 sig_send(proc, SIGBUS);
                                 signal_handle_pending(regs);
                                 return;
                             }
-                            if (in_uaccess) {
-                                regs->rip = (uint64_t) copy_user_fault;
-                                return;
-                            }
-                        }
-
-                        pmm_ref(frame_phys);
-                        uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
-                        if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
-                        if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
-
-                        if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
-                            pmm_unref(frame_phys);
-                            scheduler_exit_current(139);
+                            page_fault_out_of_memory(regs, in_uaccess);
                             return;
                         }
 
@@ -201,10 +201,20 @@ static void page_fault_handler(struct registers* regs) {
                 uint64_t pf_bh_before = 0, pf_bm_before = 0;
                 bcache_get_stats(&pf_bh_before, &pf_bm_before);
 
-                uint64_t frame_phys = pmm_alloc_frame();
+                int stack = (vma->flags & VMA_FLAG_STACK) != 0;
+                int owner = proc->agent_id;
+#ifdef MYOS_MUTATE_MEM_STACK
+                if (stack) owner = 0;
+#endif
+#ifdef MYOS_MUTATE_MEM_DEMAND
+                if (!stack) owner = 0;
+#endif
+                uint64_t frame_phys = pmm_alloc_agent_frame(owner, stack ? "memory: user stack growth"
+                                                                       : "memory: demand page");
                 if (!frame_phys) {
                     serial_printf("[pf] OOM: cannot allocate frame for PID %d\n", proc->pid);
-                    scheduler_exit_current(139);
+                    page_fault_out_of_memory(regs, in_uaccess);
+                    return;
                 }
 
                 uint8_t* page_ptr = (uint8_t*) P2V(frame_phys);
@@ -237,7 +247,8 @@ static void page_fault_handler(struct registers* regs) {
                 if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
                     irq_restore(mf);
                     pmm_unref(frame_phys);
-                    scheduler_exit_current(139);
+                    page_fault_out_of_memory(regs, in_uaccess);
+                    return;
                 }
 
                 invlpg_page(page_va);
