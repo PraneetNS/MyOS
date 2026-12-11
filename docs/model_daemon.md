@@ -184,3 +184,9 @@ MyOS v0.10.0 adds a real CPU-only static musl **`llama.cpp` (`b5092`)** backend 
 The exact-call failures in the scripted set include confusion between `mem.put` and `fs.write`. Treat Qwen2.5-0.5B as suitable for scripted demonstrations with review. This run gives insufficient evidence for unattended agent work. [Raw prompts and outputs, GBNF off](evals/qwen-0.5b-30-grammar-off.jsonl) · [Raw prompts and outputs, GBNF on](evals/qwen-0.5b-30-grammar-on.jsonl)
 
 The fixed 100-task evaluation covers nested arguments, enum selection, optional fields, ordered call sequences, and adversarial phrasing. The held-out set uses templated tasks and scores generated plans. It executes no tools. Run either set with `bash tools/run_llama_eval.sh MODEL_NAME GGUF_FILE 30|100 OUTPUT_DIR`, substituting the task count. The runner keeps the generated cases, original guest output, scored records, and serial transcript.
+
+| Held-out model (Q4_K_M) | Mode | Valid JSON | Exact tool and arguments | Generation tok/s | Estimated RAM |
+|:---|:---|---:|---:|---:|---:|
+| Qwen2.5-0.5B | GBNF off | 19/100 | 3/100 | 11.17 | 492 MiB |
+
+The unconstrained 0.5B result is too low for reliable tool selection on this held-out set. Exact plans require every tool, argument, and step to match. [Raw held-out prompts and outputs, GBNF off](evals/qwen-0.5b-100-grammar-off.jsonl)
