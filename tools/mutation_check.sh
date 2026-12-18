@@ -128,9 +128,11 @@ done
 touch "$previous"
 make -j"$(nproc)" > /dev/null 2>&1
 
+bash tools/test_flow_mutants.sh || ALL_MUTANTS_PASSED=0
+
 echo ""
 if [ "$ALL_MUTANTS_PASSED" -eq 1 ]; then
-    echo "MUTATION_CHECK_ALL_PASSED: ${#MUTATIONS[@]} policy mutations and ${#MEMORY_MUTATIONS[@]} memory mutations detected."
+    echo "MUTATION_CHECK_ALL_PASSED: ${#MUTATIONS[@]} policy mutations and ${#MEMORY_MUTATIONS[@]} memory mutations and flow mutations detected."
     exit 0
 else
     echo "MUTATION_CHECK_FAILED: One or more mutants survived or caused unexpected failures."

@@ -967,6 +967,12 @@ run_session_29() {
     record_pass "29" "OpenSSL 3.4.0, CA Bundle, Ed25519 mpkg Package Manager & 20-Seed Fault Injection" "$(( $(date +%s) - T0 ))"
 }
 
+run_session_30() {
+    local T0=$(date +%s)
+    MYOS_DISK="$BASE_DISK" bash tools/test_flow.sh || return 1
+    record_pass "30" "Kernel IFC propagation and direct network sink" "$(( $(date +%s) - T0 ))"
+}
+
 # =============================================================================
 # Parallel scheduler (per-worker disk copies, zero shared state)
 # =============================================================================
@@ -978,7 +984,7 @@ if [ -n "${MYOS_SESSIONS:-}" ]; then
     read -r -a WORK_UNITS <<< "$MYOS_SESSIONS"
 else
     # Order longest tasks first for optimal parallel packing
-    WORK_UNITS=(1_4 28 27 29 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
+    WORK_UNITS=(1_4 28 27 29 30 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
 fi
 
 echo "[SUITE] Running ${#WORK_UNITS[@]} session unit(s) with MYOS_JOBS=$MAX_JOBS (KVM=$([ -r /dev/kvm ] && [ -w /dev/kvm ] && [ "${MYOS_NO_KVM:-0}" != "1" ] && echo yes || echo no))"
@@ -1043,7 +1049,7 @@ echo ""
 echo "============================================================"
 echo "ONE-LINE-PER-SESSION SUMMARY"
 echo "============================================================"
-CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29)
+CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30)
 for s in "${CANONICAL_ORDER[@]}"; do
     if [ -f "$WORKDIR/status_${s}.txt" ]; then
         cat "$WORKDIR/status_${s}.txt"
