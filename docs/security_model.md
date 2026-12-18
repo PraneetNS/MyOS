@@ -224,3 +224,7 @@ At agent creation (`agentctl` / `SYS_AGENT_CREATE`), humans assign one of 5 narr
 
 
 
+
+## R1 information-flow control (development)
+
+The kernel now records monotone 32-bit thread-group labels, propagates them through pipes, AF_UNIX streams and tmpfs I/O, and checks tainted agent requests at direct AF_INET socket entry points. Filesystem persistence, shared writable memory, delegated Intent Bus sinks and declassification are pending. See [current rules and limitations](flow_control.md).

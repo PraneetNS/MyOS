@@ -4,6 +4,15 @@ Welcome to the MyOS project roadmap! This document outlines upcoming milestones 
 
 ---
 
+## Research milestones
+
+- **R1 - Information-flow control and MyOS-Dojo**. Extend the kernel label foundation to persistent sources, delegated sensitive sinks, approval-aware declassification, planner/quarantined agents, and a measured adversarial benchmark. See [current IFC coverage](flow_control.md) and [benchmark assessment](benchmark.md).
+- **R2 - MCP and A2A compatibility**. Expose existing skill semantics through interoperable protocols with explicit permission manifests.
+- **R3 - Agent-aware LLM scheduler**. Coordinate model work with agent budgets, KV-cache management, and generation snapshot/restore.
+- **R4 - Native copy-on-write filesystem**. Support undoable actions and a replayable flight recorder.
+
+---
+
 ## 🎯 Short-Term Milestones (Phase 7: Developer Experience & Multi-Agent Collaboration)
 
 - **Hierarchical Agent IPC**: Enable child agents to establish private IPC channels back to parent agents with strict capability delegation.
