@@ -16,6 +16,7 @@
 #include "kmutex.h"
 #include "tty.h"
 #include "agent.h"
+#include "flow.h"
 #include "random.h"
 #include "kstack.h"
 #include "uaccess.h"
@@ -369,6 +370,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     tg->heap_mapped_up_to = tg->heap_end;
     tg->ppid = parent_pid;
     tg->agent_id = agent_id;
+    tg->flow_taint = flow_process_labels(parent);
     tg->rlim_nofile_cur = MAX_FDS;
     tg->rlim_nofile_max = MAX_FDS;
     tg->signalfd_wait = 0;
@@ -571,6 +573,9 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
     tg->pgid = parent->pgid;
     tg->sid = parent->sid;
     tg->agent_id = parent->agent_id;
+#ifndef MYOS_MUTATE_FLOW_FORK
+    tg->flow_taint = flow_process_labels(parent);
+#endif
     tg->rlim_nofile_cur = (parent->group && parent->group->rlim_nofile_cur > 0) ? parent->group->rlim_nofile_cur : MAX_FDS;
     tg->rlim_nofile_max = (parent->group && parent->group->rlim_nofile_max > 0) ? parent->group->rlim_nofile_max : MAX_FDS;
     tg->signalfd_wait = 0;
@@ -745,6 +750,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         tg->pgid = parent->pgid;
         tg->sid = parent->sid;
         tg->agent_id = parent->agent_id;
+        tg->flow_taint = flow_process_labels(parent);
         tg->rlim_nofile_cur = (parent->group && parent->group->rlim_nofile_cur > 0) ? parent->group->rlim_nofile_cur : MAX_FDS;
         tg->rlim_nofile_max = (parent->group && parent->group->rlim_nofile_max > 0) ? parent->group->rlim_nofile_max : MAX_FDS;
         tg->signalfd_wait = 0;

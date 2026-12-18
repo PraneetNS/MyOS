@@ -11,6 +11,7 @@ typedef struct pipe {
     uint32_t head;
     uint32_t tail;
     uint32_t count;
+    uint32_t flow_labels;
     int reader_count;
     int writer_count;
     int read_wait;   /* address used as wait channel for blocked readers */

@@ -74,6 +74,7 @@ typedef struct unix_ring {
     uint32_t head;
     uint32_t tail;
     uint32_t count;
+    uint32_t flow_labels;
     int read_wait;
     int write_wait;
 } unix_ring_t;

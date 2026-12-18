@@ -12,6 +12,7 @@
 #include "epoll.h"
 #include "futex.h"
 #include "agent.h"
+#include "flow.h"
 #include "pci.h"
 #include "netdev.h"
 #include "arp.h"
@@ -1287,6 +1288,8 @@ static int proc_agent_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, ui
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), s_proc_agent_info.name);
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\nPrincipal:\t");
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), s_proc_agent_info.principal);
+    append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\nFlowTaint:\t");
+    append_uint(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), flow_agent_labels(slot + 1));
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\nState:\t");
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), st_str);
     append_str(s_proc_agent_text, &pos, sizeof(s_proc_agent_text), "\nOwnerPid:\t");

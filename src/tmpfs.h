@@ -39,6 +39,7 @@ typedef struct tmpfs_node {
     uint32_t mode;
     uint32_t ino;
     uint32_t nlink;
+    uint32_t flow_labels;
     int refcount;
     uint32_t atime;
     uint32_t mtime;

@@ -224,6 +224,12 @@ def check_hook(hook, code):
                 "MAX_POLL_CHANNELS",
             )
         )
+    if hook == "SC_HOOK_FLOW_NET":
+        return "flow_check_network(" in code
+    if hook == "SC_HOOK_FLOW_QUERY":
+        return all(k in code for k in ("flow_process_labels(me)", "fd_get_ref(me, fd)", "flow_object_labels(of, &labels)", "copy_to_user"))
+    if hook == "SC_HOOK_FLOW_ADD":
+        return "flow_taint_process(me," in code
     if hook == "SC_HOOK_SELF_ONLY":
         return True
     return False
@@ -238,6 +244,9 @@ def main():
         ROOT / "src/signal.c",
         ROOT / "src/vma.c",
         ROOT / "src/epoll.c",
+        ROOT / "src/vfs.c",
+        ROOT / "src/socket.c",
+        ROOT / "src/flow.c",
     )
 
     gaps = []

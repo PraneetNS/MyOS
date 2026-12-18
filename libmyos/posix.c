@@ -1,4 +1,5 @@
 #include "syscall.h"
+#include "include/flow.h"
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1150,6 +1151,14 @@ int net_daemon_register(void) {
 int agent_charge_net(int agent_id, uint32_t bytes) {
     int ret = __syscall2(SYS_AGENT_CHARGE_NET, (long)agent_id, (long)bytes);
     return __check_syscall_err(ret);
+}
+
+int flow_query(int fd, uint32_t* labels) {
+    return __check_syscall_err(__syscall2(SYS_FLOW_QUERY, (long)fd, (long)labels));
+}
+
+int flow_add(uint32_t labels) {
+    return __check_syscall_err(__syscall1(SYS_FLOW_ADD, (long)labels));
 }
 
 int agent_net_left(int agent_id) {

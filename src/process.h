@@ -103,6 +103,7 @@ typedef struct thread_group {
     uint64_t aslr_pie_offset;
 
     int agent_id;
+    uint32_t flow_taint;               /* Monotone IFC labels shared by the thread group */
     uint32_t cpu_ticks_total;           /* Aggregated CPU ticks */
     uint32_t umask_val;
     uint32_t rlim_nofile_cur;           /* Soft RLIMIT_NOFILE */

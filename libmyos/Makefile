@@ -21,7 +21,7 @@ setjmp_alias.o: setjmp_alias.S
 stubs.o: stubs.c syscall.h
 	$(CC) $(CFLAGS) -c stubs.c -o stubs.o
 
-posix.o: posix.c syscall.h include/dirent.h
+posix.o: posix.c syscall.h include/dirent.h include/myos_syscalls.h include/flow.h
 	$(CC) $(CFLAGS) -c posix.c -o posix.o
 
 net.o: net.c syscall.h

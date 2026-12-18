@@ -34,6 +34,7 @@
 #include "pty.h"
 #include "random.h"
 #include "agent.h"
+#include "flow.h"
 #include "futex.h"
 #include "epoll.h"
 #include "stress.h"
@@ -3782,6 +3783,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
+#ifndef MYOS_MUTATE_FLOW_MMAP
+            if (file && tmpfs_is_tmpfs_vnode(file)) {
+                tmpfs_node_t* node = file->fs_data;
+                flow_taint_process(me, __atomic_load_n(&node->flow_labels, __ATOMIC_RELAXED));
+            }
+#endif
             regs->eax = target_addr;
             break;
         }
@@ -5703,6 +5710,40 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             int ret = agent_net_left(agent_id);
             regs->eax = (uint32_t) ret;
+            break;
+        }
+
+        case SYS_FLOW_QUERY: {
+            process_t* me = scheduler_current();
+            int fd = (int)regs->ebx;
+            flow_labels_t labels;
+            if (!me || !me->group || fd < -1 || fd >= MAX_FDS) {
+                regs->eax = (uint64_t)-EBADF;
+                break;
+            }
+            if (fd == -1) {
+                labels = flow_process_labels(me);
+            } else {
+                open_file_t* of = fd_get_ref(me, fd);
+                if (!of) { regs->eax = (uint64_t)-EBADF; break; }
+                int result = flow_object_labels(of, &labels);
+                open_file_unref(of);
+                if (result) { regs->eax = (uint64_t)result; break; }
+            }
+            flow_labels_t* out = (flow_labels_t*)regs->ecx;
+            if (!out || validate_user_buffer(out, sizeof(labels), 1) != 0 ||
+                copy_to_user(out, &labels, sizeof(labels)) != 0) {
+                regs->eax = (uint64_t)-EFAULT;
+            } else {
+                regs->eax = 0;
+            }
+            break;
+        }
+        case SYS_FLOW_ADD: {
+            process_t* me = scheduler_current();
+            if (!me || !me->group) { regs->eax = (uint64_t)-EINVAL; break; }
+            flow_taint_process(me, (flow_labels_t)regs->ebx);
+            regs->eax = 0;
             break;
         }
 

@@ -202,6 +202,8 @@
 #define SYS_AGENT_NET_LEFT         1016
 #define SYS_NET_DAEMON_REGISTER    1017
 #define SYS_TEST_HARDENING         1018
+#define SYS_FLOW_QUERY             1019
+#define SYS_FLOW_ADD               1022
 
 /* Native POSIX aliases mapped to Linux syscall numbers */
 #define SYS_READ         __NR_read

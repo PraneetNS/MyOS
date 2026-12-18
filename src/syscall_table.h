@@ -52,6 +52,9 @@ _Static_assert(SC_POLICY_NONE == 0, "SC_POLICY_NONE must be 0");
 #define SC_HOOK_AGENT_GATE  (1U << 4)  /* Explicit me->agent_id > 0 restriction / host-only gate */
 #define SC_HOOK_WX_CHECK    (1U << 5)  /* W^X / CAP_EXEC enforcement */
 #define SC_HOOK_FD_CHECK    (1U << 6)  /* Per-process FD table / agent resource cap check */
+#define SC_HOOK_FLOW_NET    (1U << 8)  /* Direct network IFC gate */
+#define SC_HOOK_FLOW_QUERY  (1U << 9)  /* Current thread group / owned descriptor labels */
+#define SC_HOOK_FLOW_ADD    (1U << 10) /* Monotonic self-taint operation */
 #define SC_HOOK_SELF_ONLY   (1U << 7)  /* Self-only operation / audited stub (-ENOSYS/-EPERM) */
 
 /* Allowed agent syscall allowlist profiles (aligned with AGENT_SC_PROFILE_* in agent.h) */

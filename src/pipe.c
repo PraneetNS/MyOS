@@ -8,6 +8,7 @@
 #include "io.h"
 #include "stress.h"
 #include "agent.h"
+#include "flow.h"
 #include "pmm.h"
 
 #define PIPE_BUFFER_PAGES ((PIPE_CAPACITY + FRAME_SIZE - 1) / FRAME_SIZE)
@@ -46,6 +47,7 @@ int pipe_create(int agent_id, pipe_t** out_pipe) {
     p->head = 0;
     p->tail = 0;
     p->count = 0;
+    p->flow_labels = 0;
     p->reader_count = 1;
     p->writer_count = 1;
     p->read_wait = 0;
@@ -68,6 +70,9 @@ int pipe_read(pipe_t* p, void* buf, uint32_t count, int nonblock) {
         STRESS_PREEMPT("pipe_read_before_sleep", 6);
         uint64_t f = irq_save();
         if (p->count > 0) {
+#ifndef MYOS_MUTATE_FLOW_PIPE_READ
+            flow_taint_process(scheduler_current(), p->flow_labels);
+#endif
             while (read_bytes < count && p->count > 0) {
                 dst[read_bytes++] = p->buffer[p->tail];
                 p->tail = (p->tail + 1) % PIPE_CAPACITY;
@@ -131,6 +136,9 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
             scheduler_sleep_channel_irq(&p->write_wait, f);
             continue;
         }
+#ifndef MYOS_MUTATE_FLOW_PIPE_WRITE
+        p->flow_labels |= flow_process_labels(scheduler_current());
+#endif
         while (written < count && p->count < PIPE_CAPACITY) {
 #ifdef MYOS_CANARY_PIPE_DROP
             /* Deliberate canary bug: silently drop final byte on multi-byte writes */

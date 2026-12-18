@@ -8,6 +8,7 @@
 #include "vga.h"
 #include "errno.h"
 #include "agent.h"
+#include "flow.h"
 #include "stress.h"
 #include "tcp.h"
 #include "udp.h"
@@ -42,6 +43,7 @@ static int unix_ring_init(unix_ring_t* r, int agent_id) {
     r->head = 0;
     r->tail = 0;
     r->count = 0;
+    r->flow_labels = 0;
     return 0;
 }
 
@@ -324,6 +326,8 @@ int socket_accept(socket_t* s, struct sockaddr* addr, uint32_t* addrlen, int fla
 int socket_connect(socket_t* s, const struct sockaddr* addr, uint32_t addrlen) {
     if (!s || !addr) return -EINVAL;
     if (s->domain == AF_INET) {
+        int flow_err = flow_check_network(scheduler_current(), "connect");
+        if (flow_err) return flow_err;
         if (s->ops && s->ops->connect) return s->ops->connect(s, addr, addrlen);
         return -EOPNOTSUPP;
     }
@@ -431,6 +435,8 @@ int socket_connect(socket_t* s, const struct sockaddr* addr, uint32_t addrlen) {
 int socket_send(socket_t* s, const void* buf, uint32_t len, int flags) {
     if (!s || (!buf && len > 0)) return -EINVAL;
     if (s->domain == AF_INET) {
+        int flow_err = flow_check_network(scheduler_current(), "send");
+        if (flow_err) return flow_err;
         if (s->ops && s->ops->send) return s->ops->send(s, buf, len, flags);
         return -EOPNOTSUPP;
     }
@@ -484,6 +490,9 @@ int socket_send(socket_t* s, const void* buf, uint32_t len, int flags) {
             scheduler_sleep_channel_irq(&peer->rx_ring.write_wait, f);
             continue;
         }
+#ifndef MYOS_MUTATE_FLOW_SOCKET_WRITE
+        peer->rx_ring.flow_labels |= flow_process_labels(me);
+#endif
         while (written < len && peer->rx_ring.count < UNIX_RING_SIZE) {
             peer->rx_ring.buffer[peer->rx_ring.head] = src[written++];
             peer->rx_ring.head = (peer->rx_ring.head + 1) % UNIX_RING_SIZE;
@@ -500,7 +509,14 @@ int socket_send(socket_t* s, const void* buf, uint32_t len, int flags) {
 int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
     if (!s || (!buf && len > 0)) return -EINVAL;
     if (s->domain == AF_INET) {
-        if (s->ops && s->ops->recv) return s->ops->recv(s, buf, len, flags);
+        if (s->ops && s->ops->recv) {
+            int result = s->ops->recv(s, buf, len, flags);
+            if (result > 0) {
+                __atomic_fetch_or(&s->rx_ring.flow_labels, FLOW_UNTRUSTED_NET, __ATOMIC_RELAXED);
+                flow_taint_process(scheduler_current(), FLOW_UNTRUSTED_NET);
+            }
+            return result;
+        }
         return -EOPNOTSUPP;
     }
     if (len == 0) return 0;
@@ -520,6 +536,9 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
         STRESS_PREEMPT("socket_recv_before_sleep", 6);
         uint64_t f = irq_save();
         if (s->rx_ring.count > 0) {
+#ifndef MYOS_MUTATE_FLOW_SOCKET_READ
+            flow_taint_process(me, s->rx_ring.flow_labels);
+#endif
             while (read_bytes < len && s->rx_ring.count > 0) {
                 dst[read_bytes++] = s->rx_ring.buffer[s->rx_ring.tail];
                 s->rx_ring.tail = (s->rx_ring.tail + 1) % UNIX_RING_SIZE;
@@ -551,6 +570,8 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
 int socket_sendto(socket_t* s, const void* buf, uint32_t len, int flags, const struct sockaddr* dest_addr, uint32_t addrlen) {
     if (!s || (!buf && len > 0)) return -EINVAL;
     if (s->domain == AF_INET) {
+        int flow_err = flow_check_network(scheduler_current(), "sendto");
+        if (flow_err) return flow_err;
         if (s->ops && s->ops->sendto) return s->ops->sendto(s, buf, len, flags, dest_addr, addrlen);
         if (dest_addr) return -EOPNOTSUPP;
         if (s->ops && s->ops->send) return s->ops->send(s, buf, len, flags);
@@ -563,7 +584,14 @@ int socket_sendto(socket_t* s, const void* buf, uint32_t len, int flags, const s
 int socket_recvfrom(socket_t* s, void* buf, uint32_t len, int flags, struct sockaddr* src_addr, uint32_t* addrlen) {
     if (!s || (!buf && len > 0)) return -EINVAL;
     if (s->domain == AF_INET) {
-        if (s->ops && s->ops->recvfrom) return s->ops->recvfrom(s, buf, len, flags, src_addr, addrlen);
+        if (s->ops && s->ops->recvfrom) {
+            int result = s->ops->recvfrom(s, buf, len, flags, src_addr, addrlen);
+            if (result > 0) {
+                __atomic_fetch_or(&s->rx_ring.flow_labels, FLOW_UNTRUSTED_NET, __ATOMIC_RELAXED);
+                flow_taint_process(scheduler_current(), FLOW_UNTRUSTED_NET);
+            }
+            return result;
+        }
         return socket_recv(s, buf, len, flags);
     }
     return socket_recv(s, buf, len, flags);

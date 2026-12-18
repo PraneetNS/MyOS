@@ -1,0 +1,56 @@
+#include "flow.h"
+#include "process.h"
+#include "pipe.h"
+#include "socket.h"
+#include "tmpfs.h"
+#include "agent.h"
+#include "io.h"
+#include "serial.h"
+#include "errno.h"
+
+flow_labels_t flow_process_labels(const process_t* p) {
+    return p && p->group && p->group->in_use ? __atomic_load_n(&p->group->flow_taint, __ATOMIC_RELAXED) : 0;
+}
+
+void flow_taint_process(process_t* p, flow_labels_t labels) {
+    if (p && p->group && labels)
+        __atomic_fetch_or(&p->group->flow_taint, labels, __ATOMIC_RELAXED);
+}
+
+int flow_object_labels(const open_file_t* of, flow_labels_t* labels) {
+    if (of->type == OPEN_FILE_PIPE && of->pipe)
+        *labels = __atomic_load_n(&((pipe_t*)of->pipe)->flow_labels, __ATOMIC_RELAXED);
+    else if (of->type == OPEN_FILE_SOCKET && of->sock)
+        *labels = __atomic_load_n(&((socket_t*)of->sock)->rx_ring.flow_labels, __ATOMIC_RELAXED);
+    else if (of->type == OPEN_FILE_VNODE && tmpfs_is_tmpfs_vnode(of->vnode))
+        *labels = __atomic_load_n(&((tmpfs_node_t*)of->vnode->fs_data)->flow_labels, __ATOMIC_RELAXED);
+    else
+        return -EOPNOTSUPP;
+    return 0;
+}
+
+flow_labels_t flow_agent_labels(int agent_id) {
+    flow_labels_t labels = 0;
+    uint64_t flags = irq_save();
+    for (int i = 0; i < MAX_PROCESSES; ++i) {
+        process_t* p = process_table_entry(i);
+        if (p && p->state != PROC_UNUSED && p->state != PROC_EXITED && p->agent_id == agent_id)
+            labels |= flow_process_labels(p);
+    }
+    irq_restore(flags);
+    return labels;
+}
+
+int flow_check_network(process_t* p, const char* operation) {
+    flow_labels_t labels = flow_process_labels(p);
+    if (!p || p->agent_id <= 0 || !labels) return 0;
+    int denied = (labels & (FLOW_SECRET | FLOW_UNTRUSTED)) != 0;
+#ifdef MYOS_MUTATE_FLOW_NET
+    denied = 0;
+#endif
+    char detail[64];
+    ksnprintf(detail, sizeof(detail), "flow %s net.%s labels=%08x",
+              denied ? "deny" : "allow", operation, labels);
+    agent_audit_log(p->agent_id, denied ? AUDIT_EVENT_DENIED : AUDIT_EVENT_SYSCALL_ALLOWED_SENSITIVE, detail);
+    return denied ? -EACCES : 0;
+}

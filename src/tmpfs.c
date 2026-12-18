@@ -1,4 +1,5 @@
 #include "tmpfs.h"
+#include "flow.h"
 #include "io.h"
 #include "kheap.h"
 #include "pmm.h"
@@ -356,6 +357,9 @@ static int tmpfs_op_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t 
         bytes_read += chunk;
     }
 
+#ifndef MYOS_MUTATE_FLOW_TMPFS_READ
+    if (bytes_read) flow_taint_process(scheduler_current(), tnode->flow_labels);
+#endif
     kmutex_unlock(&fs->lock);
     return (int) bytes_read;
 }
@@ -390,6 +394,8 @@ static int tmpfs_op_write(vnode_t* node, uint32_t offset, const uint8_t* buf, ui
         node->size = tnode->size;
     }
 
+    if (bytes_written)
+        __atomic_fetch_or(&tnode->flow_labels, flow_process_labels(scheduler_current()), __ATOMIC_RELAXED);
     kmutex_unlock(&fs->lock);
     return bytes_written ? (int)bytes_written : error;
 }
