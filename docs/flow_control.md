@@ -22,7 +22,7 @@ Let `T(p)` be the taint of process thread group `p`, and `L(o)` be the label mas
 - Successful pipe and AF_UNIX stream writes join `T(p)` into the channel's label set before publishing bytes. Reads join the channel labels into `T(p)` before returning data.
 - A tmpfs write joins the writer's labels into the node under the filesystem lock. Reads join the node labels into the reader. The label lives on the inode-like `tmpfs_node_t`, so reopening or linking the same node preserves it.
 - Mapping a labeled tmpfs file joins the node labels into the mapping process when `mmap` succeeds.
-- External IPv4 ingress joins `UNTRUSTED_NET` into incoming packet labels. Local loopback preserves the sending process's labels through internal packet metadata. Accepted TCP/UDP payloads join into the receiving socket's labels; receiving bytes joins those labels into the receiving thread group. The interface identity determines external ingress, avoiding false taint for local Go HTTP servers.
+- External IPv4 ingress joins `UNTRUSTED_NET` into incoming packet labels. Local loopback preserves the sending process's labels through internal packet metadata. Accepted TCP/UDP payloads join into the receiving socket's labels. Receiving bytes joins those labels into the receiving thread group. The interface identity determines external ingress, avoiding false taint for local Go HTTP servers.
 - A newly allocated thread group starts with its parent's labels when spawned, forked, or cloned. Threads in the same group share one atomic label set, and `execve` preserves that group.
 - The self-labeling syscall joins the supplied mask into the caller's labels. No label-removal syscall exists.
 
@@ -63,12 +63,34 @@ bash tools/test_flow_mutants.sh
 
 The flow test covers pipe and AF_UNIX propagation across a process boundary, tmpfs reopen with ordinary read and private mmap, monotonic fork/exec inheritance, clean and labeled UDP loopback, and direct network denial after self-labeling an agent with `SECRET`. It checks the kernel audit entries and recomputes the SHA-256 chain from the serial transcript. The full boot suite includes this as session 30. The mutation harness verifies each selected disabled check against its own expected regression row.
 
-Full R1 completion requires the additional propagation, laundering, approval, role, persistence, overhead, demo, and benchmark tests from the phase plan. No R1 performance or attack-success figures have been established.
+Full R1 completion requires the additional propagation, laundering, approval, role, persistence, overhead, demo, and benchmark tests from the phase plan. No full-phase performance or attack-success figures have been established.
 
-The current focused guest run passed all seven checks and verified 54 chained records. The initial eight IFC mutants each failed their expected row and left the five other rows passing. The new loopback provenance row is included in the updated mutation harness. Evidence from the initial run (terminal line endings and trailing whitespace normalized for Git) is available in [test output](evals/r1-flow-tests.txt), [guest serial transcript](evals/r1-flow-serial.txt), [mutation output](evals/r1-flow-mutants.txt), and [syscall policy audit](evals/r1-flow-policy-audit.txt). These results cover the initial kernel implementation only.
+The current focused guest run passed all seven checks and verified 54 chained records. All nine final IFC mutants each failed their expected row and left the six other rows passing. The full mutation suite detected all 24 existing syscall policy mutants, nine memory-accounting mutants, and nine IFC mutants. Evidence from the final focused runs (terminal line endings and trailing whitespace normalized for Git) is available in [test output](evals/r1-flow-tests.txt), [guest serial transcript](evals/r1-flow-serial.txt), [IFC mutation output](evals/r1-flow-mutants.txt), [complete mutation output](evals/r1-full-mutation.txt), and [syscall policy audit](evals/r1-flow-policy-audit.txt). These results cover the initial kernel implementation only.
+
+## Regression verification
+
+With the required cached guest tools installed and a fresh disk image, three consecutive full-suite runs passed all 27 session units with `MYOS_SKIP_DISK_BUILD=1 MYOS_JOBS=2`: [run 1 (177 seconds)](evals/r1-full-suite-1.txt), [run 2 (168 seconds)](evals/r1-full-suite-2.txt), and [run 3 (172 seconds)](evals/r1-full-suite-3.txt). These include existing Sessions 1-29 and the new Session 30. The [canary suite](evals/r1-full-canary.txt) also detected all six deliberate bugs on the final kernel revision. The earlier validation exposed missing BusyBox-related artifacts and a false external-taint classification on local loopback that broke the Go agent in Session 26. The loopback fix and the fresh disk eliminated those reproducible failures. A later attempt using four parallel workers also missed a Lua pipeline output, which prompted the lower-concurrency sequence and improved failure logging.
 
 ## Microbenchmark
 
 Run `bash tools/measure_flow.sh /path/to/baseline/myos.iso` with the current kernel and disk built. It copies the same disk into separate guests and runs the identical benchmark binary for five samples of 20,000 iterations per operation. It measures virtual TSC cycles per getpid, per pipe or Unix-socket write/read pair, and per tmpfs seek/write/seek/read group. The IFC guest is measured with a clear label mask and with PII taint.
 
-The first run was conducted while other QEMU tests were active. Even getpid, whose handler has no IFC hook, varied by 16.43% across the guests. As a result, the [first-run raw samples](evals/r1-flow-overhead-initial.txt) are a noisy trial and do not establish IFC overhead. A quieter run and the full upstream BusyBox suite comparison are still needed to assess the 5% target.
+The first run was conducted while other QEMU tests were active. Even getpid, whose handler has no IFC hook, varied by 16.43% across the guests. As a result, the [first-run raw samples](evals/r1-flow-overhead-initial.txt) are a noisy trial and do not establish IFC overhead. A repeat pinned both guest configurations to host CPU 15 with `taskset -c 15`. The median of five samples was:
+
+| Operation | Pre-IFC cycles | IFC clean cycles | Change | IFC PII-tainted cycles |
+| --- | ---: | ---: | ---: | ---: |
+| getpid | 1249.23 | 1381.76 | +10.61% | 1469.97 |
+| Pipe roundtrip | 4347.10 | 4392.23 | +1.04% | 4344.40 |
+| Unix socket roundtrip | 3909.81 | 4223.40 | +8.02% | 4316.28 |
+| tmpfs roundtrip | 6224.74 | 5840.57 | -6.17% | 5760.21 |
+
+The [pinned raw samples](evals/r1-flow-overhead-pinned.txt) were collected during other tests and retained for comparison. A final CPU-pinned run after all regression, canary and mutation guests had finished produced the following median cycles per operation.
+
+| Operation | Pre-IFC cycles | IFC clean cycles | Change | IFC PII-tainted cycles |
+| --- | ---: | ---: | ---: | ---: |
+| getpid | 1156.09 | 1324.37 | +14.56% | 1375.13 |
+| Pipe roundtrip | 3536.01 | 4063.78 | +14.93% | 4044.13 |
+| Unix socket roundtrip | 3679.44 | 4146.40 | +12.69% | 4139.36 |
+| tmpfs roundtrip | 4906.97 | 5552.65 | +13.16% | 5824.93 |
+
+The [final raw samples](evals/r1-flow-overhead-quiet.txt) show a similar shift even for getpid. These are observed guest-cycle measurements. The IFC-specific overhead and the 5% whole-workload target remain unestablished, and the full upstream BusyBox suite comparison remains pending.
