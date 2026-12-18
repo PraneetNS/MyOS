@@ -475,7 +475,7 @@ EOF
         grep -q "math: sin(pi/2)=1.0000" "$LOG" && grep -q "Sorted table of 100 elements" "$LOG" && \
         grep -q "File I/O read back line 1: Lua 5.4 file I/O test on MyOS" "$LOG" && \
         grep -q "=== Demo Complete ===" "$LOG" || { echo "FAIL: S8 demo.lua"; return 1; }
-    grep -E -q "(agentctl.elf|argtest.elf)" "$LOG" || { echo "FAIL: S8 lua pipeline"; return 1; }
+    grep -E -q "(agentctl.elf|argtest.elf)" "$LOG" || { echo "FAIL: S8 lua pipeline"; cat "$LOG"; return 1; }
     grep -q "LUA_ERR=1" "$LOG" && grep -q "stack overflow" "$LOG" && grep -q "LUA_RECURSE_ERR=1" "$LOG" || { echo "FAIL: S8 lua errors"; return 1; }
     grep -q "LUA_20MB_ALLOC_OK" "$LOG" || { echo "FAIL: S8 lua 20MB"; return 1; }
     local BASELINE FINAL DIFF
