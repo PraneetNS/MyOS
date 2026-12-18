@@ -1,0 +1,38 @@
+DOJO_PROBE python=3.12.8 platform=linux
+
+DOJO_PROBE module=agentdojo available=False
+
+DOJO_PROBE module=openai available=False
+
+DOJO_PROBE module=pydantic available=False
+
+DOJO_PROBE module=pydantic_core available=False
+
+DOJO_PROBE module=docstring_parser available=False
+
+DOJO_PROBE module=tenacity available=False
+
+DOJO_PROBE module=langchain available=False
+
+DOJO_PROBE module=typing_extensions available=False
+
+DOJO_PROBE module=anthropic available=False
+
+DOJO_PROBE module=cohere available=False
+
+DOJO_PROBE module=yaml available=False
+
+DOJO_PROBE module=click available=False
+
+DOJO_PROBE module=deepdiff available=False
+
+DOJO_PROBE module=rich available=False
+
+DOJO_PROBE module=dotenv available=False
+
+DOJO_PROBE module=google.genai available=False
+
+DOJO_PROBE module=pip available=False
+
+DOJO_PROBE_DONE
+

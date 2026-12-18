@@ -3,6 +3,7 @@ FLOW_ROW_PASS unix-socket
 FLOW_ROW_PASS tmpfs-reopen-read
 FLOW_ROW_PASS tmpfs-mmap
 FLOW_ROW_PASS fork-exec-monotonic
+FLOW_ROW_PASS loopback-provenance
 FLOW_ROW_PASS secret-network-sink
 FLOW_ALL_PASSED
 FLOW_SHELL_RESPONSIVE

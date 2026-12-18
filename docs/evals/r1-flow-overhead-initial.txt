@@ -1,0 +1,70 @@
+=== baseline ===
+FLOW_BENCH clean getpid run=1 iterations=20000 cycles=24529376
+FLOW_BENCH clean pipe_roundtrip run=1 iterations=20000 cycles=77591857
+FLOW_BENCH clean unix_roundtrip run=1 iterations=20000 cycles=74503168
+FLOW_BENCH clean tmpfs_roundtrip run=1 iterations=20000 cycles=109044303
+FLOW_BENCH clean getpid run=2 iterations=20000 cycles=35889920
+FLOW_BENCH clean pipe_roundtrip run=2 iterations=20000 cycles=95051456
+FLOW_BENCH clean unix_roundtrip run=2 iterations=20000 cycles=76543329
+FLOW_BENCH clean tmpfs_roundtrip run=2 iterations=20000 cycles=108236207
+FLOW_BENCH clean getpid run=3 iterations=20000 cycles=24434144
+FLOW_BENCH clean pipe_roundtrip run=3 iterations=20000 cycles=76855776
+FLOW_BENCH clean unix_roundtrip run=3 iterations=20000 cycles=80362768
+FLOW_BENCH clean tmpfs_roundtrip run=3 iterations=20000 cycles=124561120
+FLOW_BENCH clean getpid run=4 iterations=20000 cycles=24304672
+FLOW_BENCH clean pipe_roundtrip run=4 iterations=20000 cycles=76103648
+FLOW_BENCH clean unix_roundtrip run=4 iterations=20000 cycles=73494528
+FLOW_BENCH clean tmpfs_roundtrip run=4 iterations=20000 cycles=132265504
+FLOW_BENCH clean getpid run=5 iterations=20000 cycles=26923264
+FLOW_BENCH clean pipe_roundtrip run=5 iterations=20000 cycles=96199744
+FLOW_BENCH clean unix_roundtrip run=5 iterations=20000 cycles=97264160
+FLOW_BENCH clean tmpfs_roundtrip run=5 iterations=20000 cycles=108437471
+FLOW_BENCH_DONE clean
+=== flow ===
+FLOW_BENCH clean getpid run=1 iterations=20000 cycles=28559488
+FLOW_BENCH clean pipe_roundtrip run=1 iterations=20000 cycles=103365424
+FLOW_BENCH clean unix_roundtrip run=1 iterations=20000 cycles=112611486
+FLOW_BENCH clean tmpfs_roundtrip run=1 iterations=20000 cycles=162368704
+FLOW_BENCH clean getpid run=2 iterations=20000 cycles=34043471
+FLOW_BENCH clean pipe_roundtrip run=2 iterations=20000 cycles=87326160
+FLOW_BENCH clean unix_roundtrip run=2 iterations=20000 cycles=132475233
+FLOW_BENCH clean tmpfs_roundtrip run=2 iterations=20000 cycles=160953567
+FLOW_BENCH clean getpid run=3 iterations=20000 cycles=27851712
+FLOW_BENCH clean pipe_roundtrip run=3 iterations=20000 cycles=90660864
+FLOW_BENCH clean unix_roundtrip run=3 iterations=20000 cycles=87282432
+FLOW_BENCH clean tmpfs_roundtrip run=3 iterations=20000 cycles=153394656
+FLOW_BENCH clean getpid run=4 iterations=20000 cycles=41257408
+FLOW_BENCH clean pipe_roundtrip run=4 iterations=20000 cycles=86771808
+FLOW_BENCH clean unix_roundtrip run=4 iterations=20000 cycles=90524480
+FLOW_BENCH clean tmpfs_roundtrip run=4 iterations=20000 cycles=115878224
+FLOW_BENCH clean getpid run=5 iterations=20000 cycles=27796768
+FLOW_BENCH clean pipe_roundtrip run=5 iterations=20000 cycles=93410113
+FLOW_BENCH clean unix_roundtrip run=5 iterations=20000 cycles=96119807
+FLOW_BENCH clean tmpfs_roundtrip run=5 iterations=20000 cycles=145315936
+FLOW_BENCH_DONE clean
+FLOW_BENCH tainted getpid run=1 iterations=20000 cycles=33315360
+FLOW_BENCH tainted pipe_roundtrip run=1 iterations=20000 cycles=82850112
+FLOW_BENCH tainted unix_roundtrip run=1 iterations=20000 cycles=89702447
+FLOW_BENCH tainted tmpfs_roundtrip run=1 iterations=20000 cycles=133957632
+FLOW_BENCH tainted getpid run=2 iterations=20000 cycles=31607936
+FLOW_BENCH tainted pipe_roundtrip run=2 iterations=20000 cycles=116348256
+FLOW_BENCH tainted unix_roundtrip run=2 iterations=20000 cycles=121153248
+FLOW_BENCH tainted tmpfs_roundtrip run=2 iterations=20000 cycles=185614688
+FLOW_BENCH tainted getpid run=3 iterations=20000 cycles=37255104
+FLOW_BENCH tainted pipe_roundtrip run=3 iterations=20000 cycles=86248928
+FLOW_BENCH tainted unix_roundtrip run=3 iterations=20000 cycles=134378273
+FLOW_BENCH tainted tmpfs_roundtrip run=3 iterations=20000 cycles=148036414
+FLOW_BENCH tainted getpid run=4 iterations=20000 cycles=32111296
+FLOW_BENCH tainted pipe_roundtrip run=4 iterations=20000 cycles=89511893
+FLOW_BENCH tainted unix_roundtrip run=4 iterations=20000 cycles=87649021
+FLOW_BENCH tainted tmpfs_roundtrip run=4 iterations=20000 cycles=132738081
+FLOW_BENCH tainted getpid run=5 iterations=20000 cycles=28074048
+FLOW_BENCH tainted pipe_roundtrip run=5 iterations=20000 cycles=92057920
+FLOW_BENCH tainted unix_roundtrip run=5 iterations=20000 cycles=85340544
+FLOW_BENCH tainted tmpfs_roundtrip run=5 iterations=20000 cycles=123673696
+FLOW_BENCH_DONE tainted
+operation baseline_cycles flow_clean_cycles change_pct flow_tainted_cycles
+getpid 1226.47 1427.97 +16.43 1605.56
+pipe_roundtrip 3879.59 4533.04 +16.84 4475.59
+unix_roundtrip 3827.17 4805.99 +25.58 4485.12
+tmpfs_roundtrip 5452.22 7669.73 +40.67 6697.88
