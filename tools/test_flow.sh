@@ -20,7 +20,7 @@ then
     exit 1
 fi
 tr -d '\r' < "$log" | grep -E '^FLOW_(ROW_|FAIL|ALL_PASSED|SHELL_RESPONSIVE)' || true
-for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic secret-network-sink; do
+for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic loopback-provenance secret-network-sink; do
     grep -q "^FLOW_ROW_PASS $row" "$log" || exit 1
 done
 for sink in connect send sendto; do

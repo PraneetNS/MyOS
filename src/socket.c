@@ -511,10 +511,8 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
     if (s->domain == AF_INET) {
         if (s->ops && s->ops->recv) {
             int result = s->ops->recv(s, buf, len, flags);
-            if (result > 0) {
-                __atomic_fetch_or(&s->rx_ring.flow_labels, FLOW_UNTRUSTED_NET, __ATOMIC_RELAXED);
-                flow_taint_process(scheduler_current(), FLOW_UNTRUSTED_NET);
-            }
+            if (result > 0)
+                flow_taint_process(scheduler_current(), __atomic_load_n(&s->rx_ring.flow_labels, __ATOMIC_RELAXED));
             return result;
         }
         return -EOPNOTSUPP;
@@ -586,10 +584,8 @@ int socket_recvfrom(socket_t* s, void* buf, uint32_t len, int flags, struct sock
     if (s->domain == AF_INET) {
         if (s->ops && s->ops->recvfrom) {
             int result = s->ops->recvfrom(s, buf, len, flags, src_addr, addrlen);
-            if (result > 0) {
-                __atomic_fetch_or(&s->rx_ring.flow_labels, FLOW_UNTRUSTED_NET, __ATOMIC_RELAXED);
-                flow_taint_process(scheduler_current(), FLOW_UNTRUSTED_NET);
-            }
+            if (result > 0)
+                flow_taint_process(scheduler_current(), __atomic_load_n(&s->rx_ring.flow_labels, __ATOMIC_RELAXED));
             return result;
         }
         return socket_recv(s, buf, len, flags);

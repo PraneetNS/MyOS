@@ -29,6 +29,9 @@ static int loopback_send(netdev_t* dev, pbuf_t* pbuf) {
     memcpy(rx_pbuf->payload, pbuf->payload, pbuf->len);
     rx_pbuf->len = pbuf->len;
     rx_pbuf->offset = 0;
+#ifndef MYOS_MUTATE_FLOW_LOOPBACK
+    rx_pbuf->flow_labels = pbuf->flow_labels;
+#endif
 
     dev->rx_packets++;
     dev->rx_bytes += rx_pbuf->len;

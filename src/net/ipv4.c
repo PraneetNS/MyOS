@@ -1,4 +1,5 @@
 #include "ipv4.h"
+#include "flow.h"
 #include "arp.h"
 #include "ethernet.h"
 #include "icmp.h"
@@ -110,6 +111,9 @@ void ipv4_rx(netdev_t* dev, pbuf_t* pbuf) {
         }
     }
 
+    if (!(dev->flags & NETDEV_FLAG_LOOPBACK))
+        pbuf->flow_labels |= FLOW_UNTRUSTED_NET;
+
     size_t hdr_len = ip->ihl * 4;
     pbuf->offset += hdr_len;
     pbuf->len = total_len - hdr_len;
@@ -173,6 +177,7 @@ int ipv4_send(pbuf_t* pbuf, uint32_t dst_ip, uint8_t proto) {
     memcpy(ip_pbuf->payload + sizeof(struct ip_hdr), pbuf->payload + pbuf->offset, pbuf->len);
     ip_pbuf->len = sizeof(struct ip_hdr) + pbuf->len;
     ip_pbuf->offset = 0;
+    ip_pbuf->flow_labels = pbuf->flow_labels;
 
     int ret = ethernet_send(dev, ip_pbuf, dst_mac, ETHERTYPE_IPV4);
     pbuf_free(ip_pbuf);

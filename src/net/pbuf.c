@@ -33,6 +33,7 @@ pbuf_t* pbuf_alloc(void) {
 
     p->len = 0;
     p->offset = 0;
+    p->flow_labels = 0;
     p->refcount = 1;
     p->next = NULL;
 

@@ -107,6 +107,37 @@ static void test_fork_exec(void) {
     wait_ok(child);
 }
 
+static void test_loopback(void) {
+    int receiver = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(receiver >= 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(12346);
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+    CHECK(bind(receiver, (struct sockaddr*)&addr, sizeof(addr)) == 0);
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender >= 0);
+    CHECK(sendto(sender, "a", 1, 0, (struct sockaddr*)&addr, sizeof(addr)) == 1);
+    char ch;
+    CHECK(recv(receiver, &ch, 1, 0) == 1 && ch == 'a');
+    expect_labels(receiver, 0);
+    expect_labels(-1, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(flow_add(FLOW_PII) == 0);
+        CHECK(sendto(sender, "b", 1, 0, (struct sockaddr*)&addr, sizeof(addr)) == 1);
+        _exit(0);
+    }
+    wait_ok(child);
+    expect_labels(-1, 0);
+    expect_labels(receiver, FLOW_PII);
+    CHECK(recv(receiver, &ch, 1, 0) == 1 && ch == 'b');
+    expect_labels(-1, FLOW_PII);
+    close(sender);
+    close(receiver);
+}
+
 static void test_network(void) {
     agent_caps_t caps = {0};
     agent_budget_t budget = {0};
@@ -158,6 +189,7 @@ int main(int argc, char** argv) {
     failures += run("tmpfs-reopen-read", test_tmpfs);
     failures += run("tmpfs-mmap", test_mmap);
     failures += run("fork-exec-monotonic", test_fork_exec);
+    failures += run("loopback-provenance", test_loopback);
     failures += run("secret-network-sink", test_network);
     if (failures == 0) printf("FLOW_ALL_PASSED\n");
     return failures != 0;

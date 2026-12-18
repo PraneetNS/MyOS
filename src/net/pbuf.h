@@ -11,6 +11,7 @@ typedef struct pbuf {
     uint8_t payload[PBUF_PAYLOAD_SIZE];
     uint16_t len;
     uint16_t offset;
+    uint32_t flow_labels; /* Internal packet provenance, never sent on the wire */
     int refcount;
     struct pbuf* next;
 } pbuf_t;

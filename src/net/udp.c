@@ -8,6 +8,7 @@
 #include "serial.h"
 #include "io.h"
 #include "agent.h"
+#include "flow.h"
 #include "pmm.h"
 #include <string.h>
 
@@ -163,6 +164,7 @@ static int udp_sendto(socket_t* sock, const void* buf, uint32_t len, int flags, 
     hdr->checksum = 0;
 
     memcpy(p->payload + sizeof(struct udp_hdr), buf, len);
+    p->flow_labels = flow_process_labels(scheduler_current());
     p->len = sizeof(struct udp_hdr) + len;
     p->offset = 0;
 
@@ -445,6 +447,7 @@ void udp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
             d->ring[d->tail].data_len = data_len;
             d->tail = (d->tail + 1) % UDP_RX_RING_CAP;
             d->queue_count++;
+            target->rx_ring.flow_labels |= pbuf->flow_labels;
             queued = 1;
         }
     }

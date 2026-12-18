@@ -9,6 +9,7 @@
 #include "io.h"
 #include "idt.h"
 #include "agent.h"
+#include "flow.h"
 #include "pmm.h"
 #include <string.h>
 
@@ -141,6 +142,7 @@ static int tcp_send_segment(socket_t* sock, uint8_t flags, uint32_t seq, uint32_
 
     if (data && len > 0) {
         memcpy(p->payload + sizeof(struct tcp_hdr), data, len);
+        p->flow_labels = flow_process_labels(scheduler_current());
     }
 
     uint32_t total_tcp_len = sizeof(struct tcp_hdr) + len;
@@ -1173,6 +1175,7 @@ void tcp_rx(netdev_t* dev, pbuf_t* pbuf, const struct ip_hdr* ip) {
                 }
                 tcb->rcv_nxt += accepted;
                 if (accepted > 0) {
+                    sock->rx_ring.flow_labels |= pbuf->flow_labels;
                     scheduler_wake_channel(&sock->rx_ring.read_wait);
                 }
                 /* Send ACK */

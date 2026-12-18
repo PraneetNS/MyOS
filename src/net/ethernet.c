@@ -63,6 +63,7 @@ int ethernet_send(netdev_t* dev, pbuf_t* pbuf, const uint8_t* dst_mac, uint16_t 
     memcpy(frame->payload + sizeof(struct eth_hdr), pbuf->payload + pbuf->offset, pbuf->len);
     frame->len = sizeof(struct eth_hdr) + pbuf->len;
     frame->offset = 0;
+    frame->flow_labels = pbuf->flow_labels;
 
     int res = dev->send(dev, frame);
     pbuf_free(frame);

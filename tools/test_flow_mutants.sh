@@ -18,6 +18,7 @@ mutants=(
     'FLOW_TMPFS_READ:src/tmpfs.c:tmpfs-reopen-read'
     'FLOW_MMAP:src/syscall.c:tmpfs-mmap'
     'FLOW_FORK:src/process.c:fork-exec-monotonic'
+    'FLOW_LOOPBACK:src/net/netdev.c:loopback-provenance'
     'FLOW_NET:src/flow.c:secret-network-sink'
 )
 failed=0
@@ -33,8 +34,8 @@ for entry in "${mutants[@]}"; do
     fi
     actual=$(awk '/^FLOW_ROW_FAIL / { print $2 }' "$work/$mutant.log")
     pass_count=$(grep -c '^FLOW_ROW_PASS ' "$work/$mutant.log" || true)
-    if [[ "$actual" == "$row" && "$pass_count" == 5 ]]; then
-        echo "$mutant PASS: $actual (5 other rows passed)"
+    if [[ "$actual" == "$row" && "$pass_count" == 6 ]]; then
+        echo "$mutant PASS: $actual (6 other rows passed)"
     else
         echo "$mutant FAIL: expected $row, got $actual ($pass_count other rows passed)"
         cat "$work/$mutant.log"
