@@ -19,9 +19,11 @@ if python3 tools/flow_compile.py "$work/config" "$work/compiled.bin" > "$work/ba
 fi
 grep -F "unknown label 'UNKNOWN_TAG'" "$work/bad.log"
 sed -i 's/UNKNOWN_TAG/WORKSPACE_REVIEW/' "$work/config/default.policy"
+printf 'WORKSPACE_SEND 10\n' >> "$work/config/tags.conf"
+printf 'deny sink=syscall:sendto when taint has WORKSPACE_SEND\n' >> "$work/config/default.policy"
 python3 tools/flow_compile.py "$work/config" "$work/compiled.bin"
 
-for mode in allow deny; do
+for mode in allow deny syscall; do
     if [[ "$mode" == deny ]]; then
         mcopy -o -i "$disk" "$work/compiled.bin" ::/etc/flow.d/compiled.bin
     fi
@@ -39,6 +41,11 @@ EOF
     marker="FLOW_CUSTOM_POLICY_${mode^^}_PASS"
     grep -q '^\[flow\] Loaded' "$log" || { cat "$log"; exit 1; }
     grep -q "^$marker" "$log" || { cat "$log"; exit 1; }
-    grep -q "flow $mode net.connect labels=00000200" "$log" || { cat "$log"; exit 1; }
+    if [[ "$mode" == syscall ]]; then
+        grep -q "flow allow net.connect labels=00000400" "$log" &&
+        grep -q "flow deny net.sendto labels=00000400" "$log" || { cat "$log"; exit 1; }
+    else
+        grep -q "flow $mode net.connect labels=00000200" "$log" || { cat "$log"; exit 1; }
+    fi
     echo "$marker"
 done

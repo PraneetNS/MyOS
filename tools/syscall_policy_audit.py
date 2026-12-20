@@ -226,6 +226,8 @@ def check_hook(hook, code):
         )
     if hook == "SC_HOOK_FLOW_NET":
         return "flow_check_network(" in code
+    if hook == "SC_HOOK_FLOW_EXEC":
+        return "flow_check_exec(" in code
     if hook == "SC_HOOK_FLOW_QUERY":
         return all(k in code for k in ("flow_process_labels(me)", "fd_get_ref(me, fd)", "flow_object_labels(of, &labels)", "copy_to_user"))
     if hook == "SC_HOOK_FLOW_ADD":

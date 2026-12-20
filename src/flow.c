@@ -9,6 +9,8 @@
 #include "io.h"
 #include "serial.h"
 #include "errno.h"
+#include "syscall_table.h"
+#include <string.h>
 
 flow_labels_t flow_process_labels(const process_t* p) {
     return p && p->group && p->group->in_use ? __atomic_load_n(&p->group->flow_taint, __ATOMIC_RELAXED) : 0;
@@ -51,16 +53,47 @@ flow_labels_t flow_agent_labels(int agent_id) {
     return labels;
 }
 
+static flow_decision_t flow_sink_decision(const process_t* p, const char* sink, flow_labels_t labels) {
+    flow_decision_t decision = flow_policy_check(FLOW_CLASS, sink, labels);
+    const syscall_policy_entry_t* syscall = syscall_policy_lookup((uint32_t)p->current_syscall);
+    if (syscall) {
+        flow_decision_t specific = flow_policy_check(FLOW_SYSCALL, syscall->name, labels);
+        if (specific > decision) decision = specific;
+    }
+    return decision;
+}
+
+static int flow_log_decision(process_t* p, const char* sink, const char* operation,
+                             flow_labels_t labels, flow_decision_t decision) {
+    const char* result = decision == FLOW_ALLOW ? "allow" : "deny";
+    char detail[64];
+    ksnprintf(detail, sizeof(detail), "flow %s %s.%s labels=%08x", result, sink, operation, labels);
+    agent_audit_log(p->agent_id, decision == FLOW_ALLOW ? AUDIT_EVENT_SYSCALL_ALLOWED_SENSITIVE : AUDIT_EVENT_DENIED, detail);
+    return decision == FLOW_ALLOW ? 0 : -EACCES;
+}
+
 int flow_check_network(process_t* p, const char* operation) {
     flow_labels_t labels = flow_process_labels(p);
     if (!p || p->agent_id <= 0 || !labels) return 0;
-    int denied = flow_policy_check(FLOW_CLASS, "network", labels) != FLOW_ALLOW;
+    flow_decision_t decision = flow_sink_decision(p, "network", labels);
 #ifdef MYOS_MUTATE_FLOW_NET
-    denied = 0;
+    decision = FLOW_ALLOW;
 #endif
-    char detail[64];
-    ksnprintf(detail, sizeof(detail), "flow %s net.%s labels=%08x",
-              denied ? "deny" : "allow", operation, labels);
-    agent_audit_log(p->agent_id, denied ? AUDIT_EVENT_DENIED : AUDIT_EVENT_SYSCALL_ALLOWED_SENSITIVE, detail);
-    return denied ? -EACCES : 0;
+    return flow_log_decision(p, "net", operation, labels, decision);
+}
+
+int flow_check_exec(process_t* p, flow_labels_t object, const char* operation) {
+    flow_labels_t labels = flow_process_labels(p) | object;
+    if (!p || p->agent_id <= 0 || !labels) return 0;
+    flow_decision_t decision = flow_sink_decision(p, "exec", labels);
+#ifdef MYOS_MUTATE_FLOW_EXECVE
+    if (strcmp(operation, "execve") == 0) decision = FLOW_ALLOW;
+#endif
+#ifdef MYOS_MUTATE_FLOW_EXEC_MMAP
+    if (strcmp(operation, "mmap") == 0) decision = FLOW_ALLOW;
+#endif
+#ifdef MYOS_MUTATE_FLOW_EXEC_MPROTECT
+    if (strcmp(operation, "mprotect") == 0) decision = FLOW_ALLOW;
+#endif
+    return flow_log_decision(p, "exec", operation, labels, decision);
 }

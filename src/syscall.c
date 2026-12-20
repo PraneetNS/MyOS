@@ -1035,6 +1035,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (me->agent_id > 0) {
                 int aerr = agent_check_access(me, CAP_EXEC, name, "exec");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                aerr = flow_check_exec(me, 0, "execve");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
             #define EXEC_MAX_ARGS   1024
@@ -1234,6 +1236,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             uint64_t t_read_start = rdtsc_cycles();
 
             int n = vn->ops->read(vn, 0, buf, hdr_read_sz);
+            flow_labels_t executable_labels = 0;
+            if (n > 0) (void)flow_vnode_labels(vn, &executable_labels);
 
             uint64_t t_read_cycles = rdtsc_cycles() - t_read_start;
             uint64_t bc_hits_after = 0, bc_miss_after = 0;
@@ -1312,6 +1316,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -EIO;
                     break;
                 }
+                flow_labels_t script_interpreter_labels = 0;
+                (void)flow_vnode_labels(vn, &script_interpreter_labels);
+                executable_labels |= script_interpreter_labels;
             }
 
             /* Inspect ELF64 header/segments and check for PT_INTERP dynamic linker */
@@ -1409,6 +1416,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
                 interp_size = (uint32_t) in_n;
+                flow_labels_t dynamic_interpreter_labels = 0;
+                (void)flow_vnode_labels(interp_vn, &dynamic_interpreter_labels);
+                executable_labels |= dynamic_interpreter_labels;
                 /* Interpreter must itself be a valid static/PIE ELF64 with NO PT_INTERP */
                 if (elf_inspect_image(interp_buf, interp_size, (uint64_t)interp_vn->size, 0, NULL, 0) != 0) {
                     kfree(interp_buf);
@@ -1419,6 +1429,20 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOEXEC;
                     break;
                 }
+            }
+
+            /* The loader has inspected all executable and interpreter headers
+             * by this point. A labeled file may have tainted the caller. */
+            flow_taint_process(me, executable_labels);
+            int flow_err = flow_check_exec(me, executable_labels, "execve");
+            if (flow_err < 0) {
+                if (interp_buf) kfree(interp_buf);
+                if (interp_vn) vnode_unref(interp_vn);
+                vnode_unref(vn);
+                kfree(buf);
+                kfree(ep);
+                regs->eax = (uint64_t)flow_err;
+                break;
             }
 
             uint64_t t_map_start = rdtsc_cycles();
@@ -3692,6 +3716,16 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
+            flow_labels_t map_labels = 0;
+            if (file) (void)flow_vnode_labels(file, &map_labels);
+            if (prot & PROT_EXEC) {
+                int flow_err = flow_check_exec(me, map_labels, "mmap");
+                if (flow_err < 0) {
+                    regs->eax = (uint64_t)flow_err;
+                    break;
+                }
+            }
+
             uint64_t target_addr = 0;
             if (flags & MAP_FIXED) {
                 if (!addr_hint || (addr_hint & 0xFFFu) != 0 ||
@@ -3785,9 +3819,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
 #ifndef MYOS_MUTATE_FLOW_MMAP
-            flow_labels_t map_labels;
-            if (file && flow_vnode_labels(file, &map_labels) == 0)
-                flow_taint_process(me, map_labels);
+            flow_taint_process(me, map_labels);
 #endif
             regs->eax = target_addr;
             break;
@@ -3816,6 +3848,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if ((addr & 0xFFFu) || len == 0) {
                 regs->eax = (uint64_t) -EINVAL;
                 break;
+            }
+            if (prot & PROT_EXEC) {
+                int flow_err = flow_check_exec(me, 0, "mprotect");
+                if (flow_err < 0) {
+                    regs->eax = (uint64_t)flow_err;
+                    break;
+                }
             }
             int r = vma_mprotect(me, addr, len, prot);
             regs->eax = (uint64_t) r;

@@ -112,7 +112,7 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { SYS_FORK,           "fork",           sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SELF_ONLY,                         PROF_PROC_OPS },
     { __NR_vfork,         "vfork",          sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SELF_ONLY,                         PROF_PROC_OPS },
     { SYS_CLONE,          "clone",          sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SELF_ONLY,                         PROF_PROC_OPS },
-    { SYS_EXEC,           "execve",         sc_handle_proc, SC_CLASS_PROC, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP,         PROF_PROC_EXEC },
+    { SYS_EXEC,           "execve",         sc_handle_proc, SC_CLASS_PROC, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP | SC_HOOK_FLOW_EXEC, PROF_PROC_EXEC },
     { SYS_WAITPID,        "wait4",          sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SELF_ONLY,                         PROF_PROC_OPS },
     { SYS_SETPGID,        "setpgid",        sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SANDBOX_VIS,                       PROF_PROC_OPS },
     { SYS_GETPGID,        "getpgid",        sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SANDBOX_VIS,                       PROF_PROC_OPS },
@@ -161,9 +161,9 @@ static const syscall_policy_entry_t s_syscall_table[] = {
 
     /* === MEM: Virtual memory, futex, W^X === */
     { SYS_BRK,          "brk",        sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
-    { SYS_MMAP,         "mmap",       sc_handle_mem, SC_CLASS_MEM, SC_HOOK_FS_CAP | SC_HOOK_WX_CHECK,               PROF_RUNTIME },
+    { SYS_MMAP,         "mmap",       sc_handle_mem, SC_CLASS_MEM, SC_HOOK_FS_CAP | SC_HOOK_WX_CHECK | SC_HOOK_FLOW_EXEC, PROF_RUNTIME },
     { SYS_MUNMAP,       "munmap",     sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
-    { SYS_MPROTECT,     "mprotect",   sc_handle_mem, SC_CLASS_MEM, SC_HOOK_WX_CHECK,                                PROF_RUNTIME },
+    { SYS_MPROTECT,     "mprotect",   sc_handle_mem, SC_CLASS_MEM, SC_HOOK_WX_CHECK | SC_HOOK_FLOW_EXEC, PROF_RUNTIME },
     { SYS_MSYNC,        "msync",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
     { __NR_madvise,     "madvise",    sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },
     { __NR_mlock,       "mlock",      sc_handle_mem, SC_CLASS_MEM, SC_HOOK_SELF_ONLY,                               PROF_RUNTIME },

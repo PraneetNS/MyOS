@@ -22,6 +22,9 @@ mutants=(
     'FLOW_NET:src/flow.c:secret-network-sink'
     'FLOW_FAT_READ:src/fat16.c:fat-read'
     'FLOW_FAT_WRITE:src/fat16.c:fat-write'
+    'FLOW_EXECVE:src/flow.c:exec-taint'
+    'FLOW_EXEC_MMAP:src/flow.c:exec-mmap'
+    'FLOW_EXEC_MPROTECT:src/flow.c:exec-mprotect'
 )
 failed=0
 for entry in "${mutants[@]}"; do
@@ -36,8 +39,8 @@ for entry in "${mutants[@]}"; do
     fi
     actual=$(awk '/^FLOW_ROW_FAIL / { print $2 }' "$work/$mutant.log")
     pass_count=$(grep -c '^FLOW_ROW_PASS ' "$work/$mutant.log" || true)
-    if [[ "$actual" == "$row" && "$pass_count" == 9 ]]; then
-        echo "$mutant PASS: $actual (9 other rows passed)"
+    if [[ "$actual" == "$row" && "$pass_count" == 12 ]]; then
+        echo "$mutant PASS: $actual (12 other rows passed)"
     else
         echo "$mutant FAIL: expected $row, got $actual ($pass_count other rows passed)"
         cat "$work/$mutant.log"

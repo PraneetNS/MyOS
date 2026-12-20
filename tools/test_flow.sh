@@ -21,11 +21,14 @@ then
 fi
 tr -d '\r' < "$log" | grep -E '^FLOW_(ROW_|FAIL|ALL_PASSED|SHELL_RESPONSIVE)' || true
 grep -q '^\[flow\] Loaded' "$log" || { cat "$log"; exit 1; }
-for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic loopback-provenance secret-network-sink fat-write fat-read fat-rename; do
+for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic loopback-provenance secret-network-sink fat-write fat-read fat-rename exec-taint exec-mmap exec-mprotect; do
     grep -q "^FLOW_ROW_PASS $row" "$log" || exit 1
 done
 for sink in connect send sendto; do
     grep -q "flow deny net.$sink labels=00000008" "$log" || exit 1
+done
+for sink in execve mmap mprotect; do
+    grep -q "flow deny exec.$sink labels=00000002" "$log" || exit 1
 done
 grep -q '^FLOW_ALL_PASSED' "$log"
 grep -q '^FLOW_SHELL_RESPONSIVE' "$log"
