@@ -221,4 +221,4 @@ MyOS is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
 
 ### R1 information-flow development
 
-The initial kernel IFC implementation tracks monotone process taint and propagates labels across pipes, Unix sockets and tmpfs I/O, with an audited direct-network gate for tainted agents. [Current rules, tests and coverage limits](docs/flow_control.md) and the [AgentDojo integration assessment](docs/benchmark.md) detail the development status.
+The developing kernel IFC implementation tracks monotone process taint, propagates labels across pipes, Unix sockets, tmpfs and FAT I/O, and stores FAT file labels persistently. Compiled policy governs audited direct network and executable entry points for tainted agents. [Current rules, tests and coverage limits](docs/flow_control.md) and the [AgentDojo integration assessment](docs/benchmark.md) detail the development status.

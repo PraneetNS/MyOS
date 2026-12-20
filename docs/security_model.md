@@ -227,4 +227,4 @@ At agent creation (`agentctl` / `SYS_AGENT_CREATE`), humans assign one of 5 narr
 
 ## R1 information-flow control (development)
 
-The kernel now records monotone 32-bit thread-group labels, propagates them through pipes, AF_UNIX streams and tmpfs I/O, and checks tainted agent requests at direct AF_INET socket entry points. Filesystem persistence, shared writable memory, delegated Intent Bus sinks and declassification are pending. See [current rules and limitations](flow_control.md).
+The kernel records monotone 32-bit thread-group labels and propagates them through pipes, AF_UNIX streams, tmpfs and FAT I/O. FAT labels persist in a bounded disk-backed store. Compiled policy checks tainted agent requests at direct AF_INET socket and executable entry points. Shared writable memory, delegated Intent Bus sinks, private scratch enforcement and declassification are pending. See [current rules and limitations](flow_control.md).

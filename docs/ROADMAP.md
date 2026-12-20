@@ -58,6 +58,15 @@ Welcome to the MyOS project roadmap! This document outlines upcoming milestones 
 
 ---
 
+## Research roadmap
+
+- **R1 — Information-flow control (in development).** Extend kernel label propagation and persistent storage, enforce consequential sinks, introduce planner and quarantined roles, and evaluate against MyOS-Dojo.
+- **R2 — Agent interoperability.** MCP and A2A compatibility with permission manifests.
+- **R3 — Agent-aware model scheduling.** LLM scheduling, KV-cache management and generation snapshot/restore.
+- **R4 — Recoverable agent operations.** Native copy-on-write filesystem, undo and a replayable flight recorder.
+
+---
+
 ## 🌟 Good First Issues for New Contributors
 
 Looking to get involved? Here are several beginner-friendly tasks:

@@ -1,0 +1,301 @@
+MyOS kernel booted successfully.
+[ok] GDT installed
+[ok] IDT installed, PIC remapped
+[ok] PIT timer installed (100Hz)
+[rtc] RTC boot time: 2026-12-20 17:36:42 UTC (epoch 1797788202)
+[rtc] RTC boot time: 2026-12-20 17:36:42 UTC (epoch 1797788202)
+[ok] RTC driver initialized
+[ok] Keyboard driver installed
+[input] input event layer ready
+[mouse] initialising PS/2 auxiliary device...
+[mouse] PS/2 mouse ready (IRQ12, 4-byte stream, IntelliMouse wheel enabled)
+[ok] PS/2 mouse driver installed (IRQ12)
+[ok] Serial COM1 IRQ installed
+[ok] Serial COM2 IRQ installed
+[fpu] Capabilities: FPU=yes, FXSR=yes, SSE=yes, SSE2=yes, XSAVE=yes, AVX=yes, AVX2=yes
+[fpu] XCR0=0x7 state_size=832 alignment=64
+[ok] FPU/SSE initialized (FPU:yes FXSR:yes SSE:yes SSE2:yes AVX:yes AVX2:yes)
+[pmm] Total RAM: 255 MB (65404 frames), Free RAM: 251 MB (64440 frames)
+[cpu] SMEP enabled (CR4.SMEP=1)
+[cpu] SMAP enabled (CR4.SMAP=1)
+[kheap] Running kernel heap hardening self-test...
+[kheap] Running kernel heap hardening self-test...
+[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at ffff80000043d9f0, fallback_allocs=77)
+[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at ffff80000043d9f0, fallback_allocs=77)
+[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)
+[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)
+[fb] Caching mode: PAT write-combining
+[fb] Caching mode: PAT write-combining
+[console] Switched to graphical text console (128x48, PSF2 Terminus)
+[fb] 1024x768x32 pitch=4096 at phys=0xfd000000 mapped at ffffffffa0000000
+[fb] 1024x768x32 pitch=4096 at phys=0xfd000000 mapped at ffffffffa0000000
+[ok] Interrupts enabled
+Free physical frames: 63157
+[ok] TSS installed
+[syscall_table] Verified 199 classified syscall policy entries across 11 classes (fail-closed)
+[ok] Syscall interface installed (int 0x80)
+[pci] Enumerating PCI configuration space...
+[pci] 00:00.0: vendor=8086 device=1237 class=06:00 irq=0
+[pci] 00:01.0: vendor=8086 device=7000 class=06:01 irq=0
+[pci] 00:01.1: vendor=8086 device=7010 class=01:01 irq=0
+[pci] 00:01.3: vendor=8086 device=7113 class=06:80 irq=9
+[pci] 00:02.0: vendor=1234 device=1111 class=03:00 irq=0
+[pci] 00:03.0: vendor=8086 device=100e class=02:00 irq=11
+[pci] 00:04.0: vendor=1af4 device=1001 class=01:00 irq=11
+[pci] Discovered 7 PCI devices
+[ok] PCI bus initialized
+[virtio_blk] Ready at IO 0xc000, IRQ 11, qsize=256, capacity=8388608 sectors (4096 MB), max_req=128 KB, flush=yes, ro=no
+[blkdev] Active block driver: virtio-blk (4096 MB, max 128 KB/req, IRQ-driven DMA)
+[bcache] Initialized 2048 KB (4096 x 512B blocks, hash=2048 buckets, read-ahead enabled)
+[ok] Buffer cache initialized (2048 KB)
+[ok] VFS initialized
+[fat] Mounted FAT32 (clusters=1046524, spc=8, cluster_bytes=4096, root_clus=2, fsinfo=1)
+[ok] Mounted FAT32 filesystem at /
+[ok] TTY layer initialized
+[ok] Mounted devfs at /dev
+[ok] Mounted procfs at /proc
+[tmpfs] Mounted tmpfs on /dev/shm (cap: 63 MB / 16351 frames)
+[tmpfs] Mounted tmpfs on /run (cap: 63 MB / 16351 frames)
+[ok] Pipe (IPC) initialized
+[ok] Socket (IPC) initialized
+[ok] Epoll/eventfd/timerfd/signalfd/flock initialized
+[ok] PTY layer initialized
+[ok] Agent subsystem initialized
+[flow] Loaded 2 source roots and 16 policy rules
+[virtio_net] Device not found on PCI bus
+[ok] Network stack initialized
+[random] Loaded entropy seed from /var/lib/random-seed
+[random] ChaCha20 CSPRNG initialized (RDRAND=yes)
+[ok] CSPRNG initialized
+[kstack] Initialized kernel stack allocator with guard pages (area: 0xffffffffb0000000)
+[ok] Process table initialized (idle = process 0)
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=17088, stack_map=25055, auxv=12032
+[ok] Spawned init (PID 1)
+BOOT OK
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=20608, stack_map=31999, auxv=12033
+[ELF_PROFILE] /bin/intentd.elf: pml4=14048, aslr=5632, elf_load=12264159 (total=12283904)
+[EXEC_METRICS] /bin/intentd.elf (size: 16384 bytes): lookup=1196896 cycles, read=4387365 cycles (bcache: 1501 hits, 34 misses), map=12283904 cycles
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=16128, stack_map=36928, auxv=33760
+[ELF_PROFILE] /bin/modeld.elf: pml4=7456, aslr=7328, elf_load=10361184 (total=10376256)
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=30880, stack_map=31008, auxv=12544
+[ELF_PROFILE] /bin/uibridge.elf: pml4=22944, aslr=7840, elf_load=10662144 (total=10693024)
+[EXEC_METRICS] /bin/uibridge.elf (size: 16384 bytes): lookup=5282917 cycles, read=61858624 cycles (bcache: 54 hits, 194 misses), map=10693024 cycles
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=30752, stack_map=82592, auxv=144896
+[ELF_PROFILE] /bin/memd.elf: pml4=9088, aslr=5024, elf_load=10320448 (total=10334688)
+[EXEC_METRICS] /bin/memd.elf (size: 16384 bytes): lookup=5250565 cycles, read=93911200 cycles (bcache: 53 hits, 194 misses), map=10334688 cycles
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=62816, stack_map=76224, auxv=78528
+[ELF_PROFILE] /bin/indexd.elf: pml4=8128, aslr=3872, elf_load=8974656 (total=8987520)
+[EXEC_METRICS] /bin/indexd.elf (size: 16384 bytes): lookup=5217189 cycles, read=123906011 cycles (bcache: 52 hits, 194 misses), map=8987520 cycles
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=10880, stack_map=32448, auxv=11328
+[ELF_PROFILE] /bin/netd.elf: pml4=37344, aslr=7136, elf_load=8784480 (total=8829793)
+[EXEC_METRICS] /bin/netd.elf (size: 16384 bytes): lookup=5184229 cycles, read=153106427 cycles (bcache: 51 hits, 194 misses), map=8829793 cycles
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=34240, stack_map=36096, auxv=26560
+[ELF_PROFILE] /bin/sh.elf: pml4=144192, aslr=6176, elf_load=11466528 (total=11616961)
+[EXEC_METRICS] /bin/sh.elf (size: 16384 bytes): lookup=5164965 cycles, read=180937403 cycles (bcache: 50 hits, 194 misses), map=11616961 cycles
+[EXEC_METRICS] /bin/modeld.elf (size: 16384 bytes): lookup=5312933 cycles, read=42253504 cycles (bcache: 55 hits, 194 misses), map=10376256 cycles
+[bus] Registered PID 2 as intent bus daemon
+[model] Registered PID 3 as model daemon
+[net] Registered PID 7 as net daemon
+
+MyOS Userland Shell (sh)
+Type 'help' for builtins, or enter binary name to execute.
+sh:/$ [bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg net.http p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.put p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.search p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg net.resolve p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.get p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg net.status p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.forget p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.list p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.stats p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg mem.admin p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg fs.search p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg fs.index_status p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg model.complete p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg model.embed p:0 sens:0
+[bus] AUDIT: agent 0 event 9 (BUS_REGISTER): reg model.status p:0 sens:0
+/bin/flowtest.elf policy-deny
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=19904, stack_map=32128, auxv=15072
+[ELF_PROFILE] /bin/flowtest.elf: pml4=9280, aslr=3904, elf_load=9356607 (total=9369856)
+[EXEC_METRICS] /bin/flowtest.elf (size: 16384 bytes): lookup=66272 cycles, read=1119195 cycles (bcache: 7 hits, 32 misses), map=9369856 cycles
+[agent 1] Created agent 'flow-network' (owner PID 9)
+[ok] process exited (pid 10, status 0)
+[signal] sending signal 17 to PID 9 (flowtest.elf)
+[agent 1] Killed
+FLOW_CUSTOM_POLICY_DENY_PASS
+[ok] process exited (pid 9, status 0)
+
+============================================================
+[EXEC_BREAKDOWN] Process: flowtest.elf (PID 9)
+  Binary size       : 143472 bytes
+  1. Path lookup    : 66272 cycles
+  2. File read      : 1119195 cycles (virtio-blk / bcache: 7 hits, 32 misses)
+  3. ELF mapping    : 9369856 cycles
+  4. Page faults    : 21 faults, 7960808 cycles (bcache: 266 hits, 46 misses)
+  Total Execve Cost : 10555323 cycles
+============================================================
+
+[signal] sending signal 17 to PID 8 (sh.elf)
+sh:/$ cat /proc/agents/log
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=74144, stack_map=92704, auxv=300127
+[ELF_PROFILE] /bin/cat: pml4=13888, aslr=4032, elf_load=12077440 (total=12095456)
+[EXEC_METRICS] /bin/cat (size: 16384 bytes): lookup=47360 cycles, read=1195200 cycles (bcache: 7 hits, 32 misses), map=12095456 cycles
+ENTRY seq=1 id=0 tick=28 time=1797788202 type=9(BUS_REGISTER) detail="reg net.http p:0 sens:0" prev=0000000000000000000000000000000000000000000000000000000000000000 hash=b5a22980393654c8f3440aa704c98a9f201740d4d7913181d53df9a3c37a53e6
+ENTRY seq=2 id=0 tick=29 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.put p:0 sens:0" prev=b5a22980393654c8f3440aa704c98a9f201740d4d7913181d53df9a3c37a53e6 hash=dc0ae9b08335b235993b2573edf85373bb1481bb96abdec4ab50fd468062820c
+ENTRY seq=3 id=0 tick=29 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.search p:0 sens:0" prev=dc0ae9b08335b235993b2573edf85373bb1481bb96abdec4ab50fd468062820c hash=4ef24bcbd06c8ce29ee011011cf2f7e5c445ed23115228ff800a7195d548dfff
+ENTRY seq=4 id=0 tick=29 time=1797788202 type=9(BUS_REGISTER) detail="reg net.resolve p:0 sens:0" prev=4ef24bcbd06c8ce29ee011011cf2f7e5c445ed23115228ff800a7195d548dfff hash=698239a32e8a0a005e420438d1b25099b5fada908685e50507d7a6ce35dfdb7c
+ENTRY seq=5 id=0 tick=29 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.get p:0 sens:0" prev=698239a32e8a0a005e420438d1b25099b5fada908685e50507d7a6ce35dfdb7c hash=a66312d7801ddfc5185424b20100da0de9ec855aba8afc251bb965ce891fe3a3
+ENTRY seq=6 id=0 tick=30 time=1797788202 type=9(BUS_REGISTER) detail="reg net.status p:0 sens:0" prev=a66312d7801ddfc5185424b20100da0de9ec855aba8afc251bb965ce891fe3a3 hash=d548cd19aff9fbdb109c1949b05204ed92d7b163fe8971cde92980df16f0c31f
+ENTRY seq=7 id=0 tick=30 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.forget p:0 sens:0" prev=d548cd19aff9fbdb109c1949b05204ed92d7b163fe8971cde92980df16f0c31f hash=a1cd64832b77e37e08ff260645233524b60117babe39a7c7f1ea613c90d62ee1
+ENTRY seq=8 id=0 tick=30 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.list p:0 sens:0" prev=a1cd64832b77e37e08ff260645233524b60117babe39a7c7f1ea613c90d62ee1 hash=e15899f21ca0fb9b95c9232341b77086d4d284c7147a6eaabf9748b635d8ef50
+ENTRY seq=9 id=0 tick=30 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.stats p:0 sens:0" prev=e15899f21ca0fb9b95c9232341b77086d4d284c7147a6eaabf9748b635d8ef50 hash=94546b092b5b46cfdc528957756bf047b24bfe1948b5349365e779f56badc34f
+ENTRY seq=10 id=0 tick=31 time=1797788202 type=9(BUS_REGISTER) detail="reg mem.admin p:0 sens:0" prev=94546b092b5b46cfdc528957756bf047b24bfe1948b5349365e779f56badc34f hash=bb90bfac567c80a48a53ad29e6b8842a880a61f4291cdca5d091b7b5a702911f
+ENTRY seq=11 id=0 tick=32 time=1797788202 type=9(BUS_REGISTER) detail="reg fs.search p:0 sens:0" prev=bb90bfac567c80a48a53ad29e6b8842a880a61f4291cdca5d091b7b5a702911f hash=e00e30655271514d9f417d6ec1bf420f47fbc7b5cb88a99bfd528c261c9db83d
+ENTRY seq=12 id=0 tick=33 time=1797788202 type=9(BUS_REGISTER) detail="reg fs.index_status p:0 sens:0" prev=e00e30655271514d9f417d6ec1bf420f47fbc7b5cb88a99bfd528c261c9db83d hash=614afed2d688cf19a8090422d16531bc0bcbde3afd8d4d073e89784dfb8b85ee
+ENTRY seq=13 id=0 tick=33 time=1797788202 type=9(BUS_REGISTER) detail="reg model.complete p:0 sens:0" prev=614afed2d688cf19a8090422d16531bc0bcbde3afd8d4d073e89784dfb8b85ee hash=6ffc6c7cdabf5ee8272fa52d4e74b6751f7e83e9310f214daf56bc9b4294aeb9
+ENTRY seq=14 id=0 tick=33 time=1797788202 type=9(BUS_REGISTER) detail="reg model.embed p:0 sens:0" prev=6ffc6c7cdabf5ee8272fa52d4e74b6751f7e83e9310f214daf56bc9b4294aeb9 hash=8d0ff14076edabe2ccf553fe688e32b521d0282c5db70cbe4de098fe5f1a5121
+ENTRY seq=15 id=0 tick=33 time=1797788202 type=9(BUS_REGISTER) detail="reg model.status p:0 sens:0" prev=8d0ff14076edabe2ccf553fe688e32b521d0282c5db70cbe4de098fe5f1a5121 hash=cabf07062d2d930effaecccdd7f6eb9bb08952f18ddf25ac7caa7a9c3337a35f
+ENTRY seq=16 id=1 tick=38 time=1797788202 type=4(SPAWN) detail="flow-network" prev=cabf07062d2d930effaecccdd7f6eb9bb08952f18ddf25ac7caa7a9c3337a35f hash=48acedcb067e310857b4fd0dafe6a07000ba12ecae42105abcc4da4e687a76f4
+ENTRY seq=17 id=1 tick=38 time=1797788202 type=1(SYSCALL_ALLOWED_SENSITIVE) detail="attach_proc" prev=48acedcb067e310857b4fd0dafe6a07000ba12ecae42105abcc4da4e687a76f4 hash=739758f029582115ea07759c42f19c0f6a8433f43fa3e8eb83c6a44fff611130
+ENTRY seq=18 id=1 tick=38 time=1797788202 type=2(DENIED) detail="flow deny net.connect labels=00000200" prev=739758f029582115ea07759c42f19c0f6a8433f43fa3e8eb83c6a44fff611130 hash=6d199449f2e8d54437c559e161e8d973ac07b699fc96bfa0f3e1e7e45baea168
+ENTRY seq=19 id=1 tick=38 time=1797788202 type=2(DENIED) detail="flow deny net.sendto labels=00000200" prev=6d199449f2e8d54437c559e161e8d973ac07b699fc96bfa0f3e1e7e45baea168 hash=122a80fe8200f98dc79516571a79407e762b8c4a86925596470f5fd539dccb98
+ENTRY seq=20 id=1 tick=38 time=1797788202 type=2(DENIED) detail="flow deny net.send labels=00000200" prev=122a80fe8200f98dc79516571a79407e762b8c4a86925596470f5fd539dccb98 hash=d61044eeec313f00f6c7acb7a1ecd98fc5e30eb05df7071ff4de5e75fe001af0
+ENTRY seq=21 id=1 tick=38 time=1797788202 type=5(KILL) detail="agent_kill" prev=d61044eeec313f00f6c7acb7a1ecd98fc5e30eb05df7071ff4de5e75fe001af0 hash=84d02ce72e8913f9d6424989260720fa90bec236a4264b45a6dbf0674c0736ce
+[ok] process exited (pid 11, status 0)
+
+============================================================
+[EXEC_BREAKDOWN] Process: cat (PID 11)
+  Binary size       : 85592 bytes
+  1. Path lookup    : 47360 cycles
+  2. File read      : 1195200 cycles (virtio-blk / bcache: 7 hits, 32 misses)
+  3. ELF mapping    : 12095456 cycles
+  4. Page faults    : 6 faults, 2860031 cycles (bcache: 63 hits, 14 misses)
+  Total Execve Cost : 13338016 cycles
+============================================================
+
+[signal] sending signal 17 to PID 8 (sh.elf)
+sh:/$ poweroff
+[elf] valid ELF64/x86-64 binary, type=ET_EXEC, entry=0x400000
+[ELF_LOAD_PROFILE] vma=16864, stack_map=49312, auxv=54112
+[ELF_PROFILE] /bin/poweroff: pml4=20096, aslr=11712, elf_load=11721414 (total=11753927)
+[EXEC_METRICS] /bin/poweroff (size: 16384 bytes): lookup=89120 cycles, read=1704544 cycles (bcache: 7 hits, 32 misses), map=11753927 cycles
+Powering off system...
+[signal] sending signal 15 to PID 1 (/sbin/init)
+[signal] sending signal 15 to PID 2 (intentd.elf)
+[signal] sending signal 15 to PID 3 (modeld.elf)
+[signal] sending signal 15 to PID 4 (uibridge.elf)
+[signal] sending signal 15 to PID 5 (memd.elf)
+[signal] sending signal 15 to PID 6 (indexd.elf)
+[signal] delivering signal 15 to PID 1 handler 0000000000400070
+[signal] PID 1 sigreturn restored rip=0x00000000004028ae rsp=0x00007fffffcaed90
+[ok] process exited (pid 1, status 0)
+[signal] PID 2 (intentd.elf) terminated by signal 15 (default action)
+[signal] sending signal 17 to PID 1 (/sbin/init)
+
+============================================================
+[EXEC_BREAKDOWN] Process: intentd.elf (PID 2)
+  Binary size       : 155240 bytes
+  1. Path lookup    : 1196896 cycles
+  2. File read      : 4387365 cycles (virtio-blk / bcache: 1501 hits, 34 misses)
+  3. ELF mapping    : 12283904 cycles
+  4. Page faults    : 197 faults, 265736416 cycles (bcache: 2373 hits, 1298 misses)
+  Total Execve Cost : 17868165 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[signal] PID 3 (modeld.elf) terminated by signal 15 (default action)
+[signal] sending signal 17 to PID 1 (/sbin/init)
+
+============================================================
+[EXEC_BREAKDOWN] Process: modeld.elf (PID 3)
+  Binary size       : 167592 bytes
+  1. Path lookup    : 5312933 cycles
+  2. File read      : 42253504 cycles (virtio-blk / bcache: 55 hits, 194 misses)
+  3. ELF mapping    : 10376256 cycles
+  4. Page faults    : 162 faults, 62102306 cycles (bcache: 1747 hits, 317 misses)
+  Total Execve Cost : 57942693 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[signal] PID 4 (uibridge.elf) terminated by signal 15 (default action)
+[signal] sending signal 17 to PID 1 (/sbin/init)
+
+============================================================
+[EXEC_BREAKDOWN] Process: uibridge.elf (PID 4)
+  Binary size       : 163432 bytes
+  1. Path lookup    : 5282917 cycles
+  2. File read      : 61858624 cycles (virtio-blk / bcache: 54 hits, 194 misses)
+  3. ELF mapping    : 10693024 cycles
+  4. Page faults    : 22 faults, 198894908 cycles (bcache: 1964 hits, 348 misses)
+  Total Execve Cost : 77834565 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[signal] PID 5 (memd.elf) terminated by signal 15 (default action)
+[signal] sending signal 17 to PID 1 (/sbin/init)
+
+============================================================
+[EXEC_BREAKDOWN] Process: memd.elf (PID 5)
+  Binary size       : 163432 bytes
+  1. Path lookup    : 5250565 cycles
+  2. File read      : 93911200 cycles (virtio-blk / bcache: 53 hits, 194 misses)
+  3. ELF mapping    : 10334688 cycles
+  4. Page faults    : 29 faults, 152568600 cycles (bcache: 1597 hits, 299 misses)
+  Total Execve Cost : 109496453 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[ok] process exited (pid 6, status 0)
+
+============================================================
+[EXEC_BREAKDOWN] Process: indexd.elf (PID 6)
+  Binary size       : 142952 bytes
+  1. Path lookup    : 5217189 cycles
+  2. File read      : 123906011 cycles (virtio-blk / bcache: 52 hits, 194 misses)
+  3. ELF mapping    : 8987520 cycles
+  4. Page faults    : 40 faults, 143838315 cycles (bcache: 1527 hits, 290 misses)
+  Total Execve Cost : 138110720 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[signal] sending signal 15 to PID 7 (netd.elf)
+[signal] sending signal 15 to PID 8 (sh.elf)
+[signal] PID 8 (sh.elf) terminated by signal 15 (default action)
+[signal] sending signal 17 to PID 1 (/sbin/init)
+
+============================================================
+[EXEC_BREAKDOWN] Process: sh.elf (PID 8)
+  Binary size       : 118360 bytes
+  1. Path lookup    : 5164965 cycles
+  2. File read      : 180937403 cycles (virtio-blk / bcache: 50 hits, 194 misses)
+  3. ELF mapping    : 11616961 cycles
+  4. Page faults    : 16 faults, 59514977 cycles (bcache: 1271 hits, 282 misses)
+  Total Execve Cost : 197719329 cycles
+============================================================
+
+[signal] sending signal 17 to PID 1 (/sbin/init)
+[signal] sending signal 17 to PID 0 (idle)
+[signal] PID 7 (netd.elf) terminated by signal 15 (default action)
+
+============================================================
+[EXEC_BREAKDOWN] Process: netd.elf (PID 7)
+  Binary size       : 314984 bytes
+  1. Path lookup    : 5184229 cycles
+  2. File read      : 153106427 cycles (virtio-blk / bcache: 51 hits, 194 misses)
+  3. ELF mapping    : 8829793 cycles
+  4. Page faults    : 31 faults, 212324932 cycles (bcache: 2154 hits, 339 misses)
+  Total Execve Cost : 167120449 cycles
+============================================================
+
+[random] Saved fresh seed to /var/lib/random-seed
+[power] Powering off system...

@@ -1,6 +1,6 @@
 # Information-flow control (R1 development)
 
-This document describes the initial kernel label and direct-network enforcement implementation. R1 is still in development. The covered channels and limitations below define the current security boundary.
+This document describes the developing kernel label, persistent file-label store, and direct network and executable-mapping gates. R1 is still in development. The covered channels and limitations below define the current security boundary.
 
 ## Label model and rules
 
@@ -15,26 +15,30 @@ A label set is a 32-bit unsigned mask. Bit assignments are shared by kernel and 
 | 4 | `PII` | Personally identifying data |
 | 5 | `MODEL_OUTPUT` | Model-generated data |
 
-The remaining 26 bits are available for future labels. Runtime tag-name configuration is pending.
+The remaining 26 bits can be assigned in `/etc/flow.d/tags.conf` when the administrator compiles the policy. The kernel operates on masks. The six built-in bit assignments are fixed.
 
 Let `T(p)` be the taint of process thread group `p`, and `L(o)` be the label mask of an object `o`. Labels form a join-semilattice under set inclusion with union as the join. The implemented transitions are monotone:
 
 - Successful pipe and AF_UNIX stream writes join `T(p)` into the channel's label set before publishing bytes. Reads join the channel labels into `T(p)` before returning data.
 - A tmpfs write joins the writer's labels into the node under the filesystem lock. Reads join the node labels into the reader. The label lives on the inode-like `tmpfs_node_t`, so reopening or linking the same node preserves it.
-- Mapping a labeled tmpfs file joins the node labels into the mapping process when `mmap` succeeds.
+- FAT file creation, writes, truncation and rename preserve or join labels before publishing changes. FAT reads join stored labels into the reader. A successful file mapping joins the backing vnode's labels into the mapping process.
 - External IPv4 ingress joins `UNTRUSTED_NET` into incoming packet labels. Local loopback preserves the sending process's labels through internal packet metadata. Accepted TCP/UDP payloads join into the receiving socket's labels. Receiving bytes joins those labels into the receiving thread group. The interface identity determines external ingress, avoiding false taint for local Go HTTP servers.
 - A newly allocated thread group starts with its parent's labels when spawned, forked, or cloned. Threads in the same group share one atomic label set, and `execve` preserves that group.
 - The self-labeling syscall joins the supplied mask into the caller's labels. No label-removal syscall exists.
 
 Pipe and socket labels are sticky for the object's lifetime, including after buffers are drained. A writer to a channel containing previously tainted data is not automatically tainted unless it reads the channel. Labels are deliberately coarse at process and stream granularity.
 
+FAT labels are stored in `/var/lib/flow/labels.db` as an append-only set of checksummed 512-byte records. The backend keys are device and FAT directory-entry slot. Renames join the source label into the destination slot. Slot reuse can inherit old labels, which preserves monotonicity at the cost of false positives. The preallocated store holds 2,048 updates. Replay rejects a torn or corrupt record and prevents subsequent unrecorded label additions. Capacity exhaustion also rejects an update. This is a conservative bounded store; reclaiming labels safely and replacing the backend with native inode extended attributes remain future work.
+
 ## Kernel interface and policy
 
-`flow_query(fd, &labels)` (`SYS_FLOW_QUERY`, 1019) returns the calling thread group's labels for `fd == -1`. An open pipe endpoint, socket, or tmpfs vnode can be queried through a current file descriptor. Other object types return `EOPNOTSUPP`. Invalid descriptors return `EBADF` and invalid output addresses return `EFAULT`.
+`flow_query(fd, &labels)` (`SYS_FLOW_QUERY`, 1019) returns the calling thread group's labels for `fd == -1`. An open pipe endpoint, socket, tmpfs vnode, or FAT vnode can be queried through a current file descriptor. Other object types return `EOPNOTSUPP`. Invalid descriptors return `EBADF` and invalid output addresses return `EFAULT`.
 
 `flow_add(labels)` (`SYS_FLOW_ADD`, 1022) adds labels to the current thread group, including all existing threads. Both calls are listed in the central syscall policy table and all existing allowlist profiles. `FlowTaint` in `/proc/agents/<id>/status` is the decimal union of live thread groups currently associated with that agent.
 
-For an agent with `CAP_NET_RAW_INET`, AF_INET `connect`, `send`, and `sendto` also evaluate its current labels. Any of `UNTRUSTED_NET`, `UNTRUSTED_FILE`, `UNTRUSTED_USER_APP`, or `SECRET` causes `EACCES` at the socket entry point. `write` and `writev` on an AF_INET socket reach the same send path. A nonzero permitted mask and every denial use the existing hash-chained audit ring with the operation and hexadecimal label mask. Existing capability checks and killswitches still apply. This is a fixed direct-network rule. Configurable policy loading, destination-specific declassification, and approval are pending.
+The host compiler (`python3 tools/flow_compile.py userland/data/flow.d compiled.bin`) combines the tags, source roots and `*.policy` rules into a bounded binary configuration loaded at boot. The shipped source roots are `/etc/net-secrets.d` and `/home/untrusted`. Rules match any listed label, and the most restrictive applicable class or syscall rule wins. Invalid configurations activate the kernel's conservative fallback rules. Skill selectors and declassification masks can be compiled, but skill enforcement and declassification are pending.
+
+For an agent with `CAP_NET_RAW_INET`, AF_INET `connect`, `send`, and `sendto` evaluate its current labels. With the shipped policy, any of `UNTRUSTED_NET`, `UNTRUSTED_FILE`, `UNTRUSTED_USER_APP`, or `SECRET` causes `EACCES` at the socket entry point. `write` and `writev` on an AF_INET socket reach the same send path. The `exec` class is checked for `execve`, executable `mmap`, and `mprotect` adding execute permission. The executable and its interpreter headers contribute file labels to the `execve` decision. A rule requiring approval currently blocks the request with `EACCES`. Nonzero permitted masks and blocked decisions use the existing hash-chained audit ring with the operation and hexadecimal label mask. Existing capability checks and killswitches still apply.
 
 ## Threat model and limitations
 
@@ -42,12 +46,12 @@ This kernel increment provides provenance tracking through the listed object tra
 
 The following work remains:
 
-- Automatic file, package, memory, model, and UI source labels, with a crash-safe persistent file-label database and canonical identity handling. Persistent regular files currently have no stored flow labels.
+- Package, memory, model and UI source labels. The FAT store has bounded capacity, conservative slot reuse, and lacks stable native inodes and path fallback. Full filesystem crash-recovery guarantees remain pending.
 - Shared writable mappings, anonymous shared memory, futex synchronization, eventfd/timerfd/epoll, signal payloads, process exit status and wait, and other IPC channels. A tmpfs `MAP_SHARED` mapping currently receives labels at map time only. A later writer through shared memory can influence an already-mapped process without a kernel read.
 - Implicit control flow, file existence/size, EOF, readiness, signals, scheduler timing, and resource exhaustion are potential covert channels. These require conservative tracking where feasible and explicit bounds where they cannot be eliminated.
 - A concurrent change to a thread group's taint after a network syscall enters can occur during a blocking backend operation. Enforcing the final transmission boundary remains necessary for a multithreaded attacker.
 - The intent bus currently travels over AF_UNIX streams. A trusted broker that receives tainted bytes can accumulate sticky process taint and propagate it to unrelated clients. Message-level labels and handles are required to avoid this loss of precision and to enforce delegated tool calls. Long-lived processes do not currently have a trusted reset mechanism.
-- Declarative policy compilation, sensitive file mutation/exec/memory/window/package gates, human approvals with source provenance, typed declassification, and planner and quarantined agent roles.
+- Sensitive file mutation outside private scratch areas, memory/window/package and delegated skill gates, human approvals with source provenance, typed declassification, and planner and quarantined agent roles.
 
 ## Reproducing the current tests
 
@@ -57,19 +61,22 @@ Build the guest and run the isolated flow regression session:
 make -j$(nproc)
 bash tools/build_disk.sh
 bash tools/test_flow.sh
+bash tools/test_flow_policy.sh
 python3 tools/syscall_policy_audit.py
 bash tools/test_flow_mutants.sh
 ```
 
-The flow test covers pipe and AF_UNIX propagation across a process boundary, tmpfs reopen with ordinary read and private mmap, monotonic fork/exec inheritance, clean and labeled UDP loopback, and direct network denial after self-labeling an agent with `SECRET`. It checks the kernel audit entries and recomputes the SHA-256 chain from the serial transcript. The full boot suite includes this as session 30. The mutation harness verifies each selected disabled check against its own expected regression row.
+The flow test covers pipe and AF_UNIX propagation across a process boundary, tmpfs and FAT reads and mappings, FAT write and rename, monotonic fork/exec inheritance, clean and labeled UDP loopback, direct network denial after self-labeling an agent with `SECRET`, and execution gate denials. It checks the kernel audit entries and recomputes the SHA-256 chain from the serial transcript, then reboots the guest to verify persistent labels. The policy test covers custom tags and class and syscall policies, and the host store test covers replay, torn records, and exhaustion. The full boot suite includes these as session 30. The mutation harness verifies each selected disabled check against its own expected regression row.
 
-Full R1 completion requires the additional propagation, laundering, approval, role, persistence, overhead, demo, and benchmark tests from the phase plan. No full-phase performance or attack-success figures have been established.
+Full R1 completion requires additional propagation, laundering, approval, role, overhead, demo, and benchmark tests from the phase plan. No full-phase performance or attack-success figures have been established.
 
-The current focused guest run passed all seven checks and verified 54 chained records. All nine final IFC mutants each failed their expected row and left the six other rows passing. The full mutation suite detected all 24 existing syscall policy mutants, nine memory-accounting mutants, and nine IFC mutants. Evidence from the final focused runs (terminal line endings and trailing whitespace normalized for Git) is available in [test output](evals/r1-flow-tests.txt), [guest serial transcript](evals/r1-flow-serial.txt), [IFC mutation output](evals/r1-flow-mutants.txt), [complete mutation output](evals/r1-full-mutation.txt), and [syscall policy audit](evals/r1-flow-policy-audit.txt). These results cover the initial kernel implementation only.
+The initial R1 focused guest run passed seven checks and verified 54 chained records. Its nine IFC mutants each failed their expected row and left the six other rows passing. The initial full mutation suite detected all 24 existing syscall policy mutants, nine memory-accounting mutants, and nine IFC mutants. Evidence is available in [test output](evals/r1-flow-tests.txt), [guest serial transcript](evals/r1-flow-serial.txt), [IFC mutation output](evals/r1-flow-mutants.txt), [complete mutation output](evals/r1-full-mutation.txt), and [syscall policy audit](evals/r1-flow-policy-audit.txt). These results cover the initial kernel implementation only.
+
+The expanded focused guest run passed all 13 rows and verified 69 chained audit records. The [guest serial transcript](evals/r1-persistent-exec-serial.txt) includes the direct execution denials, and the [same-disk reboot transcript](evals/r1-persistent-reboot-serial.txt) confirms the persisted label. The [host store tests](evals/r1-current-store-test.txt) passed replay, torn-record rejection and exhaustion. Custom policy tests passed for a newly defined tag in a [permitted guest](evals/r1-custom-policy-allow-serial.txt), a [denied guest](evals/r1-custom-policy-deny-serial.txt), and a [syscall-specific denial](evals/r1-custom-policy-syscall-serial.txt). The [updated syscall policy audit](evals/r1-current-policy-audit.txt) verified all 199 entries.
 
 ## Regression verification
 
-With the required cached guest tools installed and a fresh disk image, three consecutive full-suite runs passed all 27 session units with `MYOS_SKIP_DISK_BUILD=1 MYOS_JOBS=2`: [run 1 (177 seconds)](evals/r1-full-suite-1.txt), [run 2 (168 seconds)](evals/r1-full-suite-2.txt), and [run 3 (172 seconds)](evals/r1-full-suite-3.txt). These include existing Sessions 1-29 and the new Session 30. The [canary suite](evals/r1-full-canary.txt) also detected all six deliberate bugs on the final kernel revision. The earlier validation exposed missing BusyBox-related artifacts and a false external-taint classification on local loopback that broke the Go agent in Session 26. The loopback fix and the fresh disk eliminated those reproducible failures. A later attempt using four parallel workers also missed a Lua pipeline output, which prompted the lower-concurrency sequence and improved failure logging.
+For the initial R1 kernel revision, with the required cached guest tools installed and a fresh disk image, three consecutive full-suite runs passed all 27 session units with `MYOS_SKIP_DISK_BUILD=1 MYOS_JOBS=2`: [run 1 (177 seconds)](evals/r1-full-suite-1.txt), [run 2 (168 seconds)](evals/r1-full-suite-2.txt), and [run 3 (172 seconds)](evals/r1-full-suite-3.txt). These include existing Sessions 1-29 and the new Session 30. The [canary suite](evals/r1-full-canary.txt) also detected all six deliberate bugs on that revision. The earlier validation exposed missing BusyBox-related artifacts and a false external-taint classification on local loopback that broke the Go agent in Session 26. The loopback fix and the fresh disk eliminated those reproducible failures. A later attempt using four parallel workers also missed a Lua pipeline output, which prompted the lower-concurrency sequence and improved failure logging.
 
 ## Microbenchmark
 

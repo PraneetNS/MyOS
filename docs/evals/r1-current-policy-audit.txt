@@ -1,0 +1,19 @@
+=== MyOS Central Syscall Policy Table Audit ===
+Implemented switch cases : 199
+Policy table entries     : 199
+
+| Policy Class       | Entries | Verified | Status   |
+|:-------------------|--------:|---------:|:---------|
+| SC_CLASS_EVENT     |      16 |       16 | PASS     |
+| SC_CLASS_FS_FD     |      31 |       31 | PASS     |
+| SC_CLASS_FS_PATH   |      33 |       33 | PASS     |
+| SC_CLASS_INFO      |       7 |        7 | PASS     |
+| SC_CLASS_MEM       |      12 |       12 | PASS     |
+| SC_CLASS_MYOS_PRIV |      22 |       22 | PASS     |
+| SC_CLASS_NET       |      16 |       16 | PASS     |
+| SC_CLASS_PROC      |      39 |       39 | PASS     |
+| SC_CLASS_SCHED     |       4 |        4 | PASS     |
+| SC_CLASS_SIGNAL    |      13 |       13 | PASS     |
+| SC_CLASS_TIME      |       6 |        6 | PASS     |
+
+SYSCALL_POLICY_AUDIT PASSED: All 199/199 syscalls classified and hook-verified (0 gaps).
