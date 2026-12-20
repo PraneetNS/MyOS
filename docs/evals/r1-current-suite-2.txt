@@ -1,0 +1,66 @@
+[SUITE] Running 27 session unit(s) with MYOS_JOBS=2 (KVM=yes)
+[SUITE] Unit 1_4 finished OK
+[SUITE] Unit 27 finished OK
+[SUITE] Unit 29 finished OK
+[SUITE] Unit 30 finished OK
+[SUITE] Unit 28 finished OK
+[SUITE] Unit 23 finished OK
+[SUITE] Unit 26 finished OK
+[SUITE] Unit 20 finished OK
+[SUITE] Unit 21 finished OK
+[SUITE] Unit 25 finished OK
+[SUITE] Unit 15 finished OK
+[SUITE] Unit 18 finished OK
+[SUITE] Unit 10B finished OK
+[SUITE] Unit 24 finished OK
+[SUITE] Unit 19 finished OK
+[SUITE] Unit 17 finished OK
+[SUITE] Unit 22 finished OK
+[SUITE] Unit 16 finished OK
+[SUITE] Unit 11 finished OK
+[SUITE] Unit 12 finished OK
+[SUITE] Unit 10 finished OK
+[SUITE] Unit 8 finished OK
+[SUITE] Unit 7 finished OK
+[SUITE] Unit 6 finished OK
+[SUITE] Unit 9 finished OK
+[SUITE] Unit 13 finished OK
+[SUITE] Unit 5 finished OK
+
+============================================================
+ONE-LINE-PER-SESSION SUMMARY
+============================================================
+Session 1 | Booting and testing commands, VFS, utilities, and regressions | PASS (8s)
+Session 2 | Persistence test across QEMU reboot with the SAME disk.img | PASS (1s)
+Session 3 | Stage 14 IPC, pipes, redirections, pipelines, filters, and stress test | PASS (3s)
+Session 4 | Host-side FAT filesystem integrity check | PASS (0s)
+Session 5 | Low-memory boot test (-m 64) | PASS (2s)
+Session 6 | Live job control and interactive TTY signals over COM1 | PASS (7s)
+Session 7 | Stage 16 Time, RTC, sleeping wait queue, procfs, scheduler, and responsiveness | PASS (7s)
+Session 8 | Testing Newlib libc (libctest) and Lua 5.4 runtime | PASS (4s)
+Session 9 | Stage 18A /dev/fb0 mmap, mouse driver, and keyboard input layer | PASS (12s)
+Session 10 | Stage 18A poll(), select(), non-blocking I/O, and libc flag translation tests | PASS (4s)
+Session 10B | 4 Concurrent Processes + Preemption Spinner Stress Test & fsck.fat | PASS (27s)
+Session 11 | Stage 18A Demo Apps (paint, screenshot, view, gfxdemo) and Crash Safety | PASS (4s)
+Session 12 | Stage 18A Step 8 Monitor Screendump, Color Channels, Input Injection, and VGA Fallback | PASS (6s)
+Session 13 | Stage 18B Step 6 Poweroff & Reboot with dirty filesystem buffer | PASS (11s)
+Session 15 | Model-Based LFN Stress Test (500 ops) & Host fsck.fat/mdir Verification | PASS (2s)
+Session 16 | Kernel Agents (Capabilities, Delegation, Budgets, Audit Hash Chain, agentctl, -m 64 boot) | PASS (5s)
+Session 17 | Intent Bus (intentd, libjson, libintent, peer identity, demo skills, approvals, intentctl, -m 64 boot) | PASS (3s)
+Session 18 | Model Daemon, host bridge, token budgets, and agent loop | PASS (11s)
+Session 19 | The Agent Desktop, accessibility tree, window capabilities, trusted approval UI, and killswitch | PASS (5s)
+Session 20 | Persistent agent memory (principals, memd, memctl) and semantic file index (indexd) | PASS (5s)
+Session 21 | Real networking, VirtIO net, TLS, and Agent-Safe Network Gateway | PASS (11s)
+Session 22 | x86-64 Long Mode, UEFI Boot, >4GB RAM, and CPU Hardening Suite | PASS (12s)
+Session 23 | Linux ABI Compatibility, Musl Libc, BusyBox, Lua, Python, TCC Self-Hosting | PASS (9s)
+Session 24 | POSIX Threads, Futex, Signal Routing, and Task Groups | PASS (3s)
+Session 25 | VirtIO-Blk DMA, VirtIO-Net, Dynamic Linking, Epoll, Limits & Leak Suite | PASS (14s)
+Session 26 | Stage C Real Software Ecosystem & Agent Sandboxes | PASS (8s)
+Session 27 | FAT32 Big Files (1.5GB), 5000-Entry Dir, 64KB Clusters & Bcache Throughput | PASS (46s)
+Session 28 | C++ Toolchain, llama.cpp (AVX2/SSE2), modeld, modelctl & GBNF Grammar | PASS (82s)
+Session 29 | OpenSSL 3.4.0, CA Bundle, Ed25519 mpkg Package Manager & 20-Seed Fault Injection | PASS (8s)
+Session 30 | Kernel IFC propagation and direct network sink | PASS (10s)
+============================================================
+TOTAL WALL-CLOCK: 185s (MYOS_JOBS=2)
+ALL TESTS PASSED!
+============================================================

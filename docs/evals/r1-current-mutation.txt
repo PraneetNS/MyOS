@@ -1,0 +1,56 @@
+==========================================================================================
+ MyOS Sandbox Security Check Mutation Verification Suite
+==========================================================================================
+Asserting that disabling each security check causes EXACTLY the corresponding row to fail.
+
+| Mutant               | Check Under Test                 | Expected Failing Row         | Observed Failed Row(s)       | Result   |
+|:---------------------|:---------------------------------|:-----------------------------|:-----------------------------|:---------|
+| SYMLINK              | symlink target check             | symlink escape               | symlink escape               | PASS     |
+| DOTDOT               | ".." canonicalization            | ".." traversal               | ".." traversal               | PASS     |
+| SHEBANG              | shebang interpreter check        | shebang interpreter          | shebang interpreter          | PASS     |
+| PT_INTERP            | PT_INTERP interpreter cap check  | PT_INTERP outside caps       | PT_INTERP outside caps       | PASS     |
+| DLOPEN               | dlopen/PROT_EXEC mmap cap check  | dlopen outside exec cap      | dlopen outside exec cap      | PASS     |
+| OPENAT_DIRFD         | openat dirfd resolution          | dirfd escape                 | dirfd escape                 | PASS     |
+| CAPS                 | truncate/chmod/utimensat caps    | truncate                     | truncate                     | PASS     |
+| RENAME_LINK          | rename/link boundary             | rename across boundary       | rename across boundary       | PASS     |
+| PROCFS_VIS           | /proc/<pid> visibility           | /proc/self/fd after chdir    | /proc/self/fd after chdir    | PASS     |
+| 1000_CALLER          | 1000-range caller check          | SYS_AGENT_ATTACH (1003)      | SYS_AGENT_ATTACH (1003)      | PASS     |
+| SYSCALL_ALLOWLIST    | per-agent syscall allowlist      | syscall allowlist            | syscall allowlist            | PASS     |
+| REBOOT               | reboot agent sandbox gate        | reboot                       | reboot                       | PASS     |
+| FTRUNCATE            | ftruncate CAP_FS_WRITE check     | ftruncate                    | ftruncate                    | PASS     |
+| CHDIR                | chdir CAP_FS_READ check          | chdir outside caps           | chdir outside caps           | PASS     |
+| STATFS               | statfs CAP_FS_READ check         | statfs outside caps          | statfs outside caps          | PASS     |
+| SENDTO_UNIX          | sendto AF_UNIX path check        | sendto AF_UNIX path          | sendto AF_UNIX path          | PASS     |
+| GET_ROBUST_LIST      | get_robust_list sandbox vis      | get_robust_list outside      | get_robust_list outside      | PASS     |
+| SCHED_AFFINITY       | sched_get/setaffinity sandbox    | sched_get/setaffinity outside | sched_get/setaffinity outside | PASS     |
+| GETPGID_GETSID       | getpgid/getsid sandbox vis       | getpgid/getsid outside       | getpgid/getsid outside       | PASS     |
+| NICE                 | nice/setpriority boost gate      | nice/setpriority boost       | nice/setpriority boost       | PASS     |
+| RT_SIGQUEUEINFO      | rt_sigqueueinfo sandbox vis      | rt_sigqueueinfo outside      | rt_sigqueueinfo outside      | PASS     |
+| TTY_IOCTL            | tty_ioctl console mutation gate  | tty_ioctl console            | tty_ioctl console            | PASS     |
+| AGENT_KILLED_SUSPEND | killed agent suspend/resume      | killed agent suspend/resume  | killed agent suspend/resume  | PASS     |
+| PKG_INSTALL          | CAP_PKG_INSTALL gate             | pkg_install without cap      | pkg_install without cap      | PASS     |
+MEM_DEMAND PASS: MEM_BUDGET_FAIL demand fault status value=23040
+MEM_STACK PASS: MEM_BUDGET_FAIL stack fault status value=23040
+MEM_COW PASS: MEM_BUDGET_FAIL cow worker status value=23040
+MEM_SHARED PASS: MEM_BUDGET_FAIL shared worker status value=23040
+MEM_TABLES PASS: MEM_BUDGET_FAIL tables fault status value=23040
+MEM_KSTACK PASS: MEM_BUDGET_FAIL threads worker status value=23040
+MEM_PIPE PASS: MEM_BUDGET_FAIL pipe worker status value=23040
+MEM_SOCKET PASS: MEM_BUDGET_FAIL socket worker status value=23040
+MEM_TMPFS PASS: MEM_BUDGET_FAIL shm worker status value=23040
+FLOW_PIPE_READ PASS: pipe (12 other rows passed)
+FLOW_PIPE_WRITE PASS: pipe (12 other rows passed)
+FLOW_SOCKET_READ PASS: unix-socket (12 other rows passed)
+FLOW_SOCKET_WRITE PASS: unix-socket (12 other rows passed)
+FLOW_TMPFS_READ PASS: tmpfs-reopen-read (12 other rows passed)
+FLOW_MMAP PASS: tmpfs-mmap (12 other rows passed)
+FLOW_FORK PASS: fork-exec-monotonic (12 other rows passed)
+FLOW_LOOPBACK PASS: loopback-provenance (12 other rows passed)
+FLOW_NET PASS: secret-network-sink (12 other rows passed)
+FLOW_FAT_READ PASS: fat-read (12 other rows passed)
+FLOW_FAT_WRITE PASS: fat-write (12 other rows passed)
+FLOW_EXECVE PASS: exec-taint (12 other rows passed)
+FLOW_EXEC_MMAP PASS: exec-mmap (12 other rows passed)
+FLOW_EXEC_MPROTECT PASS: exec-mprotect (12 other rows passed)
+
+MUTATION_CHECK_ALL_PASSED: 24 policy mutations and 9 memory mutations and flow mutations detected.

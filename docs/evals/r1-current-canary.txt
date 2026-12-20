@@ -1,0 +1,13 @@
+===========================================================================================
+ MyOS Deliberate Canary Bug Suite (proving the regression suite detects broken kernels)
+===========================================================================================
+| Canary Flag                      | Injected Defect                    | Session(s)   | Observed     | Result   |
+|:---------------------------------|:-----------------------------------|:-------------|:-------------|:---------|
+| MYOS_CANARY_PIPE_DROP            | pipe_write drops final byte        | S1_4         | RED (rc=1)   | PASS     |
+| MYOS_CANARY_COW_NOCOPY           | COW write fault skips frame copy   | S1_4         | RED (rc=1)   | PASS     |
+| MYOS_CANARY_FAT16_RENAME_NOFLUSH | fat16_rename skips disk flush      | S1_4         | RED (rc=1)   | PASS     |
+| MYOS_CANARY_CAP_ALLOW            | agent_check_access returns allow   | S16          | RED (rc=1)   | PASS     |
+| MYOS_CANARY_FUTEX_LOST           | futex_wake drops pending wakeups   | S24          | RED (rc=1)   | PASS     |
+| MYOS_CANARY_XSAVE_SKIP_YMM       | XSAVE omits YMM upper halves       | Sxsave       | RED (rc=1)   | PASS     |
+
+CANARY_BUGS_ALL_CAUGHT: All 6 deliberate bugs caused the expected session(s) to fail.
