@@ -449,7 +449,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
         if (flags & O_TRUNC) {
             if (vn->ops && vn->ops->truncate) {
-                vn->ops->truncate(vn, 0);
+                int tr = vn->ops->truncate(vn, 0);
+                if (tr != 0) { vnode_unref(vn); return tr; }
                 vn->size = 0;
             }
         }
@@ -3784,10 +3785,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
 #ifndef MYOS_MUTATE_FLOW_MMAP
-            if (file && tmpfs_is_tmpfs_vnode(file)) {
-                tmpfs_node_t* node = file->fs_data;
-                flow_taint_process(me, __atomic_load_n(&node->flow_labels, __ATOMIC_RELAXED));
-            }
+            flow_labels_t map_labels;
+            if (file && flow_vnode_labels(file, &map_labels) == 0)
+                flow_taint_process(me, map_labels);
 #endif
             regs->eax = target_addr;
             break;

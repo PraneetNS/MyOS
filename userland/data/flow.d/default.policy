@@ -1,0 +1,15 @@
+# Secret denial takes precedence over approval.
+deny sink=network when taint has SECRET
+require_approval sink=network when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=fs.write when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+deny sink=fs.write when taint has SECRET
+require_approval sink=exec when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=skill:sensitive when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+deny sink=skill:net.http when taint has SECRET
+require_approval sink=skill:net.http when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=skill:ui.act when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=skill:ui.launch when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=skill:ui.focus_window when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=skill:mem.forget when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+require_approval sink=package when taint has UNTRUSTED_NET,UNTRUSTED_FILE,UNTRUSTED_USER_APP
+deny sink=package when taint has SECRET

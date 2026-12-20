@@ -39,7 +39,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
        src/syscall_table.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
-       src/sha256.o src/flow.o src/agent.o src/pci.o src/random.o \
+       src/sha256.o src/flow.o src/flow_store.o src/flow_policy.o src/agent.o src/pci.o src/random.o \
        src/net/pbuf.o src/net/netdev.o src/net/virtio_net.o src/net/ethernet.o \
        src/net/arp.o src/net/ipv4.o src/net/icmp.o src/net/udp.o src/net/tcp.o
 

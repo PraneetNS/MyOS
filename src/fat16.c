@@ -7,6 +7,7 @@
 #include "kmutex.h"
 #include "process.h"
 #include "scheduler.h"
+#include "flow_store.h"
 
 #define FAT_ATTR_READONLY   0x01
 #define FAT_ATTR_HIDDEN     0x02
@@ -199,6 +200,30 @@ static inline void fat_node_invalidate_cursor(fat_node_t* fn) {
 static inline uint32_t fat16_slot_ino(uint32_t dir_sector, uint32_t dir_offset, int is_root) {
     if (is_root || dir_sector == 0) return 2;
     return (dir_sector << 4) | ((dir_offset >> 5) & 0x0FU);
+}
+
+/* FAT has one mounted device. Directory-slot identity matches st_ino, including
+ * 8.3 aliases. Labels remain on retired slots conservatively after deletion. */
+static vnode_t* flow_db;
+static uint32_t flow_protected[16];
+static uint32_t flow_protected_count;
+static uint32_t flow_db_inode;
+
+static uint32_t fat_flow_inode(const fat_node_t* node) {
+    return fat16_slot_ino(node->dir_sector, node->dir_offset, node->is_root);
+}
+
+static flow_labels_t fat_flow_labels(const fat_node_t* node) {
+    return flow_store_get(0, fat_flow_inode(node));
+}
+
+static int fat_flow_protected(uint32_t inode) {
+    if (flow_db_inode && inode == flow_db_inode) return 1;
+    process_t* me = scheduler_current();
+    if (!me || me->agent_id <= 0) return 0;
+    for (uint32_t i = 0; i < flow_protected_count; ++i)
+        if (inode == flow_protected[i]) return 1;
+    return 0;
 }
 
 static fat_node_t* alloc_fat_node(void) {
@@ -894,7 +919,8 @@ static int alloc_contiguous_entries_in_dir(fat_node_t* dir, int count, uint32_t*
 }
 
 static int write_lfn_set(fat_node_t* dir, const char* name, const char short_83[11],
-                          const fat_dirent_t* short_e, uint32_t* out_sec, uint32_t* out_off) {
+                          const fat_dirent_t* short_e, uint32_t* out_sec, uint32_t* out_off,
+                          flow_labels_t labels) {
     int needs_lfn = fat16_needs_lfn(name);
     int num_lfn = 0;
     uint16_t* u16_name = 0;
@@ -915,6 +941,19 @@ static int write_lfn_set(fat_node_t* dir, const char* name, const char short_83[
         return err;
     }
 
+    uint32_t short_slot_idx = start_idx + num_lfn;
+    fat_dirent_t dummy;
+    uint32_t sec, off;
+    if (!read_dir_entry(dir, short_slot_idx, &dummy, &sec, &off)) {
+        if (u16_name) kfree(u16_name);
+        return -EIO;
+    }
+    /* Persist labels before the directory entry that names the content can be published. */
+    err = flow_store_join(0, fat16_slot_ino(sec, off, 0), labels);
+    if (err != 0) {
+        if (u16_name) kfree(u16_name);
+        return err;
+    }
     uint8_t chk = fat_lfn_checksum(short_83);
 
     for (int seq = num_lfn; seq >= 1; seq--) {
@@ -945,10 +984,6 @@ static int write_lfn_set(fat_node_t* dir, const char* name, const char short_83[
         write_dir_entry_at_idx(dir, slot_idx, &lfn);
     }
 
-    uint32_t short_slot_idx = start_idx + num_lfn;
-    fat_dirent_t dummy;
-    uint32_t sec, off;
-    read_dir_entry(dir, short_slot_idx, &dummy, &sec, &off);
     write_dir_entry(sec, off, short_e);
 
     if (out_sec) *out_sec = sec;
@@ -1279,7 +1314,8 @@ static int fat16_create(vnode_t* dir, const char* name, vnode_t** out) {
     e.file_size = 0;
 
     uint32_t sec, off;
-    err = write_lfn_set(dnode, name, short_83, &e, &sec, &off);
+    err = write_lfn_set(dnode, name, short_83, &e, &sec, &off,
+                        fat_flow_labels(dnode) | flow_process_labels(scheduler_current()));
     if (err != 0) return err;
 
     fat_node_t* fnode = alloc_fat_node();
@@ -1356,7 +1392,8 @@ static int fat16_mkdir(vnode_t* dir, const char* name, vnode_t** out) {
     e.file_size = 0;
 
     uint32_t sec, off;
-    err = write_lfn_set(dnode, name, short_83, &e, &sec, &off);
+    err = write_lfn_set(dnode, name, short_83, &e, &sec, &off,
+                        fat_flow_labels(dnode) | flow_process_labels(scheduler_current()));
     if (err != 0) {
         fat_free_chain(new_clus);
         return err;
@@ -1425,6 +1462,7 @@ static int fat16_unlink(vnode_t* dir, const char* name) {
         return -ENOENT;
     }
     if (e.attr & FAT_ATTR_DIRECTORY) return -EISDIR;
+    if (fat_flow_protected(fat16_slot_ino(sec, off, 0))) return -EACCES;
 
     struct fat_unlink_match m = { sec, off, 0 };
     vfs_for_each_vnode(fat_unlink_cb, &m);
@@ -1447,6 +1485,7 @@ static int fat16_rmdir(vnode_t* dir, const char* name) {
         return -ENOENT;
     }
     if (!(e.attr & FAT_ATTR_DIRECTORY)) return -ENOTDIR;
+    if (fat_flow_protected(fat16_slot_ino(sec, off, 0))) return -EACCES;
 
     /* Check that directory is empty (only "." and "..") */
     fat_node_t sub;
@@ -1489,6 +1528,10 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
         return -ENOENT;
     }
 
+    uint32_t old_inode = fat16_slot_ino(old_sec, old_off, 0);
+    if (fat_flow_protected(old_inode)) return -EACCES;
+    flow_labels_t rename_labels = flow_store_get(0, old_inode) | fat_flow_labels(odnode) |
+                                  fat_flow_labels(ndnode) | flow_process_labels(scheduler_current());
     int is_same_file = 0;
     if (odnode == ndnode && strcasecmp_ascii(old_name, new_name) == 0) {
         is_same_file = 1;
@@ -1498,6 +1541,7 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
         fat_dirent_t exist_e;
         uint32_t exist_sec, exist_off, exist_idx, exist_lfn_slots;
         if (find_entry_in_dir_lfn(ndnode, new_name, &exist_e, &exist_sec, &exist_off, &exist_idx, &exist_lfn_slots)) {
+            if (fat_flow_protected(fat16_slot_ino(exist_sec, exist_off, 0))) return -EACCES;
             if (old_e.attr & FAT_ATTR_DIRECTORY) {
                 if (!(exist_e.attr & FAT_ATTR_DIRECTORY)) return -ENOTDIR;
                 /* Check if existing directory is empty (only . and ..) */
@@ -1550,7 +1594,7 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
 
     uint32_t new_sec = old_sec, new_off = old_off;
 #ifndef MYOS_CANARY_FAT16_RENAME_NOFLUSH
-    err = write_lfn_set(ndnode, new_name, new_83, &new_e, &new_sec, &new_off);
+    err = write_lfn_set(ndnode, new_name, new_83, &new_e, &new_sec, &new_off, rename_labels);
     if (err != 0) return err;
 
     if (!is_same_file) {
@@ -1727,6 +1771,13 @@ static short fat16_poll(vnode_t* node, short events, void** chan_out) {
 static int fat16_locked_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     kmutex_lock(&fat_mutex);
     int r = fat16_lookup(dir, name, out);
+    if (r == 0) {
+        fat_node_t* child = (*out)->fs_data;
+        flow_labels_t inherited = fat_flow_labels(dir->fs_data);
+        if (inherited & ~fat_flow_labels(child))
+            r = flow_store_join(0, fat_flow_inode(child), inherited);
+        if (r != 0) { vnode_unref(*out); *out = NULL; }
+    }
     kmutex_unlock(&fat_mutex);
     return r;
 }
@@ -1735,6 +1786,9 @@ static int fat16_locked_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint3
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
     int r = fat16_read(node, offset, buf, count);
+#ifndef MYOS_MUTATE_FLOW_FAT_READ
+    if (r > 0) flow_taint_process(scheduler_current(), fat_flow_labels(node->fs_data));
+#endif
     kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
@@ -1743,7 +1797,13 @@ static int fat16_locked_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint3
 static int fat16_locked_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
-    int r = fat16_write(node, offset, buf, count);
+    fat_node_t* fn = node->fs_data;
+    int r = fat_flow_protected(fat_flow_inode(fn)) ? -EACCES : 0;
+#ifndef MYOS_MUTATE_FLOW_FAT_WRITE
+    if (r == 0 && count)
+        r = flow_store_join(0, fat_flow_inode(fn), flow_process_labels(scheduler_current()));
+#endif
+    if (r == 0) r = fat16_write(node, offset, buf, count);
     kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
@@ -1794,7 +1854,10 @@ static int fat16_locked_readdir(vnode_t* dir, uint32_t index, struct dirent* ent
 static int fat16_locked_truncate(vnode_t* node, uint32_t length) {
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
-    int r = fat16_truncate(node, length);
+    fat_node_t* fn = node->fs_data;
+    int r = fat_flow_protected(fat_flow_inode(fn)) ? -EACCES : 0;
+    if (r == 0) r = flow_store_join(0, fat_flow_inode(fn), flow_process_labels(scheduler_current()));
+    if (r == 0) r = fat16_truncate(node, length);
     kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
@@ -1892,6 +1955,55 @@ int fat16_init(void) {
     serial_printf("[fat] Mounted %s (clusters=%u, spc=%u, cluster_bytes=%u, root_clus=%u, fsinfo=%u)\n",
                   is_fat32 ? "FAT32" : "FAT16", total_data_clusters, bpb.sectors_per_cluster,
                   bpb.sectors_per_cluster * 512U, fat32_root_cluster, fat32_fsinfo_sector);
+    return 0;
+}
+
+static int fat_flow_read_record(uint32_t slot, void* record) {
+    return fat16_read(flow_db, slot * FLOW_STORE_RECORD_SIZE, record, FLOW_STORE_RECORD_SIZE) == FLOW_STORE_RECORD_SIZE ? 0 : -EIO;
+}
+
+static int fat_flow_write_record(uint32_t slot, const void* record) {
+    if (fat16_write(flow_db, slot * FLOW_STORE_RECORD_SIZE, record, FLOW_STORE_RECORD_SIZE) != FLOW_STORE_RECORD_SIZE)
+        return -EIO;
+    return bcache_sync() == 0 ? 0 : -EIO;
+}
+
+int fat16_flow_init(void) {
+    vnode_t* node = NULL;
+    int r = vfs_resolve_path("/var/lib/flow/labels.db", "/", &node);
+    if (r != 0) return r;
+    if (node->ops != &fat16_ops || node->type != VNODE_FILE ||
+        node->size != FLOW_STORE_RECORD_SIZE * FLOW_STORE_MAX_RECORDS) {
+        vnode_unref(node);
+        return -EINVAL;
+    }
+    flow_db = node;
+    flow_db_inode = fat_flow_inode(node->fs_data);
+    kmutex_lock(&fat_mutex);
+    r = flow_store_load(fat_flow_read_record, fat_flow_write_record);
+    kmutex_unlock(&fat_mutex);
+    return r;
+}
+
+int fat16_flow_labels(vnode_t* node, flow_labels_t* labels) {
+    if (!node || node->ops != &fat16_ops) return -EOPNOTSUPP;
+    kmutex_lock(&fat_mutex);
+    *labels = fat_flow_labels(node->fs_data);
+    kmutex_unlock(&fat_mutex);
+    return 0;
+}
+
+int fat16_flow_mark(vnode_t* node, flow_labels_t labels) {
+    if (!node || node->ops != &fat16_ops) return -EOPNOTSUPP;
+    kmutex_lock(&fat_mutex);
+    int r = flow_store_join(0, fat_flow_inode(node->fs_data), labels);
+    kmutex_unlock(&fat_mutex);
+    return r;
+}
+
+int fat16_flow_protect(vnode_t* node) {
+    if (!node || node->ops != &fat16_ops || flow_protected_count >= 16) return -EINVAL;
+    flow_protected[flow_protected_count++] = fat_flow_inode(node->fs_data);
     return 0;
 }
 

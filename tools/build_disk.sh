@@ -69,6 +69,19 @@ mmd -i "$IMAGE" "::/var/lib" || true
 mmd -i "$IMAGE" "::/var/lib/mpkg" || true
 mmd -i "$IMAGE" "::/var/models" || true
 mmd -i "$IMAGE" "::/etc/models.d" || true
+mmd -i "$IMAGE" "::/etc/flow.d"
+mmd -i "$IMAGE" "::/var/lib/flow"
+mmd -i "$IMAGE" "::/home/untrusted"
+FLOW_TMP=$(mktemp -d "${TMPDIR:-/tmp}/myos_flow_config.XXXXXX")
+python3 tools/flow_compile.py userland/data/flow.d "$FLOW_TMP/compiled.bin"
+truncate -s 1048576 "$FLOW_TMP/labels.db"
+mcopy -o -i "$IMAGE" "$FLOW_TMP/compiled.bin" "::/etc/flow.d/compiled.bin"
+mcopy -o -i "$IMAGE" "$FLOW_TMP/labels.db" "::/var/lib/flow/labels.db"
+for flow_conf in userland/data/flow.d/*; do
+    mcopy -o -i "$IMAGE" "$flow_conf" "::/etc/flow.d/$(basename "$flow_conf")"
+done
+rm -f "$FLOW_TMP/compiled.bin" "$FLOW_TMP/labels.db"
+rmdir "$FLOW_TMP"
 if [ -d "userland/data/models.d" ]; then
     echo "Copying /etc/models.d/*.conf..."
     for f in userland/data/models.d/*.conf; do

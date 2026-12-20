@@ -35,6 +35,7 @@
 #include "io.h"
 #include "signal.h"
 #include "agent.h"
+#include "flow_policy.h"
 #include "stress.h"
 #include "pci.h"
 #include "random.h"
@@ -376,6 +377,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
 
     agent_init();
     kprintf("[ok] Agent subsystem initialized\n");
+    flow_policy_init();
 
     pbuf_pool_init();
     netdev_init();
