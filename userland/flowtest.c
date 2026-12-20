@@ -90,7 +90,70 @@ static void test_tmpfs_mode(int use_mmap) {
 }
 
 static void test_tmpfs(void) { test_tmpfs_mode(0); }
-static void test_mmap(void) { test_tmpfs_mode(1); }
+static void test_mmap(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        int fd = open("/home/untrusted/flow-map", O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        CHECK(write(fd, "m", 1) == 1);
+        expect_labels(-1, 0);
+        char* page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(page != MAP_FAILED);
+        expect_labels(-1, FLOW_UNTRUSTED_FILE);
+        CHECK(page[0] == 'm');
+        CHECK(munmap(page, 4096) == 0);
+        close(fd);
+        _exit(0);
+    }
+    wait_ok(child);
+    test_tmpfs_mode(1);
+}
+
+static const char* persisted_path = "/home/flow-persist";
+static const char* source_path = "/home/untrusted/flow-source";
+
+static void test_fat_write(void) {
+    int fd = open(persisted_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    expect_labels(fd, 0);
+    CHECK(flow_add(FLOW_PII) == 0);
+    CHECK(write(fd, "x", 1) == 1);
+    expect_labels(fd, FLOW_PII);
+    sync();
+    close(fd);
+}
+
+static void test_fat_read(void) {
+    int fd = open(source_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "r", 1) == 1);
+    close(fd);
+    fd = open(source_path, O_RDONLY);
+    CHECK(fd >= 0);
+    expect_labels(fd, FLOW_UNTRUSTED_FILE);
+    expect_labels(-1, 0);
+    char value;
+    CHECK(read(fd, &value, 1) == 1 && value == 'r');
+    expect_labels(-1, FLOW_UNTRUSTED_FILE);
+    close(fd);
+}
+
+static void test_fat_rename(void) {
+    const char* old_path = "/home/untrusted/flow-rename";
+    const char* new_path = "/home/flow-renamed";
+    int fd = open(old_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "m", 1) == 1);
+    expect_labels(fd, FLOW_UNTRUSTED_FILE);
+    CHECK(rename(old_path, new_path) == 0);
+    expect_labels(fd, FLOW_UNTRUSTED_FILE);
+    close(fd);
+    fd = open(new_path, O_RDONLY);
+    CHECK(fd >= 0);
+    expect_labels(fd, FLOW_UNTRUSTED_FILE);
+    close(fd);
+}
 
 static void test_fork_exec(void) {
     CHECK(flow_add(FLOW_PII) == 0);
@@ -138,7 +201,7 @@ static void test_loopback(void) {
     close(receiver);
 }
 
-static void test_network(void) {
+static void check_network_label(flow_labels_t label, int denied) {
     agent_caps_t caps = {0};
     agent_budget_t budget = {0};
     caps.mask = CAP_NET_RAW_INET;
@@ -150,20 +213,27 @@ static void test_network(void) {
         CHECK(agent_attach(id) == 0);
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
         CHECK(fd >= 0);
-        CHECK(flow_add(FLOW_SECRET) == 0);
+        CHECK(flow_add(label) == 0);
         struct sockaddr_in addr = {0};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(12345);
         addr.sin_addr.s_addr = htonl(0x7f000001);
-        CHECK(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == -1 && errno == EACCES);
-        CHECK(sendto(fd, "x", 1, 0, (struct sockaddr*)&addr, sizeof(addr)) == -1 && errno == EACCES);
-        CHECK(write(fd, "x", 1) == -1 && errno == EACCES);
+        if (denied) {
+            CHECK(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == -1 && errno == EACCES);
+            CHECK(sendto(fd, "x", 1, 0, (struct sockaddr*)&addr, sizeof(addr)) == -1 && errno == EACCES);
+            CHECK(write(fd, "x", 1) == -1 && errno == EACCES);
+        } else {
+            CHECK(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0);
+            CHECK(sendto(fd, "x", 1, 0, (struct sockaddr*)&addr, sizeof(addr)) == 1);
+        }
         close(fd);
         _exit(0);
     }
     wait_ok(child);
     CHECK(agent_kill(id) == 0);
 }
+
+static void test_network(void) { check_network_label(FLOW_SECRET, 1); }
 
 static int run(const char* name, void (*test)(void)) {
     pid_t child = fork();
@@ -178,6 +248,24 @@ static int run(const char* name, void (*test)(void)) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && (!strcmp(argv[1], "policy-deny") || !strcmp(argv[1], "policy-allow"))) {
+        int denied = !strcmp(argv[1], "policy-deny");
+        check_network_label(1U << 9, denied);
+        printf("FLOW_CUSTOM_POLICY_%s_PASS\n", denied ? "DENY" : "ALLOW");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "persist-check")) {
+        expect_labels(-1, 0);
+        int fd = open(persisted_path, O_RDONLY);
+        CHECK(fd >= 0);
+        expect_labels(fd, FLOW_PII);
+        char value;
+        CHECK(read(fd, &value, 1) == 1 && value == 'x');
+        expect_labels(-1, FLOW_PII);
+        close(fd);
+        puts("FLOW_FILE_REBOOT_PASS");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "exec-child")) {
         expect_labels(-1, FLOW_PII | FLOW_MODEL_OUTPUT);
         return 0;
@@ -191,6 +279,9 @@ int main(int argc, char** argv) {
     failures += run("fork-exec-monotonic", test_fork_exec);
     failures += run("loopback-provenance", test_loopback);
     failures += run("secret-network-sink", test_network);
+    failures += run("fat-write", test_fat_write);
+    failures += run("fat-read", test_fat_read);
+    failures += run("fat-rename", test_fat_rename);
     if (failures == 0) printf("FLOW_ALL_PASSED\n");
     return failures != 0;
 }

@@ -970,6 +970,7 @@ run_session_29() {
 run_session_30() {
     local T0=$(date +%s)
     MYOS_DISK="$BASE_DISK" bash tools/test_flow.sh || return 1
+    MYOS_DISK="$BASE_DISK" bash tools/test_flow_policy.sh || return 1
     record_pass "30" "Kernel IFC propagation and direct network sink" "$(( $(date +%s) - T0 ))"
 }
 

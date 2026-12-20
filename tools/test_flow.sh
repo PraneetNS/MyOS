@@ -20,7 +20,8 @@ then
     exit 1
 fi
 tr -d '\r' < "$log" | grep -E '^FLOW_(ROW_|FAIL|ALL_PASSED|SHELL_RESPONSIVE)' || true
-for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic loopback-provenance secret-network-sink; do
+grep -q '^\[flow\] Loaded' "$log" || { cat "$log"; exit 1; }
+for row in pipe unix-socket tmpfs-reopen-read tmpfs-mmap fork-exec-monotonic loopback-provenance secret-network-sink fat-write fat-read fat-rename; do
     grep -q "^FLOW_ROW_PASS $row" "$log" || exit 1
 done
 for sink in connect send sendto; do
@@ -55,3 +56,17 @@ if not count:
     raise SystemExit("No complete audit records")
 print(f"FLOW_AUDIT_CHAIN_VERIFIED {count} entries (last sequence {last[0]})")
 PY
+
+reboot_log="$log.reboot"
+if ! python3 tools/vm_expect.py --disk "$disk" --iso "${MYOS_ISO:-myos.iso}" --log "$reboot_log" --quiet --timeout 120 <<EOF
+BOOT 60
+CMD_T 60 /bin/flowtest.elf persist-check
+POWEROFF 20
+EOF
+then
+    cat "$reboot_log"
+    exit 1
+fi
+grep -q '^\[flow\] Loaded' "$reboot_log" || { cat "$reboot_log"; exit 1; }
+grep -q '^FLOW_FILE_REBOOT_PASS' "$reboot_log" || { cat "$reboot_log"; exit 1; }
+echo "FLOW_FILE_REBOOT_PASS"
