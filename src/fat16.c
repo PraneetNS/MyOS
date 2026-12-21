@@ -1963,6 +1963,8 @@ static int fat_flow_read_record(uint32_t slot, void* record) {
 }
 
 static int fat_flow_write_record(uint32_t slot, const void* record) {
+    /* A label update includes synchronous disk I/O and a durability barrier. */
+    kmutex_begin_long_op(&fat_mutex);
     if (fat16_write(flow_db, slot * FLOW_STORE_RECORD_SIZE, record, FLOW_STORE_RECORD_SIZE) != FLOW_STORE_RECORD_SIZE)
         return -EIO;
     return bcache_sync() == 0 ? 0 : -EIO;
@@ -1980,6 +1982,7 @@ int fat16_flow_init(void) {
     flow_db = node;
     flow_db_inode = fat_flow_inode(node->fs_data);
     kmutex_lock(&fat_mutex);
+    kmutex_begin_long_op(&fat_mutex);
     r = flow_store_load(fat_flow_read_record, fat_flow_write_record);
     kmutex_unlock(&fat_mutex);
     return r;
