@@ -1,0 +1,15 @@
+[SUITE] Running 3 session unit(s) with MYOS_JOBS=2 (KVM=yes)
+[SUITE] Unit 25 finished OK
+[SUITE] Unit 30 finished OK
+[SUITE] Unit 27 finished OK
+
+============================================================
+ONE-LINE-PER-SESSION SUMMARY
+============================================================
+Session 25 | VirtIO-Blk DMA, VirtIO-Net, Dynamic Linking, Epoll, Limits & Leak Suite | PASS (15s)
+Session 27 | FAT32 Big Files (1.5GB), 5000-Entry Dir, 64KB Clusters & Bcache Throughput | PASS (36s)
+Session 30 | Kernel IFC propagation and direct network sink | PASS (11s)
+============================================================
+TOTAL WALL-CLOCK: 55s (MYOS_JOBS=2)
+ALL TESTS PASSED!
+============================================================

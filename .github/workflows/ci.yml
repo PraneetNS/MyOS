@@ -271,9 +271,10 @@ jobs:
       - name: Run Full Test Boot Suite (3x Consistency)
         timeout-minutes: 90
         run: |
+          # GitHub-hosted runners use software emulation; avoid oversubscribing QEMU.
           for run in 1 2 3; do
             echo "=== Nightly Consistency Run $run/3 ==="
-            MYOS_SKIP_DISK_BUILD=1 ./tools/test_boot.sh || exit 1
+            MYOS_SKIP_DISK_BUILD=1 MYOS_JOBS=2 ./tools/test_boot.sh || exit 1
           done
 
       - name: Nightly Security Mutation Verification Suite
