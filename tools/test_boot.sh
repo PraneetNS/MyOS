@@ -994,6 +994,17 @@ run_session_32() {
     record_pass "32" "Desktop shell, apps, app sandbox and assistant window" "$(( $(date +%s) - T0 ))"
 }
 
+# Drivers and file systems: every tools/hwtest_*.py is one self-contained test
+run_session_33() {
+    local T0=$(date +%s)
+    echo "[TEST] Session 33: Drivers and file systems..."
+    local t
+    for t in tools/test_mount.py $(ls tools/hwtest_*.py 2>/dev/null); do
+        MYOS_TMPDIR="$WORKDIR" python3 "$t" || { echo "FAIL: S33 $t"; return 1; }
+    done
+    record_pass "33" "Drivers and file systems" "$(( $(date +%s) - T0 ))"
+}
+
 DEFAULT_JOBS=$(nproc 2>/dev/null || echo 2)
 if [ "$DEFAULT_JOBS" -gt 4 ]; then DEFAULT_JOBS=4; fi
 MAX_JOBS="${MYOS_JOBS:-$DEFAULT_JOBS}"
@@ -1002,7 +1013,7 @@ if [ -n "${MYOS_SESSIONS:-}" ]; then
     read -r -a WORK_UNITS <<< "$MYOS_SESSIONS"
 else
     # Order longest tasks first for optimal parallel packing
-    WORK_UNITS=(1_4 28 32 27 29 30 31 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
+    WORK_UNITS=(1_4 28 33 32 27 29 30 31 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
 fi
 
 echo "[SUITE] Running ${#WORK_UNITS[@]} session unit(s) with MYOS_JOBS=$MAX_JOBS (KVM=$([ -r /dev/kvm ] && [ -w /dev/kvm ] && [ "${MYOS_NO_KVM:-0}" != "1" ] && echo yes || echo no))"
@@ -1067,7 +1078,7 @@ echo ""
 echo "============================================================"
 echo "ONE-LINE-PER-SESSION SUMMARY"
 echo "============================================================"
-CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33)
 for s in "${CANONICAL_ORDER[@]}"; do
     if [ -f "$WORKDIR/status_${s}.txt" ]; then
         cat "$WORKDIR/status_${s}.txt"

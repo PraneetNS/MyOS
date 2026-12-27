@@ -142,6 +142,8 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { SYS_GETRLIMIT,      "getrlimit",      sc_handle_proc, SC_CLASS_PROC, SC_HOOK_SELF_ONLY,                         PROF_RUNTIME },
     { __NR_setrlimit,     "setrlimit",      sc_handle_proc, SC_CLASS_PROC, SC_HOOK_AGENT_GATE,                        PROF_PROC_OPS },
     { SYS_PRLIMIT64,      "prlimit64",      sc_handle_proc, SC_CLASS_PROC, SC_HOOK_AGENT_GATE,                        PROF_RUNTIME },
+    { __NR_mount,         "mount",          sc_handle_proc, SC_CLASS_PROC, SC_HOOK_AGENT_GATE,                        PROF_HOST_ONLY },
+    { __NR_umount2,       "umount2",        sc_handle_proc, SC_CLASS_PROC, SC_HOOK_AGENT_GATE,                        PROF_HOST_ONLY },
     { SYS_REBOOT,         "reboot",         sc_handle_proc, SC_CLASS_PROC, SC_HOOK_AGENT_GATE,                        PROF_HOST_ONLY },
 
     /* === SIGNAL: Signal delivery & handlers === */

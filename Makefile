@@ -11,7 +11,7 @@ endif
 
 MYOS_COMPILER_NAME ?= $(notdir $(CC))
 
-CFLAGS  = -m64 -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
+CFLAGS  = -m64 -fno-tree-loop-distribute-patterns -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
           -mno-sse -mno-mmx -mno-avx -fno-pie -fno-pic -fno-stack-protector \
           -fno-strict-aliasing -O2 -Wall -Wextra -nostdlib -MMD -MP \
           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DMYOS_TESTING=1 \
@@ -36,12 +36,16 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/pmm.o src/paging.o src/kheap.o src/kstack.o src/tss.o src/syscall.o src/futex.o \
        src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
        src/process.o src/scheduler.o src/kmutex.o src/stress.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
+       src/kstring.o src/block.o src/filesystem.o src/driver.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
        src/syscall_table.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
        src/sha256.o src/flow.o src/agent.o src/pci.o src/random.o \
        src/net/pbuf.o src/net/netdev.o src/net/virtio_net.o src/net/ethernet.o \
        src/net/arp.o src/net/ipv4.o src/net/icmp.o src/net/udp.o src/net/tcp.o
+
+# Drivers and file systems register themselves, see src/driver.h
+OBJS += $(patsubst %.c,%.o,$(sort $(wildcard src/drivers/*.c src/fs/*.c)))
 
 DEPS = $(OBJS:.o=.d)
 
@@ -56,6 +60,12 @@ boot/%.o: boot/%.s
 	$(AS) $(ASFLAGS) $< -o $@
 
 src/%.o: src/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/drivers/%.o: src/drivers/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/fs/%.o: src/fs/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 src/net/%.o: src/net/%.c
@@ -105,7 +115,7 @@ release: $(ISO) myos-desktop.iso disk.img
 	fi
 
 clean:
-	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
+	rm -f boot/*.o src/*.o src/*/*.o boot/*.d src/*.d src/*/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
 	rm -rf isodir dist
 
 .PHONY: all run run-desktop test clean release

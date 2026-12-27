@@ -1,0 +1,68 @@
+#ifndef BLOCK_H
+#define BLOCK_H
+
+/*
+ * Block devices beyond the boot disk.
+ *
+ * Drivers call block_register(). Partitions (MBR and GPT) are found and
+ * registered automatically. Each device appears as /dev/<name> and in
+ * /proc/partitions, and file systems read and write it through the cached byte
+ * interface below. The boot disk keeps its own path (blkdev.h, bcache.h); it is
+ * listed here read-only, because raw writes would bypass its write-back cache.
+ */
+
+#include <stdint.h>
+#include "kmutex.h"
+
+#define BLOCK_SECTOR 512U
+#define BLOCK_PAGE   4096U
+
+struct block_cache;
+
+typedef struct block_device {
+    char name[16];          /* "nvme0n1", "sda", "loop0" */
+    uint64_t sectors;       /* capacity in 512-byte sectors */
+    int read_only;
+    void* priv;             /* for the driver */
+    /*
+     * Transfer count (1..8) sectors at lba. buf is always one page-aligned 4 KB
+     * page in the direct map, so V2P(buf) is valid for DMA. Calls for one device
+     * are serialized and may sleep. Return 0 or a negative errno.
+     */
+    int (*read)(struct block_device* dev, uint64_t lba, uint32_t count, void* buf);
+    int (*write)(struct block_device* dev, uint64_t lba, uint32_t count, const void* buf);
+    int (*flush)(struct block_device* dev);     /* optional */
+    void (*release)(struct block_device* dev);  /* optional, called by block_unregister */
+
+    /* Managed by block.c */
+    struct block_device* parent; /* whole disk of a partition */
+    uint64_t start;              /* first sector within the parent */
+    int users;                   /* mounts and open claims */
+    kmutex_t lock;
+    struct block_cache* cache;
+    struct block_device* next;
+} block_device_t;
+
+/* dev must stay allocated until block_unregister. Returns 0 or a negative errno. */
+int block_register(block_device_t* dev);
+/* -EBUSY while the device or one of its partitions is in use */
+int block_unregister(block_device_t* dev);
+block_device_t* block_find(const char* name);       /* name without /dev/ */
+block_device_t* block_at(int index);
+int block_claim(block_device_t* dev);               /* for the time of a mount */
+void block_release(block_device_t* dev);
+
+/* Byte access through a small write-through cache. Kernel buffers only. Returns 0 or -errno. */
+int block_read(block_device_t* dev, uint64_t offset, void* buf, uint32_t len);
+int block_write(block_device_t* dev, uint64_t offset, const void* buf, uint32_t len);
+int block_flush(block_device_t* dev);
+int block_flush_all(void);
+
+/* Register the boot disk; called once at start */
+void block_init(void);
+
+/* Make a block device from a regular file. The vnode is referenced until it is unregistered. */
+struct vnode;
+int loop_attach(struct vnode* file, int read_only, block_device_t** out);
+
+#endif

@@ -1,3 +1,4 @@
+#include "filesystem.h"
 #include "procfs.h"
 #include "process.h"
 #include "scheduler.h"
@@ -34,6 +35,8 @@ static vnode_t proc_version_vnode;
 static vnode_t proc_cpuinfo_vnode;
 static vnode_t proc_stat_vnode;
 static vnode_t proc_mounts_vnode;
+static vnode_t proc_partitions_vnode;
+static vnode_t proc_filesystems_vnode;
 static vnode_t proc_global_cmdline_vnode;
 static vnode_t proc_pci_vnode;
 static vnode_t proc_kmutex_vnode;
@@ -511,7 +514,7 @@ static int proc_mounts_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
             append_str(text, &pos, 1024, path);
             append_char(text, &pos, 1024, ' ');
             append_str(text, &pos, 1024, fstype);
-            append_str(text, &pos, 1024, " rw,relatime 0 0\n");
+            append_str(text, &pos, 1024, vfs_mount_is_read_only(i) ? " ro,relatime 0 0\n" : " rw,relatime 0 0\n");
         }
     }
 
@@ -519,6 +522,44 @@ static int proc_mounts_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
     kfree(text);
     return res;
 }
+
+static int proc_partitions_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    char* text = (char*) kmalloc(4096);
+    if (!text) return -ENOMEM;
+    int pos = 0;
+    append_str(text, &pos, 4096, "major minor  #blocks  name\n\n");
+    block_device_t* d;
+    for (int i = 0; (d = block_at(i)) != 0; i++) {
+        append_str(text, &pos, 4096, " 259 ");
+        append_uint(text, &pos, 4096, (uint32_t) i);
+        append_str(text, &pos, 4096, " ");
+        append_uint(text, &pos, 4096, (uint32_t) (d->sectors / 2));
+        append_str(text, &pos, 4096, " ");
+        append_str(text, &pos, 4096, d->name);
+        append_str(text, &pos, 4096, "\n");
+    }
+    int res = procfs_read_helper(text, pos, offset, buf, count);
+    kfree(text);
+    return res;
+}
+
+static int proc_filesystems_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    char text[512];
+    int pos = 0;
+    append_str(text, &pos, sizeof(text), "nodev\tdevfs\nnodev\tprocfs\nnodev\ttmpfs\n");
+    filesystem_t* f;
+    for (int i = 0; (f = filesystem_at(i)) != 0; i++) {
+        append_str(text, &pos, sizeof(text), f->needs_device ? "\t" : "nodev\t");
+        append_str(text, &pos, sizeof(text), f->name);
+        append_str(text, &pos, sizeof(text), "\n");
+    }
+    return procfs_read_helper(text, pos, offset, buf, count);
+}
+
+static const struct fs_ops partitions_ops = { .read = proc_partitions_read, .stat = procfs_file_stat };
+static const struct fs_ops filesystems_ops = { .read = proc_filesystems_read, .stat = procfs_file_stat };
 
 static const struct fs_ops cpuinfo_ops = {
     .read = proc_cpuinfo_read,
@@ -1610,6 +1651,11 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_stat_vnode);
         return 0;
     }
+    if (streq(name, "partitions") || streq(name, "filesystems")) {
+        *out = name[0] == 'p' ? &proc_partitions_vnode : &proc_filesystems_vnode;
+        vnode_ref(*out);
+        return 0;
+    }
     if (streq(name, "mounts")) {
         *out = &proc_mounts_vnode;
         vnode_ref(&proc_mounts_vnode);
@@ -1842,6 +1888,15 @@ void procfs_init(void) {
     proc_stat_vnode.ops = &stat_ops;
     proc_stat_vnode.refcount = 1000;
     proc_stat_vnode.parent = &proc_root_vnode;
+
+    proc_partitions_vnode.type = VNODE_FILE;
+    proc_partitions_vnode.ops = &partitions_ops;
+    proc_partitions_vnode.refcount = 1000;
+    proc_partitions_vnode.parent = &proc_root_vnode;
+    proc_filesystems_vnode.type = VNODE_FILE;
+    proc_filesystems_vnode.ops = &filesystems_ops;
+    proc_filesystems_vnode.refcount = 1000;
+    proc_filesystems_vnode.parent = &proc_root_vnode;
 
     proc_mounts_vnode.type = VNODE_FILE;
     proc_mounts_vnode.size = 0;

@@ -1078,6 +1078,15 @@ pid_t forkpty(int *amaster, char *name, const struct termios *termp, const struc
     return pid;
 }
 
+int mount(const char* source, const char* target, const char* type, unsigned long flags, const void* data) {
+    long ret = __syscall5(__NR_mount, (long) source, (long) target, (long) type, (long) flags, (long) data);
+    return __check_syscall_err((int) ret);
+}
+
+int umount(const char* target) {
+    return __check_syscall_err((int) __syscall2(__NR_umount2, (long) target, 0));
+}
+
 int reboot(int cmd) {
     int ret = __syscall4(SYS_REBOOT, 0xfee1dead, 672274793, cmd, 0);
     return __check_syscall_err(ret);
