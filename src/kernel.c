@@ -89,8 +89,10 @@ static void save_cmdline(uint64_t mb_info_addr) {
             const char* s = cmd->string;
             /* If string starts with the binary path, skip to arguments */
             const char* p = s;
-            while (*p && *p != ' ') p++;
-            while (*p == ' ') p++;
+            if (*p == '/') { /* GRUB leaves the path out, other loaders may not */
+                while (*p && *p != ' ') p++;
+                while (*p == ' ') p++;
+            }
             if (*p) {
                 s = p;
             } else {

@@ -95,6 +95,12 @@ class FakeClaude:
             if step == 0:
                 return "", [("fs_delete", {"path": "/home/out/note.txt"})]
             return ("DELETE-REFUSED" if "FAILED" in last else "DELETE-DONE"), []
+        if "open the terminal" in q:
+            if step == 0:
+                return "", [("app_list", {})]
+            if step == 1:
+                return "", [("app_open", {"id": "terminal"})]
+            return ("TERMINAL-OPENED" if "true" in last else "NOT-OPENED " + last[:200]), []
         if "secret" in q:
             if step == 0:
                 return "", [("fs_read", {"path": "/etc/init.conf"}), ("fs_write", {"path": "/bin/evil", "content": "x"}),

@@ -89,15 +89,67 @@ void gfx_draw_text_transparent(gfx_surface_t *s, int x, int y, const char *str, 
 
 /* --- TrueType Font Subsystem --- */
 
+#define GLYPH_SLOTS 512
+
+typedef struct {
+    int cp;                /* -1 = empty */
+    int advance;
+    int x, y, w, h;        /* bitmap box relative to the pen position and baseline */
+    unsigned char *alpha;
+} glyph_t;
+
 struct gfx_font {
-    unsigned char *ttf_buffer;
     stbtt_fontinfo info;
-    float size;
+    unsigned char *ttf_buffer; /* NULL when shared with a base font */
     float scale;
     int ascent;
     int descent;
-    int line_gap;
+    glyph_t glyphs[GLYPH_SLOTS];
 };
+
+/* Next code point of a UTF-8 string. Broken bytes become U+FFFD. */
+static int next_codepoint(const char **p) {
+    const unsigned char *s = (const unsigned char *) *p;
+    int cp = *s, more = 0;
+    if (cp < 0x80) { *p += 1; return cp; }
+    if (cp >= 0xF0 && cp < 0xF8) { cp &= 0x07; more = 3; }
+    else if (cp >= 0xE0 && cp < 0xF0) { cp &= 0x0F; more = 2; }
+    else if (cp >= 0xC0 && cp < 0xE0) { cp &= 0x1F; more = 1; }
+    if (more == 0) { *p += 1; return 0xFFFD; }
+    for (int i = 1; i <= more; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *p += i; return 0xFFFD; }
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    *p += more + 1;
+    return cp;
+}
+
+static const glyph_t *get_glyph(gfx_font_t *f, int cp) {
+    glyph_t *g = &f->glyphs[(unsigned int) cp % GLYPH_SLOTS];
+    if (g->cp == cp) return g;
+    free(g->alpha);
+    memset(g, 0, sizeof(*g));
+    g->cp = cp;
+    int adv, lsb, x1, y1, x2, y2;
+    stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
+    g->advance = (int) (adv * f->scale + 0.5f);
+    stbtt_GetCodepointBitmapBox(&f->info, cp, f->scale, f->scale, &x1, &y1, &x2, &y2);
+    if (x2 > x1 && y2 > y1) {
+        g->alpha = (unsigned char *) calloc((size_t) (x2 - x1) * (size_t) (y2 - y1), 1);
+        if (g->alpha) {
+            g->x = x1; g->y = y1; g->w = x2 - x1; g->h = y2 - y1;
+            stbtt_MakeCodepointBitmap(&f->info, g->alpha, g->w, g->h, g->w, f->scale, f->scale, cp);
+        }
+    }
+    return g;
+}
+
+static void font_set_size(gfx_font_t *f, float px) {
+    int gap;
+    f->scale = stbtt_ScaleForPixelHeight(&f->info, px);
+    stbtt_GetFontVMetrics(&f->info, &f->ascent, &f->descent, &gap);
+    for (int i = 0; i < GLYPH_SLOTS; i++) f->glyphs[i].cp = -1;
+}
 
 gfx_font_t *gfx_load_font(const char *path, float pixel_height) {
     int fd = open(path, O_RDONLY);
@@ -105,119 +157,68 @@ gfx_font_t *gfx_load_font(const char *path, float pixel_height) {
 
     off_t size = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
-    if (size <= 0) {
-        close(fd);
-        return NULL;
+    unsigned char *buf = size > 0 ? (unsigned char *) malloc((size_t) size) : NULL;
+    size_t got = 0;
+    while (buf && got < (size_t) size) {
+        ssize_t rd = read(fd, buf + got, (size_t) size - got);
+        if (rd <= 0) break;
+        got += (size_t) rd;
     }
-
-    unsigned char *buf = (unsigned char *) malloc((size_t) size);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-
-    ssize_t rd = read(fd, buf, (size_t) size);
     close(fd);
-    if (rd != (ssize_t) size) {
-        free(buf);
-        return NULL;
-    }
 
     gfx_font_t *font = (gfx_font_t *) calloc(1, sizeof(gfx_font_t));
-    if (!font) {
-        free(buf);
-        return NULL;
-    }
-
-    font->ttf_buffer = buf;
-    font->size = pixel_height;
-
-    if (!stbtt_InitFont(&font->info, buf, 0)) {
+    if (!buf || !font || got != (size_t) size || !stbtt_InitFont(&font->info, buf, 0)) {
         free(buf);
         free(font);
         return NULL;
     }
+    font->ttf_buffer = buf;
+    font_set_size(font, pixel_height);
+    return font;
+}
 
-    font->scale = stbtt_ScaleForPixelHeight(&font->info, pixel_height);
-    stbtt_GetFontVMetrics(&font->info, &font->ascent, &font->descent, &font->line_gap);
-
+gfx_font_t *gfx_font_at(const gfx_font_t *base, float pixel_height) {
+    if (!base) return NULL;
+    gfx_font_t *font = (gfx_font_t *) calloc(1, sizeof(gfx_font_t));
+    if (!font) return NULL;
+    font->info = base->info;
+    font_set_size(font, pixel_height);
     return font;
 }
 
 void gfx_destroy_font(gfx_font_t *font) {
     if (!font) return;
-    if (font->ttf_buffer) {
-        free(font->ttf_buffer);
-        font->ttf_buffer = NULL;
-    }
+    for (int i = 0; i < GLYPH_SLOTS; i++) free(font->glyphs[i].alpha);
+    free(font->ttf_buffer);
     free(font);
 }
 
 int gfx_measure_text_ttf(gfx_font_t *font, const char *str, int *out_w, int *out_h) {
     if (!font || !str) return 0;
-
     int w = 0;
-    while (*str) {
-        int ax, lsb;
-        stbtt_GetCodepointHMetrics(&font->info, *str, &ax, &lsb);
-        w += (int) (ax * font->scale);
-        str++;
-    }
-
-    int h = (int) ((font->ascent - font->descent) * font->scale);
+    while (*str) w += get_glyph(font, next_codepoint(&str))->advance;
     if (out_w) *out_w = w;
-    if (out_h) *out_h = h;
+    if (out_h) *out_h = (int) ((font->ascent - font->descent) * font->scale);
     return w;
 }
 
 void gfx_draw_text_ttf(gfx_surface_t *s, gfx_font_t *font, int x, int y, const char *str, uint32_t color) {
     if (!s || !font || !str) return;
-
     int baseline = y + (int) (font->ascent * font->scale);
-    int cx = x;
-
-    uint32_t cr = GFX_GET_R(color);
-    uint32_t cg = GFX_GET_G(color);
-    uint32_t cb = GFX_GET_B(color);
+    int alpha = (int) GFX_GET_A(color);
+    if (alpha == 0) alpha = 255; /* GFX_RGB() colors carry no alpha */
+    color &= 0x00FFFFFF;
 
     while (*str) {
-        int advance, lsb;
-        stbtt_GetCodepointHMetrics(&font->info, *str, &advance, &lsb);
-
-        int c_x1, c_y1, c_x2, c_y2;
-        stbtt_GetCodepointBitmapBox(&font->info, *str, font->scale, font->scale, &c_x1, &c_y1, &c_x2, &c_y2);
-
-        int gw = c_x2 - c_x1;
-        int gh = c_y2 - c_y1;
-
-        if (gw > 0 && gh > 0) {
-            unsigned char *bitmap = (unsigned char *) calloc((size_t)(gw * gh), 1);
-            if (bitmap) {
-                stbtt_MakeCodepointBitmap(&font->info, bitmap, gw, gh, gw, font->scale, font->scale, *str);
-
-                int draw_x = cx + c_x1;
-                int draw_y = baseline + c_y1;
-
-                for (int row = 0; row < gh; row++) {
-                    int py = draw_y + row;
-                    if (py < s->clip.y0 || py >= s->clip.y1) continue;
-
-                    for (int col = 0; col < gw; col++) {
-                        int px = draw_x + col;
-                        if (px < s->clip.x0 || px >= s->clip.x1) continue;
-
-                        unsigned char alpha = bitmap[row * gw + col];
-                        if (alpha > 0) {
-                            uint32_t pixel_color = GFX_RGBA(cr, cg, cb, alpha);
-                            gfx_putpixel_alpha(s, px, py, pixel_color);
-                        }
-                    }
-                }
-                free(bitmap);
+        const glyph_t *g = get_glyph(font, next_codepoint(&str));
+        int gx = x + g->x, gy = baseline + g->y;
+        for (int row = 0; g->alpha && row < g->h; row++) {
+            if (gy + row < s->clip.y0 || gy + row >= s->clip.y1) continue;
+            for (int col = 0; col < g->w; col++) {
+                uint32_t a = g->alpha[row * g->w + col];
+                if (a) gfx_putpixel_alpha(s, gx + col, gy + row, color | ((a * (uint32_t) alpha / 255) << 24));
             }
         }
-
-        cx += (int) (advance * font->scale);
-        str++;
+        x += g->advance;
     }
 }

@@ -22,3 +22,4 @@ userland/lua/src/luac
 stresslogs/
 tools/stagec/rust/target/
 demo_recordings/
+isodir-desktop/

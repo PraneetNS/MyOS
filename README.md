@@ -29,8 +29,31 @@ qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
 ```
 > *Tip*: `-m 256` suffices for base OS daemons and Sessions 1–25; use `-m 512` for CPython 3.12 / Go / Rust / OpenSSL / `mpkg`; use `-m 4096` (with `-enable-kvm -cpu host` on Linux/WSL or `-cpu max` under TCG for AVX2) for local `llama.cpp` GGUF models.
 
-### 3. Talk to It
-Connect a model and use the OS in plain language. This needs a build from source (step 4) until the next release. The API key stays on the host.
+### 3. Start the Desktop
+```bash
+make run-desktop
+```
+This builds `myos-desktop.iso` and boots into the desktop: a home screen with an Ask bar, live system and agent cards, a dock, and apps. Set `ANTHROPIC_API_KEY`, or `OPENAI_BASE_URL` and `OPENAI_MODEL`, first to connect a model. Without one, everything except the assistant works. From a text boot, run `startdesktop`.
+
+![The MyOS desktop](docs/images/desktop.png)
+
+| App | What it does |
+|:---|:---|
+| Assistant | Chat that can read files, write files and open apps, inside a kernel sandbox. Deletes wait for your approval |
+| Agents | What each agent may do and has used. Pause it, end it, or stop all |
+| Files | Browse, preview text and images, ask the assistant about a file |
+| App Center | Add your own programs, install signed packages, remove apps |
+| System Monitor, Settings | Processes, CPU, memory. Model, wallpaper, time zone, safety |
+| Terminal, Linux Shell, Python, SQLite, Lua, Editor | Command-line programs, each in its own window |
+
+**Add your own app** from the host, or in App Center inside MyOS. It runs in a sandbox:
+```bash
+tools/add_app.sh ./myprogram --name "My App"
+```
+See [docs/apps.md](docs/apps.md) for the format, permissions, and how to write an app with a window.
+
+### 4. Talk to It in Text Mode
+Connect a model and use the OS in plain language. This needs a build from source (step 5) until the next release. The API key stays on the host.
 
 On the host, start the bridge with one of these:
 ```bash
@@ -52,7 +75,7 @@ sh:/$ ask --write /home/projects     # a conversation that may also write there
 ```
 The assistant runs as a confined kernel agent. By default it reads `/home`, `/proc`, `/share` and `/tmp`, writes only `/home/out`, and needs your `y` for each delete. See [docs/assistant.md](docs/assistant.md).
 
-### 4. Local One-Liner to Reproduce CI Locally
+### 5. Local One-Liner to Reproduce CI Locally
 ```bash
 make clean && make all && ./userland/build.sh && ./tools/build_disk.sh && ./tools/test_boot.sh
 ```

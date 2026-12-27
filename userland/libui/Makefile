@@ -6,7 +6,7 @@ AR = $(PREFIX)/bin/$(TARGET)-ar
 RANLIB = $(PREFIX)/bin/$(TARGET)-ranlib
 
 CFLAGS = -O2 -Wall -fno-pie -fno-stack-protector -mcmodel=small -I. -I../../libmyos/include -I../libgfx -I../libwin -I../libjson -isystem $(PREFIX)/$(TARGET)/include
-OBJS = ui_core.o ui_widgets.o ui_text.o ui_advanced.o ui_a11y.o
+OBJS = ui_core.o ui_widgets.o ui_text.o ui_advanced.o ui_a11y.o kit.o
 
 all: libui.a install
 
@@ -20,6 +20,7 @@ libui.a: $(OBJS)
 install: libui.a
 	mkdir -p $(PREFIX)/$(TARGET)/include
 	cp -f ../../libmyos/include/ui.h $(PREFIX)/$(TARGET)/include/
+	cp -f ../../libmyos/include/kit.h $(PREFIX)/$(TARGET)/include/
 	mkdir -p $(PREFIX)/$(TARGET)/lib
 	cp -f libui.a $(PREFIX)/$(TARGET)/lib/
 	mkdir -p ../../libmyos/

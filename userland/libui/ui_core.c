@@ -11,16 +11,16 @@
 #include "ui_internal.h"
 
 static ui_theme_t s_default_theme = {
-    .bg_color        = 0xFFF1F5F9, /* Light slate background */
-    .panel_bg        = 0xFFFFFFFF, /* White */
-    .text_color      = 0xFF0F172A, /* Deep slate text */
-    .text_secondary  = 0xFF64748B, /* Muted slate */
-    .primary         = 0xFF2563EB, /* Royal Blue */
-    .primary_hover   = 0xFF1D4ED8, /* Darker Blue */
-    .primary_active  = 0xFF1E40AF, /* Deep Navy */
-    .border_color    = 0xFFCBD5E1, /* Light gray border */
-    .focus_ring      = 0xFF38BDF8, /* Sky Blue outline */
-    .selection_bg    = 0xFF93C5FD  /* Soft blue selection */
+    .bg_color        = 0xFF0E1422,
+    .panel_bg        = 0xFF161E30,
+    .text_color      = 0xFFE6EBF5,
+    .text_secondary  = 0xFF93A0BA,
+    .primary         = 0xFF4F6BED,
+    .primary_hover   = 0xFF6680F5,
+    .primary_active  = 0xFF3C55C8,
+    .border_color    = 0xFF2B3752,
+    .focus_ring      = 0xFF8FA6FF,
+    .selection_bg    = 0xFF2F4278
 };
 
 ui_theme_t* ui_theme_get_default(void) {

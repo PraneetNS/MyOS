@@ -1,291 +1,263 @@
-/*
- * files.c - Graphical File Manager for MyOS
- *
- * Stage 18B-2 Step 5a
- * Built using libui (Widget Toolkit)
- * Features:
- * - Directory navigation with path breadcrumbs
- * - Up / Home / Refresh buttons
- * - LFN support with directory contents listing ([DIR] / [FILE])
- * - File selection, item counter, and status bar
- * - Open action for folder navigation and file inspection
- * - Delete action for file removal
- */
+/* files - file manager with previews */
+#include <kit.h>
+#include "include/apps.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <ui.h>
-
-#define MAX_PATH_LEN 256
-#define MAX_ENTRIES  128
+#define MAX_ENTRIES 512
+#define PREVIEW     4000
 
 typedef struct {
-    char name[128];
-    int is_dir;
-    uint32_t size;
-} file_item_t;
+    char name[256];
+    bool dir;
+    long size;
+} entry_t;
 
-static char s_current_dir[MAX_PATH_LEN] = "/";
-static file_item_t s_entries[MAX_ENTRIES];
-static int s_num_entries = 0;
+static entry_t s_list[MAX_ENTRIES];
+static int s_count, s_sel = -1, s_scroll;
+static char s_dir[256] = "/home", s_note[256], s_new[64], s_preview[PREVIEW + 1];
+static bool s_naming, s_cut, s_confirm;
+static gfx_surface_t* s_image;
+enum { NONE, TEXT, IMAGE, PROGRAM, OTHER } s_kind;
 
-static ui_app_t*    g_app = NULL;
-static ui_window_t* g_win = NULL;
-static ui_widget_t* g_path_box = NULL;
-static ui_widget_t* g_listbox = NULL;
-static ui_widget_t* g_status_lbl = NULL;
-
-static void refresh_directory(const char* dir_path);
-
-static int compare_entries(const void* a, const void* b) {
-    const file_item_t* fa = (const file_item_t*)a;
-    const file_item_t* fb = (const file_item_t*)b;
-    if (fa->is_dir != fb->is_dir) {
-        return fb->is_dir - fa->is_dir; /* Directories first */
-    }
-    return strcmp(fa->name, fb->name);
+static int compare(const void* x, const void* y) {
+    const entry_t *a = x, *b = y;
+    return a->dir != b->dir ? (a->dir ? -1 : 1) : strcmp(a->name, b->name);
 }
 
-static void load_directory(const char* path) {
-    s_num_entries = 0;
-    int fd = open(path, O_RDONLY, 0);
-    if (fd < 0) {
+static void full_path(const char* name, char* out, size_t cap) {
+    snprintf(out, cap, "%s%s%s", s_dir, strcmp(s_dir, "/") == 0 ? "" : "/", name);
+}
+
+static void load_dir(void) {
+    s_count = 0;
+    s_sel = -1;
+    s_scroll = 0;
+    s_kind = NONE;
+    s_confirm = false;
+    DIR* d = opendir(s_dir);
+    if (!d) {
+        snprintf(s_note, sizeof(s_note), "Cannot open %s: %s", s_dir, strerror(errno));
         return;
     }
-
-    struct dirent de;
-    while (getdents(fd, &de, sizeof(de)) > 0 && s_num_entries < MAX_ENTRIES) {
-        if (de.d_name[0] == '\0') continue;
-        if (strcmp(de.d_name, ".") == 0) continue;
-
-        file_item_t* item = &s_entries[s_num_entries++];
-        strncpy(item->name, de.d_name, sizeof(item->name) - 1);
-        item->name[sizeof(item->name) - 1] = '\0';
-        item->is_dir = (de.d_type == 2); /* DT_DIR = 2 */
-        item->size = de.d_size;
+    s_note[0] = '\0';
+    struct dirent* de = NULL;
+    while (s_count < MAX_ENTRIES && (de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        entry_t* e = &s_list[s_count++];
+        char path[512];
+        struct stat st;
+        snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+        full_path(e->name, path, sizeof(path));
+        bool ok = stat(path, &st) == 0;
+        e->dir = ok && S_ISDIR(st.st_mode);
+        e->size = ok ? (long)st.st_size : 0;
     }
-    close(fd);
-
-    if (s_num_entries > 1) {
-        qsort(s_entries, s_num_entries, sizeof(file_item_t), compare_entries);
-    }
+    if (de) snprintf(s_note, sizeof(s_note), "Showing the first %d items", MAX_ENTRIES);
+    closedir(d);
+    qsort(s_list, (size_t)s_count, sizeof(entry_t), compare);
 }
 
-static void refresh_directory(const char* dir_path) {
-    strncpy(s_current_dir, dir_path, sizeof(s_current_dir) - 1);
-    s_current_dir[sizeof(s_current_dir) - 1] = '\0';
-
-    /* Normalize root */
-    if (s_current_dir[0] == '\0') {
-        strcpy(s_current_dir, "/");
+static void go(const char* dir) {
+    if (strlen(dir) >= sizeof(s_dir)) {
+        snprintf(s_note, sizeof(s_note), "The path is too long");
+        return;
     }
-
-    ui_textbox_set_text(g_path_box, s_current_dir);
-    ui_listbox_clear(g_listbox);
-
-    load_directory(s_current_dir);
-
-    for (int i = 0; i < s_num_entries; i++) {
-        char line[200];
-        if (s_entries[i].is_dir) {
-            snprintf(line, sizeof(line), "[DIR]  %s", s_entries[i].name);
-        } else {
-            snprintf(line, sizeof(line), "[FILE] %s  (%u B)", s_entries[i].name, (unsigned int)s_entries[i].size);
-        }
-        ui_listbox_add_item(g_listbox, line);
-    }
-
-    char st[128];
-    snprintf(st, sizeof(st), "%d items in %s", s_num_entries, s_current_dir);
-    ui_label_set_text(g_status_lbl, st);
-    ui_window_invalidate(g_win);
+    snprintf(s_dir, sizeof(s_dir), "%s", dir);
+    load_dir();
 }
 
-static void on_btn_up(ui_widget_t* w, void* user_data) {
-    (void)w; (void)user_data;
-    if (strcmp(s_current_dir, "/") == 0) return;
+static void select_entry(int i) {
+    char path[512];
+    s_sel = i;
+    s_confirm = false;
+    s_kind = NONE;
+    if (s_image) gfx_destroy_surface(s_image);
+    s_image = NULL;
+    if (s_list[i].dir) return;
+    full_path(s_list[i].name, path, sizeof(path));
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, s_preview, PREVIEW) : -1;
+    if (fd >= 0) close(fd);
+    if (n < 0) {
+        snprintf(s_note, sizeof(s_note), "Cannot read %s: %s", s_list[i].name, strerror(errno));
+        return;
+    }
+    s_preview[n] = '\0';
+    s_cut = n == PREVIEW;
+    if (n >= 4 && memcmp(s_preview, "\177ELF", 4) == 0) s_kind = PROGRAM;
+    else if (n >= 4 && (memcmp(s_preview, "\x89PNG", 4) == 0 || memcmp(s_preview, "BM", 2) == 0 || memcmp(s_preview, "\xFF\xD8\xFF", 3) == 0) &&
+             s_list[i].size < 8 * 1024 * 1024 && (s_image = gfx_load_image(path)) != NULL) s_kind = IMAGE;
+    else s_kind = memchr(s_preview, '\0', (size_t)n) ? OTHER : TEXT;
+}
 
-    char* last_slash = strrchr(s_current_dir, '/');
-    if (last_slash && last_slash != s_current_dir) {
-        *last_slash = '\0';
+static void size_text(long size, char* out, size_t cap) {
+    if (size < 1024) snprintf(out, cap, "%ld B", size);
+    else if (size < 1024 * 1024) snprintf(out, cap, "%ld KB", size / 1024);
+    else snprintf(out, cap, "%ld.%ld MB", size / 1048576, size % 1048576 * 10 / 1048576);
+}
+
+static void start(const char* const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() != 0) _exit(0);
+        for (int fd = 3; fd < 64; fd++) close(fd);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+static void preview(kit_t* k, int x, int y, int w, int h) {
+    entry_t* e = &s_list[s_sel];
+    char path[512], t[600];
+    full_path(e->name, path, sizeof(path));
+    kit_card(k, x, y, w, h);
+    kit_text_fit(k, x + 16, y + 14, w - 32, KIT_BOLD, KIT_TEXT, e->name);
+    if (e->dir) {
+        kit_text(k, x + 16, y + 38, KIT_SMALL, KIT_MUTED, "Folder");
     } else {
-        strcpy(s_current_dir, "/");
+        size_text(e->size, t, sizeof(t));
+        kit_text(k, x + 16, y + 38, KIT_SMALL, KIT_MUTED, t);
     }
-    refresh_directory(s_current_dir);
-}
-
-static void on_btn_home(ui_widget_t* w, void* user_data) {
-    (void)w; (void)user_data;
-    refresh_directory("/home");
-}
-
-static void on_btn_refresh(ui_widget_t* w, void* user_data) {
-    (void)w; (void)user_data;
-    refresh_directory(s_current_dir);
-}
-
-static void open_selected_item(void) {
-    const char* sel = ui_listbox_get_selected(g_listbox);
-    if (!sel || !sel[0]) return;
-
-    int is_dir = (strncmp(sel, "[DIR]  ", 7) == 0);
-    const char* name_start = is_dir ? sel + 7 : sel + 7;
-
-    char target_name[128];
-    strncpy(target_name, name_start, sizeof(target_name) - 1);
-    target_name[sizeof(target_name) - 1] = '\0';
-
-    if (!is_dir) {
-        /* Strip size suffix: "file.txt  (123 B)" */
-        char* sp = strstr(target_name, "  (");
-        if (sp) *sp = '\0';
+    int by = y + h - 48, half = (w - 40) / 2;
+    if (e->dir) {
+        if (kit_button(k, x + 16, by, half, 34, "Open", KIT_PRIMARY)) go(path);
+        return;
     }
-
-    if (is_dir) {
-        char new_path[MAX_PATH_LEN];
-        if (strcmp(s_current_dir, "/") == 0) {
-            snprintf(new_path, sizeof(new_path), "/%s", target_name);
-        } else {
-            snprintf(new_path, sizeof(new_path), "%s/%s", s_current_dir, target_name);
+    if (kit_button(k, x + 24 + half, by, half, 34, s_confirm ? "Really delete" : "Delete", s_confirm ? KIT_DANGER : KIT_PLAIN)) {
+        if (s_confirm) {
+            bool ok = unlink(path) == 0;
+            int err = errno;
+            load_dir();
+            if (ok) snprintf(s_note, sizeof(s_note), "Deleted");
+            else snprintf(s_note, sizeof(s_note), "Cannot delete: %s", strerror(err));
+            return;
         }
-        refresh_directory(new_path);
-    } else {
-        char st[160];
-        snprintf(st, sizeof(st), "Selected file: %s", target_name);
-        ui_label_set_text(g_status_lbl, st);
-        ui_window_invalidate(g_win);
+        s_confirm = true;
     }
-}
-
-static void on_btn_open(ui_widget_t* w, void* user_data) {
-    (void)w; (void)user_data;
-    open_selected_item();
-}
-
-static void on_btn_delete(ui_widget_t* w, void* user_data) {
-    (void)w; (void)user_data;
-    const char* sel = ui_listbox_get_selected(g_listbox);
-    if (!sel || !sel[0]) return;
-
-    int is_dir = (strncmp(sel, "[DIR]  ", 7) == 0);
-    const char* name_start = is_dir ? sel + 7 : sel + 7;
-    char target_name[128];
-    strncpy(target_name, name_start, sizeof(target_name) - 1);
-    target_name[sizeof(target_name) - 1] = '\0';
-
-    if (!is_dir) {
-        char* sp = strstr(target_name, "  (");
-        if (sp) *sp = '\0';
-    }
-
-    char full_path[MAX_PATH_LEN];
-    if (strcmp(s_current_dir, "/") == 0) {
-        snprintf(full_path, sizeof(full_path), "/%s", target_name);
-    } else {
-        snprintf(full_path, sizeof(full_path), "%s/%s", s_current_dir, target_name);
-    }
-
-    if (!is_dir) {
-        if (unlink(full_path) == 0) {
-            char st[160];
-            snprintf(st, sizeof(st), "Deleted %s", target_name);
-            ui_label_set_text(g_status_lbl, st);
-            refresh_directory(s_current_dir);
-        } else {
-            char st[160];
-            snprintf(st, sizeof(st), "Failed to delete %s", target_name);
-            ui_label_set_text(g_status_lbl, st);
-            ui_window_invalidate(g_win);
+    if (s_kind == PROGRAM) {
+        kit_paragraph(k, x + 16, y + 66, w - 32, KIT_SMALL, KIT_MUTED,
+                      "This is a program. Add it as an app to give it an icon and run it in a sandbox.", 1);
+        if (kit_button(k, x + 16, by, half, 34, "Add as app", KIT_PRIMARY)) {
+            const char* argv[] = { "/bin/term.elf", "-T", "Add app", "-e", "/bin/appctl.elf", "install", path, NULL };
+            start(argv);
         }
-    } else {
-        if (rmdir(full_path) == 0) {
-            refresh_directory(s_current_dir);
-        } else {
-            char st[160];
-            snprintf(st, sizeof(st), "Directory not empty: %s", target_name);
-            ui_label_set_text(g_status_lbl, st);
-            ui_window_invalidate(g_win);
-        }
+        return;
     }
+    if (s_kind == TEXT) {
+        if (kit_button(k, x + 16, by, half, 34, "Edit", KIT_PRIMARY)) {
+            const char* argv[] = { "/bin/term.elf", "-T", e->name, "-e", "/bin/kilo.elf", path, NULL };
+            start(argv);
+        }
+        if (kit_button(k, x + 16, by - 42, w - 32, 34, "\u2726 Ask about this file", KIT_PLAIN)) {
+            snprintf(t, sizeof(t), "Read the file %s and tell me what is in it", path);
+            const char* argv[] = { "/bin/assistant.elf", t, NULL };
+            start(argv);
+        }
+        gfx_set_clip(k->s, x + 16, y + 64, x + w - 12, by - 52);
+        kit_paragraph(k, x + 16, y + 66, w - 32, KIT_SMALL, 0xFFC3CDE0, s_preview, 1);
+        gfx_reset_clip(k->s);
+        if (s_cut) kit_text(k, x + 90, y + 38, KIT_SMALL, KIT_MUTED, "Start of the file");
+        return;
+    }
+    if (s_kind == IMAGE) {
+        int iw = s_image->width, ih = s_image->height, bw = w - 32, bh = by - y - 80;
+        int dw = iw, dh = ih;
+        if (dw > bw) { dh = dh * bw / dw; dw = bw; }
+        if (dh > bh) { dw = dw * bh / dh; dh = bh; }
+        for (int row = 0; row < dh; row++)
+            for (int col = 0; col < dw; col++)
+                gfx_putpixel(k->s, x + 16 + (bw - dw) / 2 + col, y + 66 + row,
+                             0xFF000000 | gfx_getpixel(s_image, col * iw / dw, row * ih / dh));
+        snprintf(t, sizeof(t), "%d x %d", iw, ih);
+        kit_text(k, x + 90, y + 38, KIT_SMALL, KIT_MUTED, t);
+        return;
+    }
+    kit_text(k, x + 16, y + 66, KIT_SMALL, KIT_MUTED, "No preview for this kind of file");
 }
 
-static void on_list_select(ui_widget_t* w, int new_idx, void* user_data) {
-    (void)w; (void)user_data;
-    if (new_idx >= 0 && new_idx < s_num_entries) {
-        char st[160];
-        snprintf(st, sizeof(st), "%s: %s (%u B)",
-                 s_entries[new_idx].is_dir ? "Folder" : "File",
-                 s_entries[new_idx].name, (unsigned int)s_entries[new_idx].size);
-        ui_label_set_text(g_status_lbl, st);
-        ui_window_invalidate(g_win);
+static void draw(kit_t* k) {
+    static const struct { const char *name, *path; } places[] = {
+        { "Home", "/home" }, { "Agent output", "/home/out" }, { "Apps", "/home/apps" }, { "Shared", "/share" }, { "Whole system", "/" },
+    };
+    gfx_fill_rect(k->s, 0, 0, 150, k->h, KIT_CARD);
+    for (int i = 0; i < 5; i++)
+        if (kit_button(k, 10, 14 + i * 42, 130, 34, places[i].name, strcmp(s_dir, places[i].path) == 0 ? KIT_PLAIN : KIT_GHOST)) go(places[i].path);
+
+    int x = 166, w = k->w - x - 16;
+    if (kit_button(k, x, 14, 44, 34, "\u2191", KIT_PLAIN) && strcmp(s_dir, "/") != 0) {
+        char up[256];
+        snprintf(up, sizeof(up), "%s", s_dir);
+        char* slash = strrchr(up, '/');
+        slash[slash == up ? 1 : 0] = '\0';
+        go(up);
     }
+    kit_text_fit(k, x + 58, 22, w - 180, KIT_BOLD, KIT_TEXT, s_dir);
+    if (kit_button(k, k->w - 126, 14, 110, 34, "New folder", KIT_PLAIN)) {
+        s_naming = !s_naming;
+        s_new[0] = '\0';
+        kit_input_focus(k);
+        kit_redraw(k);
+    }
+    int y = 62;
+    if (s_naming) {
+        bool enter = kit_input(k, x, y, w - 100, 36, s_new, sizeof(s_new), "Folder name");
+        if (kit_button(k, k->w - 106, y, 90, 36, "Create", KIT_PRIMARY) || enter) {
+            char path[512];
+            full_path(s_new, path, sizeof(path));
+            if (!s_new[0] || strchr(s_new, '/')) {
+                snprintf(s_note, sizeof(s_note), "Enter a name without /");
+            } else if (mkdir(path, 0755) != 0) {
+                snprintf(s_note, sizeof(s_note), "Cannot create it: %s", strerror(errno));
+            } else {
+                s_naming = false;
+                load_dir();
+            }
+        }
+        y += 46;
+    }
+
+    int pane = s_sel >= 0 ? 270 : 0, lw = w - (pane ? pane + 12 : 0), lh = k->h - y - 38, row = 30;
+    s_scroll = kit_scroll(k, x, y, lw, lh, s_count * row, s_scroll);
+    for (int i = 0; i < s_count; i++) {
+        entry_t* e = &s_list[i];
+        int ry = y + i * row - s_scroll, over;
+        if (ry + row <= y || ry >= y + lh) continue;
+        if (kit_area(k, x, ry, lw - 10, row, "listitem", e->name, &over)) {
+            if (e->dir && s_sel == i) { /* a second click opens a folder */
+                char path[512];
+                full_path(e->name, path, sizeof(path));
+                go(path);
+                break;
+            }
+            select_entry(i);
+        }
+        if (i == s_sel || over) gfx_fill_round_rect(k->s, x, ry, lw - 10, row - 2, 7, i == s_sel ? 0xFF2F4278 : KIT_CARD);
+        gfx_fill_round_rect(k->s, x + 10, ry + 8, e->dir ? 16 : 12, 13, 3, e->dir ? 0xFFC27C0E : 0xFF5B6785);
+        kit_text_fit(k, x + 36, ry + 7, lw - 130, KIT_SMALL, KIT_TEXT, e->name);
+        if (!e->dir) {
+            char t[32];
+            size_text(e->size, t, sizeof(t));
+            kit_text(k, x + lw - 22 - kit_text_width(KIT_SMALL, t), ry + 7, KIT_SMALL, KIT_MUTED, t);
+        }
+    }
+    kit_scroll_end(k);
+    if (s_count == 0 && !s_note[0]) kit_text(k, x + 10, y + 10, KIT_BODY, KIT_MUTED, "This folder is empty");
+    if (s_sel >= 0) preview(k, k->w - 16 - pane, y, pane, lh);
+    char t[64];
+    snprintf(t, sizeof(t), "%d item%s", s_count, s_count == 1 ? "" : "s");
+    kit_text_fit(k, x, k->h - 28, w, KIT_SMALL, KIT_MUTED, s_note[0] ? s_note : t);
 }
 
 int main(int argc, char** argv) {
-    (void)argc; (void)argv;
-    printf("[files] Starting MyOS File Manager...\n");
-    fflush(stdout);
-
-    g_app = ui_app_create();
-    if (!g_app) {
-        fprintf(stderr, "[files] Failed to initialize libui app\n");
-        return 1;
+    kit_t* k = kit_open("Files", 780, 520, 0);
+    if (!k) return 1;
+    win_set_min_max_size(k->win, 620, 380, 0, 0);
+    go(argc > 1 && argv[1][0] == '/' ? argv[1] : "/home");
+    while (kit_wait(1000)) {
+        if (!kit_begin(k)) continue;
+        draw(k);
+        kit_end(k);
     }
-
-    int win_w = 580;
-    int win_h = 420;
-    g_win = ui_window_create(g_app, win_w, win_h, "File Manager");
-    if (!g_win) {
-        fprintf(stderr, "[files] Failed to create window\n");
-        ui_app_destroy(g_app);
-        return 1;
-    }
-
-    ui_widget_t* root = ui_window_get_root(g_win);
-
-    /* 1. Navigation Bar */
-    ui_widget_t* btn_up = ui_button_create(g_win, 10, 10, 50, 28, "Up", on_btn_up);
-    ui_widget_add_child(root, btn_up);
-
-    ui_widget_t* btn_home = ui_button_create(g_win, 65, 10, 55, 28, "Home", on_btn_home);
-    ui_widget_add_child(root, btn_home);
-
-    ui_widget_t* btn_refresh = ui_button_create(g_win, 125, 10, 65, 28, "Refresh", on_btn_refresh);
-    ui_widget_add_child(root, btn_refresh);
-
-    g_path_box = ui_textbox_create(g_win, 195, 10, 375, 28, "/", NULL);
-    ui_widget_add_child(root, g_path_box);
-
-    /* 2. File List Box */
-    g_listbox = ui_listbox_create(g_win, 10, 48, 560, 310, on_list_select);
-    ui_widget_add_child(root, g_listbox);
-
-    /* 3. Action Buttons */
-    ui_widget_t* btn_open = ui_button_create(g_win, 10, 368, 70, 28, "Open", on_btn_open);
-    ui_widget_add_child(root, btn_open);
-
-    ui_widget_t* btn_delete = ui_button_create(g_win, 85, 368, 70, 28, "Delete", on_btn_delete);
-    ui_widget_add_child(root, btn_delete);
-
-    /* 4. Status Bar */
-    g_status_lbl = ui_label_create(g_win, 165, 372, 405, 20, "Ready");
-    ui_label_set_color(g_status_lbl, 0xFF475569);
-    ui_widget_add_child(root, g_status_lbl);
-
-    /* Initial directory load */
-    refresh_directory("/");
-
-    ui_window_show(g_win);
-    printf("[files] File Manager window running\n");
-    fflush(stdout);
-
-    int ret = ui_app_run(g_app);
-    ui_app_destroy(g_app);
-    printf("[files] Exited cleanly.\n");
-    return ret;
+    return 0;
 }

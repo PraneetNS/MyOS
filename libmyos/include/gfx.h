@@ -119,6 +119,10 @@ void gfx_fill_rect(gfx_surface_t *s, int x, int y, int w, int h, uint32_t color)
 void gfx_fill_rect_alpha(gfx_surface_t *s, int x, int y, int w, int h, uint32_t color);
 void gfx_draw_circle(gfx_surface_t *s, int xc, int yc, int r, uint32_t color);
 void gfx_fill_circle(gfx_surface_t *s, int xc, int yc, int r, uint32_t color);
+/* Smooth-edged shapes. The color's alpha applies, so pass 0xFF...... for solid. */
+void gfx_fill_round_rect(gfx_surface_t *s, int x, int y, int w, int h, int r, uint32_t color);
+void gfx_draw_round_rect(gfx_surface_t *s, int x, int y, int w, int h, int r, uint32_t color);
+void gfx_fill_gradient(gfx_surface_t *s, int x, int y, int w, int h, uint32_t top, uint32_t bottom);
 
 /* Blitting */
 void gfx_blit(gfx_surface_t *dst, int dx, int dy, const gfx_surface_t *src, int sx, int sy, int sw, int sh);
@@ -131,6 +135,8 @@ void gfx_draw_text_transparent(gfx_surface_t *s, int x, int y, const char *str, 
 
 /* TrueType Font Rendering */
 gfx_font_t *gfx_load_font(const char *path, float pixel_height);
+/* The same typeface at another size, sharing the file data. Destroy it before its base. */
+gfx_font_t *gfx_font_at(const gfx_font_t *base, float pixel_height);
 void gfx_destroy_font(gfx_font_t *font);
 void gfx_draw_text_ttf(gfx_surface_t *s, gfx_font_t *font, int x, int y, const char *str, uint32_t color);
 int gfx_measure_text_ttf(gfx_font_t *font, const char *str, int *out_w, int *out_h);

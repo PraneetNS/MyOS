@@ -133,6 +133,10 @@ static void check_cmdline_extra(void) {
 
     char buf[256];
     if (fgets(buf, sizeof(buf), fp)) {
+        if (strstr(buf, "mode=desktop") && num_services < MAX_SERVICES) {
+            char desktop_entry[] = "respawn /dev/null /bin/startdesktop.elf";
+            parse_line(desktop_entry);
+        }
         if (strstr(buf, "serial_shell=1")) {
             /* Check if serial0 already configured */
             int found = 0;

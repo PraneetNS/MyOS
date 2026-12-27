@@ -227,7 +227,7 @@ struct approval_state {
     uint32_t agent_id;
     char agent_name[32];
     char skill[64];
-    char args_summary[128];
+    char args_summary[256];
     char args_hash[64];
     uint64_t expires_ms;
     int focused_btn; /* 0 = Deny, 1 = Allow Once, 2 = Allow Session */
@@ -312,7 +312,8 @@ struct client_buffer {
 };
 
 struct server_window {
-    uint32_t id;
+    uint32_t id;   /* unique across all clients */
+    uint32_t cid;  /* the number its own client uses */
     int client_idx;
     int32_t x;
     int32_t y;
@@ -352,6 +353,7 @@ struct server_window {
 
     struct client_buffer buffers[2];
     int active_buffer; /* 0 or 1, or -1 if none */
+    int damaged;       /* client named the changed area since its last commit */
 
     int alive;
 };
@@ -387,6 +389,29 @@ static int mouse_buttons = 0;
 static int g_current_cursor = CURSOR_ARROW;
 
 static struct desktop_theme g_theme;
+static gfx_font_t* g_font = NULL;       /* NULL falls back to the bitmap font */
+static gfx_font_t* g_font_title = NULL;
+
+static void draw_label(gfx_surface_t* s, gfx_font_t* font, int x, int y, const char* text, uint32_t color) {
+    if (font) gfx_draw_text_ttf(s, font, x, y, text, color);
+    else gfx_draw_text_transparent(s, x, y, text, color);
+}
+
+static int label_width(gfx_font_t* font, const char* text) {
+    return font ? gfx_measure_text_ttf(font, text, NULL, NULL) : (int)strlen(text) * 8;
+}
+
+/* Shorten text in place, on a character boundary, until it fits */
+static void fit_label(gfx_font_t* font, char* text, int max_w) {
+    size_t n = strlen(text);
+    if (label_width(font, text) <= max_w) return;
+    while (n > 0) {
+        do n--; while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80);
+        text[n] = '\0';
+        if (label_width(font, text) + label_width(font, "...") <= max_w) break;
+    }
+    strcat(text, "...");
+}
 static struct client clients[MAX_CLIENTS];
 static struct ctrl_client ctrl_clients[MAX_CTRL_CLIENTS];
 static struct server_window windows[MAX_WINDOWS];
@@ -538,6 +563,51 @@ static const char* s_cursor_nesw[16] = {
 /* Forward Declarations */
 static void add_dirty_rect(int x, int y, int w, int h);
 static struct server_window* find_window_by_id(uint32_t wid);
+/* Look up a window by the number its own client gave it */
+static struct server_window* find_client_window(int c_idx, uint32_t cid) {
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (windows[i].alive && windows[i].client_idx == c_idx && windows[i].cid == cid) return &windows[i];
+    }
+    return NULL;
+}
+
+/* Clients all number their windows from 1, so give each window its own global id */
+static uint32_t alloc_window_id(uint32_t wanted) {
+    static uint32_t next = 1;
+    if (wanted != 0 && !find_window_by_id(wanted)) return wanted;
+    while (next == 0 || find_window_by_id(next)) next++;
+    return next;
+}
+
+/* Stacking layers: desktop, normal windows, panels, popups */
+static int window_layer(const struct server_window* win) {
+    if (win->flags & WIN_FLAG_DESKTOP) return 0;
+    if (win->flags & WIN_FLAG_ALWAYS_TOP) return (win->flags & WIN_FLAG_POPUP) ? 3 : 2;
+    return 1;
+}
+
+/* Panels show state; they never take the keyboard away from an app */
+static int takes_focus(const struct server_window* win) {
+    return window_layer(win) != 2;
+}
+
+static int is_shell_window(const struct server_window* win) {
+    return window_layer(win) != 1;
+}
+
+/* Screen area left over by panels docked to the top or bottom edge */
+static void get_work_area(int* top, int* bottom) {
+    *top = 0;
+    *bottom = screen_h;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const struct server_window* w = &windows[i];
+        if (!w->alive || window_layer(w) != 2) continue;
+        int end = w->y + (int)w->height;
+        if (w->y <= 0 && end < screen_h / 2 && end > *top) *top = end;
+        if (end >= screen_h && w->y > screen_h / 2 && w->y < *bottom) *bottom = w->y;
+    }
+}
+
 static void get_window_frame(const struct server_window* win, int* fx, int* fy, int* fw, int* fh);
 static void invalidate_window_frame(const struct server_window* win);
 static void set_focused_window(uint32_t wid);
@@ -559,6 +629,8 @@ static void sigterm_handler(int sig) {
     g_running = 0;
 }
 
+#define WIN_CORNER 9
+
 /* Theme Configuration Parsing */
 static uint32_t parse_color_hex(const char* hex, uint32_t fallback) {
     if (!hex) return fallback;
@@ -574,13 +646,13 @@ static uint32_t parse_color_hex(const char* hex, uint32_t fallback) {
 
 static void load_desktop_config(const char* path) {
     /* Sane defaults */
-    g_theme.active_titlebar   = 0xFF1E3A8A; /* Deep blue */
-    g_theme.inactive_titlebar = 0xFF475569; /* Slate gray */
-    g_theme.titlebar_text     = 0xFFFFFFFF; /* White */
-    g_theme.active_border     = 0xFF3B82F6; /* Vibrant blue */
-    g_theme.inactive_border   = 0xFF64748B; /* Muted slate */
-    g_theme.titlebar_height   = 24;
-    g_theme.border_width      = 3;
+    g_theme.active_titlebar   = 0xFF1B2438;
+    g_theme.inactive_titlebar = 0xFF131A2A;
+    g_theme.titlebar_text     = 0xFFE6EBF5;
+    g_theme.active_border     = 0xFF3D4F78;
+    g_theme.inactive_border   = 0xFF232D45;
+    g_theme.titlebar_height   = 32;
+    g_theme.border_width      = 1;
     strncpy(g_theme.keymap_path, "/usr/share/keymaps/us.map", sizeof(g_theme.keymap_path) - 1);
 
     FILE* fp = fopen(path, "r");
@@ -796,7 +868,7 @@ static void invalidate_window_frame(const struct server_window* win) {
     int fx, fy, fw, fh;
     get_window_frame(win, &fx, &fy, &fw, &fh);
     /* Invalidate frame and drop shadow */
-    add_dirty_rect(fx - 4, fy - 4, fw + 14, fh + 14);
+    add_dirty_rect(fx - 6, fy - 6, fw + 12, fh + 16);
 }
 
 static void raise_window(uint32_t wid) {
@@ -807,12 +879,46 @@ static void raise_window(uint32_t wid) {
             break;
         }
     }
-    if (idx >= 0 && idx < num_z_windows - 1) {
-        for (int i = idx; i < num_z_windows - 1; i++) {
-            z_order[i] = z_order[i + 1];
-        }
-        z_order[num_z_windows - 1] = wid;
+    struct server_window* win = find_window_by_id(wid);
+    if (idx < 0 || !win) return;
+    /* Move up past windows of the same or a lower layer only */
+    while (idx < num_z_windows - 1) {
+        struct server_window* above = find_window_by_id(z_order[idx + 1]);
+        if (above && window_layer(above) > window_layer(win)) break;
+        z_order[idx] = z_order[idx + 1];
+        z_order[++idx] = wid;
     }
+    while (idx > 0) {
+        struct server_window* below = find_window_by_id(z_order[idx - 1]);
+        if (!below || window_layer(below) <= window_layer(win)) break;
+        z_order[idx] = z_order[idx - 1];
+        z_order[--idx] = wid;
+    }
+}
+
+/* Give the keyboard to the top window that can take it, other than skip */
+static void focus_next_window(uint32_t skip) {
+    for (int i = num_z_windows - 1; i >= 0; i--) {
+        struct server_window* cand = find_window_by_id(z_order[i]);
+        if (cand && cand->id != skip && cand->state != WIN_STATE_MINIMIZED && takes_focus(cand)) {
+            set_focused_window(cand->id);
+            return;
+        }
+    }
+    set_focused_window(0);
+}
+
+static void minimize_window(struct server_window* win) {
+    invalidate_window_frame(win);
+    win->state = WIN_STATE_MINIMIZED;
+    if (focused_window_id == win->id) focus_next_window(win->id);
+}
+
+static void activate_window(struct server_window* win) {
+    if (win->state == WIN_STATE_MINIMIZED) win->state = WIN_STATE_NORMAL;
+    raise_window(win->id);
+    set_focused_window(win->id);
+    invalidate_window_frame(win);
 }
 
 static void set_focused_window(uint32_t wid) {
@@ -822,7 +928,7 @@ static void set_focused_window(uint32_t wid) {
         struct server_window* old_win = find_window_by_id(focused_window_id);
         if (old_win && old_win->alive) {
             struct win_msg_focus foc = { .focused = 0 };
-            send_client_msg(clients[old_win->client_idx].fd, WIN_MSG_FOCUS, old_win->id, &foc, sizeof(foc));
+            send_client_msg(clients[old_win->client_idx].fd, WIN_MSG_FOCUS, old_win->cid, &foc, sizeof(foc));
             invalidate_window_frame(old_win);
         }
     }
@@ -834,7 +940,7 @@ static void set_focused_window(uint32_t wid) {
         if (new_win && new_win->alive) {
             raise_window(wid);
             struct win_msg_focus foc = { .focused = 1 };
-            send_client_msg(clients[new_win->client_idx].fd, WIN_MSG_FOCUS, new_win->id, &foc, sizeof(foc));
+            send_client_msg(clients[new_win->client_idx].fd, WIN_MSG_FOCUS, new_win->cid, &foc, sizeof(foc));
             invalidate_window_frame(new_win);
         }
     }
@@ -860,17 +966,19 @@ static void toggle_maximize(struct server_window* win) {
         win->saved_h = win->height;
         win->state = WIN_STATE_MAXIMIZED;
 
+        int top, bottom;
+        get_work_area(&top, &bottom);
         win->x = bw;
-        win->y = th;
+        win->y = top + th;
         win->width = screen_w - 2 * bw;
-        win->height = screen_h - th - bw;
+        win->height = bottom - top - th - bw;
     }
 
     struct win_msg_configure cfg;
     cfg.width = win->width;
     cfg.height = win->height;
     cfg.state = win->state;
-    send_client_msg(clients[win->client_idx].fd, WIN_MSG_CONFIGURE, win->id, &cfg, sizeof(cfg));
+    send_client_msg(clients[win->client_idx].fd, WIN_MSG_CONFIGURE, win->cid, &cfg, sizeof(cfg));
 
     invalidate_window_frame(win);
 }
@@ -916,13 +1024,7 @@ static void remove_window(int win_idx) {
 
     if (focused_window_id == win->id) {
         focused_window_id = 0;
-        for (int i = num_z_windows - 1; i >= 0; i--) {
-            struct server_window* cand = find_window_by_id(z_order[i]);
-            if (cand && cand->alive && cand->state != WIN_STATE_MINIMIZED) {
-                set_focused_window(cand->id);
-                break;
-            }
-        }
+        focus_next_window(win->id);
     }
 }
 
@@ -1040,7 +1142,7 @@ static void wm_process_pending_a11y_actions(void) {
         audit_append((int)caller_agent, AUDIT_EVENT_WINDOW_ACTION, audit_detail);
 
         win->a11y_requester_client_idx = g_pending_a11y[p].requester_client_idx;
-        send_client_msg(clients[win->client_idx].fd, WIN_MSG_A11Y_ACTION, win->id, &g_pending_a11y[p].act, sizeof(g_pending_a11y[p].act));
+        send_client_msg(clients[win->client_idx].fd, WIN_MSG_A11Y_ACTION, win->cid, &g_pending_a11y[p].act, sizeof(g_pending_a11y[p].act));
         g_pending_a11y[p].active = 0;
     }
 }
@@ -1078,6 +1180,11 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
                 return;
             }
 
+            if (hdr->window_id == 0 || find_client_window(c_idx, hdr->window_id)) {
+                disconnect_client(c_idx, "window number missing or already in use");
+                return;
+            }
+
             int slot = -1;
             for (int i = 0; i < MAX_WINDOWS; i++) {
                 if (!windows[i].alive) {
@@ -1092,7 +1199,8 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
 
             struct server_window* win = &windows[slot];
             memset(win, 0, sizeof(*win));
-            win->id = hdr->window_id;
+            win->id = alloc_window_id(hdr->window_id);
+            win->cid = hdr->window_id;
             win->client_idx = c_idx;
             win->width = cw.width;
             win->height = cw.height;
@@ -1100,7 +1208,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             win->min_h = 60;
             win->max_w = 2048;
             win->max_h = 2048;
-            win->flags = cw.flags;
+            win->flags = c->agent_id ? (cw.flags & ~WIN_FLAGS_TRUSTED) : cw.flags;
             win->state = WIN_STATE_NORMAL;
             win->pid = clients[c_idx].pid;
             win->agent_id = clients[c_idx].agent_id;
@@ -1114,7 +1222,12 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             win->y = (screen_h - (int)win->height) / 2 + (cascade % 8) * 20;
             cascade++;
             if (win->x < g_theme.border_width + 10) win->x = g_theme.border_width + 10;
-            if (win->y < g_theme.titlebar_height + 10) win->y = g_theme.titlebar_height + 10;
+            int work_top, work_bottom;
+            get_work_area(&work_top, &work_bottom);
+            int lowest = work_bottom - (int)win->height - g_theme.border_width;
+            if (win->y > lowest) win->y = lowest;
+            if (win->y < work_top + g_theme.titlebar_height + 4) win->y = work_top + g_theme.titlebar_height + 4;
+            if (win->flags & WIN_FLAG_BORDERLESS) win->x = win->y = 0;
 
             for (int b = 0; b < 2; b++) {
                 win->buffers[b].fd = -1;
@@ -1125,14 +1238,15 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             if (num_z_windows < MAX_WINDOWS) {
                 z_order[num_z_windows++] = win->id;
             }
-            set_focused_window(win->id);
+            raise_window(win->id);
+            if (takes_focus(win)) set_focused_window(win->id);
             invalidate_window_frame(win);
             break;
         }
 
         case WIN_MSG_DESTROY_WINDOW: {
             for (int i = 0; i < MAX_WINDOWS; i++) {
-                if (windows[i].alive && windows[i].id == hdr->window_id && windows[i].client_idx == c_idx) {
+                if (windows[i].alive && windows[i].cid == hdr->window_id && windows[i].client_idx == c_idx) {
                     remove_window(i);
                     break;
                 }
@@ -1144,7 +1258,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             if (payload_len < sizeof(struct win_msg_set_title)) return;
             struct win_msg_set_title st;
             memcpy(&st, payload, sizeof(st));
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (win && win->client_idx == c_idx) {
                 strncpy(win->title, st.title, sizeof(win->title) - 1);
                 invalidate_window_frame(win);
@@ -1156,7 +1270,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             if (payload_len < sizeof(struct win_msg_set_min_max_size)) return;
             struct win_msg_set_min_max_size mm;
             memcpy(&mm, payload, sizeof(mm));
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (win && win->client_idx == c_idx) {
                 if (mm.min_w > 0) win->min_w = mm.min_w;
                 if (mm.min_h > 0) win->min_h = mm.min_h;
@@ -1196,7 +1310,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
                 return;
             }
 
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (!win || win->client_idx != c_idx) {
                 disconnect_client(c_idx, "attach buffer target window not found");
                 return;
@@ -1218,7 +1332,9 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
 
             int fd = open(path, O_RDONLY);
             if (fd < 0) {
-                disconnect_client(c_idx, "failed to open client shm file");
+                /* Normal when an app closes a window it has just opened. A later
+                 * commit without a buffer still ends the connection. */
+                buf->valid = 0;
                 return;
             }
 
@@ -1254,9 +1370,10 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             struct win_msg_damage dmg;
             memcpy(&dmg, payload, sizeof(dmg));
 
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (win && win->client_idx == c_idx && win->state != WIN_STATE_MINIMIZED) {
                 add_dirty_rect(win->x + dmg.x, win->y + dmg.y, dmg.width, dmg.height);
+                win->damaged = 1;
             }
             break;
         }
@@ -1274,7 +1391,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
                 return;
             }
 
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (!win || win->client_idx != c_idx) return;
 
             struct client_buffer* buf = &win->buffers[com.buffer_index];
@@ -1290,13 +1407,14 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             }
 
             win->active_buffer = com.buffer_index;
-            if (win->state != WIN_STATE_MINIMIZED) {
+            if (win->state != WIN_STATE_MINIMIZED && !win->damaged) {
                 add_dirty_rect(win->x, win->y, win->width, win->height);
             }
+            win->damaged = 0;
 
             struct win_msg_buffer_release rel;
             rel.buffer_index = 1 - com.buffer_index;
-            send_client_msg(c->fd, WIN_MSG_BUFFER_RELEASE, win->id, &rel, sizeof(rel));
+            send_client_msg(c->fd, WIN_MSG_BUFFER_RELEASE, win->cid, &rel, sizeof(rel));
             break;
         }
 
@@ -1324,6 +1442,42 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
         case WIN_MSG_CONFIGURE_ACK:
             break;
 
+        case WIN_MSG_SET_STATE: {
+            struct win_msg_set_state ss;
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
+            if (!win || payload_len < sizeof(ss)) return;
+            memcpy(&ss, payload, sizeof(ss));
+            if (ss.state == WIN_STATE_MINIMIZED) {
+                if (win->state != WIN_STATE_MINIMIZED) minimize_window(win);
+            } else if ((ss.state == WIN_STATE_MAXIMIZED) != (win->state == WIN_STATE_MAXIMIZED)) {
+                toggle_maximize(win);
+            }
+            break;
+        }
+
+        case WIN_MSG_SET_POSITION: {
+            struct win_msg_set_position sp;
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
+            if (!win || c->agent_id != 0 || payload_len < sizeof(sp)) return;
+            memcpy(&sp, payload, sizeof(sp));
+            invalidate_window_frame(win);
+            win->x = sp.x;
+            win->y = sp.y;
+            invalidate_window_frame(win);
+            break;
+        }
+
+        case WIN_MSG_REQUEST_MOVE: {
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
+            if (win && win->id == focused_window_id && (mouse_buttons & 1) && win->state != WIN_STATE_MAXIMIZED) {
+                g_drag_state = DRAG_MOVE;
+                g_drag_win_id = win->id;
+                g_drag_offset_x = mouse_x - win->x;
+                g_drag_offset_y = mouse_y - win->y;
+            }
+            break;
+        }
+
         case WIN_MSG_PRIVILEGED_REGISTER: {
             struct win_msg_privileged_ack ack;
             memset(&ack, 0, sizeof(ack));
@@ -1338,7 +1492,7 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
         }
 
         case WIN_MSG_AGENT_INDICATOR: {
-            if (payload_len < sizeof(struct win_msg_agent_indicator)) return;
+            if (payload_len < sizeof(struct win_msg_agent_indicator) || !c->is_privileged) return;
             struct win_msg_agent_indicator ind;
             memcpy(&ind, payload, sizeof(ind));
             struct server_window* win = find_window_by_id(hdr->window_id);
@@ -1387,14 +1541,14 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             }
 
             target_win->a11y_requester_client_idx = c_idx;
-            send_client_msg(clients[target_win->client_idx].fd, WIN_MSG_A11Y_GET_TREE, target_win->id, &req, sizeof(req));
+            send_client_msg(clients[target_win->client_idx].fd, WIN_MSG_A11Y_GET_TREE, target_win->cid, &req, sizeof(req));
             break;
         }
 
         case WIN_MSG_A11Y_TREE: {
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (win && win->a11y_requester_client_idx >= 0 && win->a11y_requester_client_idx < MAX_CLIENTS && clients[win->a11y_requester_client_idx].active) {
-                send_client_msg(clients[win->a11y_requester_client_idx].fd, WIN_MSG_A11Y_TREE, hdr->window_id, payload, payload_len);
+                send_client_msg(clients[win->a11y_requester_client_idx].fd, WIN_MSG_A11Y_TREE, win->id, payload, payload_len);
                 win->a11y_requester_client_idx = -1;
             }
             break;
@@ -1477,14 +1631,14 @@ static void handle_client_message(int c_idx, const struct win_msg_header* hdr, c
             audit_append((int)caller_agent, AUDIT_EVENT_WINDOW_ACTION, audit_detail);
 
             target_win->a11y_requester_client_idx = c_idx;
-            send_client_msg(clients[target_win->client_idx].fd, WIN_MSG_A11Y_ACTION, target_win->id, &act, sizeof(act));
+            send_client_msg(clients[target_win->client_idx].fd, WIN_MSG_A11Y_ACTION, target_win->cid, &act, sizeof(act));
             break;
         }
 
         case WIN_MSG_A11Y_RESULT: {
-            struct server_window* win = find_window_by_id(hdr->window_id);
+            struct server_window* win = find_client_window(c_idx, hdr->window_id);
             if (win && win->a11y_requester_client_idx >= 0 && win->a11y_requester_client_idx < MAX_CLIENTS && clients[win->a11y_requester_client_idx].active) {
-                send_client_msg(clients[win->a11y_requester_client_idx].fd, WIN_MSG_A11Y_RESULT, hdr->window_id, payload, payload_len);
+                send_client_msg(clients[win->a11y_requester_client_idx].fd, WIN_MSG_A11Y_RESULT, win->id, payload, payload_len);
                 win->a11y_requester_client_idx = -1;
             }
             break;
@@ -1541,7 +1695,7 @@ static void read_client_data(int c_idx) {
 /* Control Socket Handling (wmctl) */
 static void handle_ctrl_command(int c_idx, const char* cmd) {
     struct ctrl_client* c = &ctrl_clients[c_idx];
-    char resp[2048];
+    static char resp[MAX_WINDOWS * 320];
     resp[0] = '\0';
 
     if (strncmp(cmd, "LIST", 4) == 0) {
@@ -1569,9 +1723,7 @@ static void handle_ctrl_command(int c_idx, const char* cmd) {
         uint32_t wid = (uint32_t) atoi(cmd + 6);
         struct server_window* win = find_window_by_id(wid);
         if (win) {
-            if (win->state == WIN_STATE_MINIMIZED) win->state = WIN_STATE_NORMAL;
-            raise_window(wid);
-            set_focused_window(wid);
+            activate_window(win);
             snprintf(resp, sizeof(resp), "OK\n");
         } else {
             snprintf(resp, sizeof(resp), "ERROR window not found\n");
@@ -1580,7 +1732,7 @@ static void handle_ctrl_command(int c_idx, const char* cmd) {
         uint32_t wid = (uint32_t) atoi(cmd + 6);
         struct server_window* win = find_window_by_id(wid);
         if (win) {
-            send_client_msg(clients[win->client_idx].fd, WIN_MSG_CLOSE_REQUEST, win->id, NULL, 0);
+            send_client_msg(clients[win->client_idx].fd, WIN_MSG_CLOSE_REQUEST, win->cid, NULL, 0);
             snprintf(resp, sizeof(resp), "OK\n");
         } else {
             snprintf(resp, sizeof(resp), "ERROR window not found\n");
@@ -1607,19 +1759,7 @@ static void handle_ctrl_command(int c_idx, const char* cmd) {
         uint32_t wid = (uint32_t) atoi(cmd + 9);
         struct server_window* win = find_window_by_id(wid);
         if (win) {
-            invalidate_window_frame(win);
-            win->state = WIN_STATE_MINIMIZED;
-            if (focused_window_id == win->id) {
-                uint32_t next_foc = 0;
-                for (int i = num_z_windows - 1; i >= 0; i--) {
-                    struct server_window* cand = find_window_by_id(z_order[i]);
-                    if (cand && cand->id != win->id && cand->state != WIN_STATE_MINIMIZED) {
-                        next_foc = cand->id;
-                        break;
-                    }
-                }
-                set_focused_window(next_foc);
-            }
+            minimize_window(win);
             snprintf(resp, sizeof(resp), "OK\n");
         } else {
             snprintf(resp, sizeof(resp), "ERROR window not found\n");
@@ -1688,7 +1828,8 @@ static int hit_test_window(const struct server_window* win, int px, int py) {
     int fx, fy, fw, fh;
     get_window_frame(win, &fx, &fy, &fw, &fh);
 
-    if (px < fx || px >= fx + fw || py < fy || py >= fy + fh) {
+    int grab = 5; /* resize margin outside the thin border */
+    if (px < fx - grab || px >= fx + fw + grab || py < fy - grab || py >= fy + fh + grab) {
         return HIT_NONE;
     }
 
@@ -1778,8 +1919,10 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
             int ny = y - g_drag_offset_y;
 
             /* Clamp to screen: titlebar always accessible */
-            if (ny < th) ny = th;
-            if (ny > screen_h - 10) ny = screen_h - 10;
+            int work_top, work_bottom;
+            get_work_area(&work_top, &work_bottom);
+            if (ny < work_top + th) ny = work_top + th;
+            if (ny > work_bottom - 10) ny = work_bottom - 10;
             if (nx < bw - (int)dwin->width + 40) nx = bw - (int)dwin->width + 40;
             if (nx > screen_w - bw - 40) nx = screen_w - bw - 40;
 
@@ -1853,7 +1996,7 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
                 cfg.width = nw;
                 cfg.height = nh;
                 cfg.state = dwin->state;
-                send_client_msg(clients[dwin->client_idx].fd, WIN_MSG_CONFIGURE, dwin->id, &cfg, sizeof(cfg));
+                send_client_msg(clients[dwin->client_idx].fd, WIN_MSG_CONFIGURE, dwin->cid, &cfg, sizeof(cfg));
             }
             return;
         }
@@ -1921,7 +2064,7 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
     if (client_hover_idx != hovered_window_idx) {
         if (hovered_window_idx >= 0 && windows[hovered_window_idx].alive) {
             send_client_msg(clients[windows[hovered_window_idx].client_idx].fd,
-                            WIN_MSG_POINTER_LEAVE, windows[hovered_window_idx].id, NULL, 0);
+                            WIN_MSG_POINTER_LEAVE, windows[hovered_window_idx].cid, NULL, 0);
         }
         hovered_window_idx = client_hover_idx;
         if (hovered_window_idx >= 0 && windows[hovered_window_idx].alive) {
@@ -1929,7 +2072,7 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
             pe.x = x - windows[hovered_window_idx].x;
             pe.y = y - windows[hovered_window_idx].y;
             send_client_msg(clients[windows[hovered_window_idx].client_idx].fd,
-                            WIN_MSG_POINTER_ENTER, windows[hovered_window_idx].id, &pe, sizeof(pe));
+                            WIN_MSG_POINTER_ENTER, windows[hovered_window_idx].cid, &pe, sizeof(pe));
         }
     }
 
@@ -1938,26 +2081,16 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
         if (hit_win_idx >= 0) {
             struct server_window* twin = &windows[hit_win_idx];
             raise_window(twin->id);
-            set_focused_window(twin->id);
+            if (takes_focus(twin)) set_focused_window(twin->id);
 
             if (hit_zone == HIT_CLOSE_BTN) {
-                send_client_msg(clients[twin->client_idx].fd, WIN_MSG_CLOSE_REQUEST, twin->id, NULL, 0);
+                send_client_msg(clients[twin->client_idx].fd, WIN_MSG_CLOSE_REQUEST, twin->cid, NULL, 0);
                 return;
             } else if (hit_zone == HIT_MAX_BTN) {
                 toggle_maximize(twin);
                 return;
             } else if (hit_zone == HIT_MIN_BTN) {
-                invalidate_window_frame(twin);
-                twin->state = WIN_STATE_MINIMIZED;
-                uint32_t next_foc = 0;
-                for (int i = num_z_windows - 1; i >= 0; i--) {
-                    struct server_window* cand = find_window_by_id(z_order[i]);
-                    if (cand && cand->id != twin->id && cand->state != WIN_STATE_MINIMIZED) {
-                        next_foc = cand->id;
-                        break;
-                    }
-                }
-                set_focused_window(next_foc);
+                minimize_window(twin);
                 return;
             } else if (hit_zone == HIT_TITLEBAR) {
                 if (twin->state != WIN_STATE_MAXIMIZED) {
@@ -1996,19 +2129,19 @@ static void route_mouse_event(int x, int y, int dx, int dy, int btn, int btn_sta
             pb.x = x - cwin->x;
             pb.y = y - cwin->y;
             send_client_msg(clients[cwin->client_idx].fd,
-                            WIN_MSG_POINTER_BUTTON, cwin->id, &pb, sizeof(pb));
+                            WIN_MSG_POINTER_BUTTON, cwin->cid, &pb, sizeof(pb));
         } else if (wheel != 0) {
             struct win_msg_pointer_wheel pw;
             pw.dx = 0;
             pw.dy = wheel;
             send_client_msg(clients[cwin->client_idx].fd,
-                            WIN_MSG_POINTER_WHEEL, cwin->id, &pw, sizeof(pw));
+                            WIN_MSG_POINTER_WHEEL, cwin->cid, &pw, sizeof(pw));
         } else {
             struct win_msg_pointer_move pm;
             pm.x = x - cwin->x;
             pm.y = y - cwin->y;
             send_client_msg(clients[cwin->client_idx].fd,
-                            WIN_MSG_POINTER_MOVE, cwin->id, &pm, sizeof(pm));
+                            WIN_MSG_POINTER_MOVE, cwin->cid, &pm, sizeof(pm));
         }
     }
 }
@@ -2041,6 +2174,16 @@ static void route_keyboard_event(uint32_t keycode, uint32_t action, uint32_t mod
         s_super_down = (action == WIN_KEY_PRESS);
     }
 
+    /* With the desktop shell running, Super opens the launcher and Super+Space the assistant */
+    if (action == WIN_KEY_PRESS && (keycode == 125 || keycode == 126 || (s_super_down && keycode == 57))) {
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            if (!windows[i].alive || !(windows[i].flags & WIN_FLAG_DESKTOP)) continue;
+            struct win_msg_key sk = { .keycode = keycode == 57 ? 57 : 125, .unicode = 0, .modifiers = 0xFFFFFFFF, .action = action };
+            send_client_msg(clients[windows[i].client_idx].fd, WIN_MSG_KEY, windows[i].cid, &sk, sizeof(sk));
+            return;
+        }
+    }
+
     /* Global Shortcut: Super+Space (Agent Panel) */
     if (s_super_down && keycode == 57 && action == WIN_KEY_PRESS) {
         int found = 0;
@@ -2070,7 +2213,7 @@ static void route_keyboard_event(uint32_t keycode, uint32_t action, uint32_t mod
             g_switcher_count = 0;
             for (int i = num_z_windows - 1; i >= 0; i--) {
                 struct server_window* w = find_window_by_id(z_order[i]);
-                if (w && w->alive) {
+                if (w && w->alive && !is_shell_window(w)) {
                     g_switcher_list[g_switcher_count++] = w->id;
                 }
             }
@@ -2095,11 +2238,7 @@ static void route_keyboard_event(uint32_t keycode, uint32_t action, uint32_t mod
         if (g_switcher_count > 0 && g_switcher_idx < g_switcher_count) {
             uint32_t chosen_id = g_switcher_list[g_switcher_idx];
             struct server_window* win = find_window_by_id(chosen_id);
-            if (win) {
-                if (win->state == WIN_STATE_MINIMIZED) win->state = WIN_STATE_NORMAL;
-                raise_window(chosen_id);
-                set_focused_window(chosen_id);
-            }
+            if (win) activate_window(win);
         }
         return;
     }
@@ -2109,7 +2248,7 @@ static void route_keyboard_event(uint32_t keycode, uint32_t action, uint32_t mod
         if (focused_window_id != 0) {
             struct server_window* fw = find_window_by_id(focused_window_id);
             if (fw) {
-                send_client_msg(clients[fw->client_idx].fd, WIN_MSG_CLOSE_REQUEST, fw->id, NULL, 0);
+                send_client_msg(clients[fw->client_idx].fd, WIN_MSG_CLOSE_REQUEST, fw->cid, NULL, 0);
             }
         }
         return;
@@ -2135,34 +2274,13 @@ static void route_keyboard_event(uint32_t keycode, uint32_t action, uint32_t mod
     k.modifiers = mods;
     k.action = action;
 
-    send_client_msg(clients[win->client_idx].fd, WIN_MSG_KEY, win->id, &k, sizeof(k));
+    send_client_msg(clients[win->client_idx].fd, WIN_MSG_KEY, win->cid, &k, sizeof(k));
 }
 
 /* Drop Shadow Rendering (4px semi-transparent black) */
-static void draw_drop_shadow(gfx_surface_t* s, int fx, int fy, int fw, int fh, int offset, const struct rect* dr) {
-    int sx0 = fx + offset;
-    int sy0 = fy + offset;
-    int sx1 = sx0 + fw;
-    int sy1 = sy0 + fh;
-
-    int x0 = (sx0 > dr->x) ? sx0 : dr->x;
-    int y0 = (sy0 > dr->y) ? sy0 : dr->y;
-    int x1 = (sx1 < dr->x + dr->w) ? sx1 : (dr->x + dr->w);
-    int y1 = (sy1 < dr->y + dr->h) ? sy1 : (dr->y + dr->h);
-
-    if (x1 <= x0 || y1 <= y0) return;
-
-    int pitch_words = s->pitch / sizeof(uint32_t);
-    for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++) {
-            if (x >= fx && x < fx + fw && y >= fy && y < fy + fh) continue;
-            uint32_t orig = s->pixels[y * pitch_words + x];
-            uint32_t r = ((orig >> 16) & 0xFF) / 2;
-            uint32_t g = ((orig >> 8) & 0xFF) / 2;
-            uint32_t b = (orig & 0xFF) / 2;
-            s->pixels[y * pitch_words + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
+static void draw_drop_shadow(gfx_surface_t* s, int fx, int fy, int fw, int fh) {
+    for (int i = 5; i >= 1; i--)
+        gfx_fill_round_rect(s, fx - i, fy - i + 3, fw + 2 * i, fh + 2 * i, WIN_CORNER + i, 0x14000000);
 }
 
 /* Server-Side Decorations Drawing */
@@ -2175,83 +2293,50 @@ static void draw_window_decorations(gfx_surface_t* s, struct server_window* win)
     get_window_frame(win, &fx, &fy, &fw, &fh);
 
     int is_active = (win->id == focused_window_id);
+    int agent_acts = win->agent_control_id > 0 && get_now_ms() < win->agent_control_expire_ms;
     uint32_t border_col = is_active ? g_theme.active_border : g_theme.inactive_border;
     uint32_t tb_col     = is_active ? g_theme.active_titlebar : g_theme.inactive_titlebar;
+    if (agent_acts) border_col = s_agent_colors[(win->agent_control_id - 1) % 6];
 
-    if (win->agent_control_id > 0 && get_now_ms() < win->agent_control_expire_ms) {
-        border_col = s_agent_colors[(win->agent_control_id - 1) % 6];
-    }
+    /* Frame: rounded at the top, square where the client area meets the bottom */
+    gfx_fill_round_rect(s, fx, fy, fw, th + WIN_CORNER, WIN_CORNER, border_col);
+    gfx_fill_rect(s, fx, fy + th, fw, fh - th, border_col);
+    gfx_fill_round_rect(s, fx + bw, fy + bw, fw - 2 * bw, th - bw, WIN_CORNER - bw, tb_col);
+    gfx_fill_rect(s, fx + bw, fy + th - WIN_CORNER, fw - 2 * bw, WIN_CORNER, tb_col);
+    if (agent_acts) gfx_draw_rect(s, fx + 1, fy + th, fw - 2, fh - th - 1, border_col);
 
-    /* 1. Outer Border */
-    gfx_fill_rect(s, fx, fy, fw, bw, border_col);
-    gfx_fill_rect(s, fx, fy + fh - bw, fw, bw, border_col);
-    gfx_fill_rect(s, fx, fy + bw, bw, fh - 2 * bw, border_col);
-    gfx_fill_rect(s, fx + fw - bw, fy + bw, bw, fh - 2 * bw, border_col);
-
-    /* 2. Titlebar */
-    int tbx = fx + bw;
-    int tby = fy + bw;
-    int tbw = fw - 2 * bw;
-    int tbh = th - bw;
-    gfx_fill_rect(s, tbx, tby, tbw, tbh, tb_col);
-
-    /* 3. Buttons */
+    /* Buttons: the hit areas are in hit_test_window */
     int btn_sz = 16;
     int btn_y = fy + (th - btn_sz) / 2;
-
-    /* Close Button */
-    int close_x = fx + fw - bw - 20;
-    uint32_t close_bg = (win->button_hover == 1) ? 0xFFEF4444 : (is_active ? 0xFF1E293B : 0xFF334155);
-    gfx_fill_rect(s, close_x, btn_y, btn_sz, btn_sz, close_bg);
-    gfx_draw_line(s, close_x + 4, btn_y + 4, close_x + 11, btn_y + 11, 0xFFFFFFFF);
-    gfx_draw_line(s, close_x + 5, btn_y + 4, close_x + 12, btn_y + 11, 0xFFFFFFFF);
-    gfx_draw_line(s, close_x + 11, btn_y + 4, close_x + 4, btn_y + 11, 0xFFFFFFFF);
-    gfx_draw_line(s, close_x + 12, btn_y + 4, close_x + 5, btn_y + 11, 0xFFFFFFFF);
-
-    /* Maximize/Restore Button */
-    int max_x = close_x - 20;
-    uint32_t max_bg = (win->button_hover == 2) ? 0xFF475569 : (is_active ? 0xFF1E293B : 0xFF334155);
-    gfx_fill_rect(s, max_x, btn_y, btn_sz, btn_sz, max_bg);
-    if (win->state == WIN_STATE_MAXIMIZED) {
-        gfx_draw_rect(s, max_x + 3, btn_y + 5, 8, 8, 0xFFFFFFFF);
-        gfx_draw_line(s, max_x + 5, btn_y + 3, max_x + 12, btn_y + 3, 0xFFFFFFFF);
-        gfx_draw_line(s, max_x + 12, btn_y + 3, max_x + 12, btn_y + 10, 0xFFFFFFFF);
-    } else {
-        gfx_draw_rect(s, max_x + 3, btn_y + 3, 10, 10, 0xFFFFFFFF);
-        gfx_draw_line(s, max_x + 3, btn_y + 4, max_x + 12, btn_y + 4, 0xFFFFFFFF);
+    int close_x = fx + fw - bw - 20, max_x = close_x - 20, min_x = max_x - 20;
+    uint32_t ink = is_active ? 0xFFC3CDE0 : 0xFF66728C;
+    if (win->button_hover) {
+        int hx = win->button_hover == 1 ? close_x : (win->button_hover == 2 ? max_x : min_x);
+        gfx_fill_round_rect(s, hx, btn_y, btn_sz, btn_sz, 5, win->button_hover == 1 ? 0xFFE5484D : 0xFF33415F);
     }
+    for (int i = 0; i < 2; i++) {
+        gfx_draw_line(s, close_x + 4 + i, btn_y + 4, close_x + 10 + i, btn_y + 10, win->button_hover == 1 ? 0xFFFFFFFF : ink);
+        gfx_draw_line(s, close_x + 10 + i, btn_y + 4, close_x + 4 + i, btn_y + 10, win->button_hover == 1 ? 0xFFFFFFFF : ink);
+    }
+    gfx_draw_rect(s, max_x + 4, btn_y + 4, 8, 8, ink);
+    if (win->state == WIN_STATE_MAXIMIZED) gfx_fill_rect(s, max_x + 6, btn_y + 6, 4, 4, ink);
+    gfx_fill_rect(s, min_x + 4, btn_y + 8, 8, 1, ink);
 
-    /* Minimize Button */
-    int min_x = max_x - 20;
-    uint32_t min_bg = (win->button_hover == 3) ? 0xFF475569 : (is_active ? 0xFF1E293B : 0xFF334155);
-    gfx_fill_rect(s, min_x, btn_y, btn_sz, btn_sz, min_bg);
-    gfx_draw_line(s, min_x + 3, btn_y + 11, min_x + 12, btn_y + 11, 0xFFFFFFFF);
-    gfx_draw_line(s, min_x + 3, btn_y + 12, min_x + 12, btn_y + 12, 0xFFFFFFFF);
-
-    /* 4. Title Text (truncated with "..." if necessary) */
-    int text_x = fx + bw + 8;
-    int text_y = fy + (th - 16) / 2;
-    int max_text_w = min_x - 6 - text_x;
-    if (max_text_w > 16) {
-        char title_buf[128];
-        int max_chars = max_text_w / 8;
-        int title_len = (int)strlen(win->title);
-        if (title_len > max_chars && max_chars > 3) {
-            strncpy(title_buf, win->title, max_chars - 3);
-            title_buf[max_chars - 3] = '\0';
-            strcat(title_buf, "...");
-        } else {
-            strncpy(title_buf, win->title, sizeof(title_buf) - 1);
-            title_buf[sizeof(title_buf) - 1] = '\0';
-        }
-
-        if (win->agent_control_id > 0 && get_now_ms() < win->agent_control_expire_ms) {
-            char badge[48];
-            snprintf(badge, sizeof(badge), " [Agent: %s]", win->agent_control_name[0] ? win->agent_control_name : "active");
-            strncat(title_buf, badge, sizeof(title_buf) - strlen(title_buf) - 1);
-        }
-
-        gfx_draw_text_transparent(s, text_x, text_y, title_buf, g_theme.titlebar_text);
+    /* Title. Windows of sandboxed programs carry a mark they cannot remove. */
+    char title[192];
+    int text_x = fx + bw + 12;
+    if (win->agent_id) {
+        gfx_fill_circle(s, text_x + 3, fy + th / 2, 3, s_agent_colors[(win->agent_id - 1) % 6]);
+        text_x += 14;
+    }
+    if (agent_acts)
+        snprintf(title, sizeof(title), "%s  [Agent: %s]", win->title, win->agent_control_name[0] ? win->agent_control_name : "active");
+    else
+        snprintf(title, sizeof(title), "%s%s", win->title, win->agent_id ? "  (sandboxed)" : "");
+    int room = min_x - 8 - text_x;
+    if (room > 24) {
+        fit_label(g_font_title, title, room);
+        draw_label(s, g_font_title, text_x, fy + (th - 16) / 2, title, is_active ? g_theme.titlebar_text : 0xFF7C88A3);
     }
 }
 
@@ -2264,11 +2349,9 @@ static void draw_window_switcher(gfx_surface_t* s) {
     int box_x = (screen_w - box_w) / 2;
     int box_y = (screen_h - box_h) / 2;
 
-    gfx_fill_rect(s, box_x, box_y, box_w, box_h, 0xFF1E293B);
-    gfx_draw_rect(s, box_x, box_y, box_w, box_h, 0xFF38BDF8);
-    gfx_draw_rect(s, box_x + 1, box_y + 1, box_w - 2, box_h - 2, 0xFF0284C7);
-
-    gfx_draw_text_transparent(s, box_x + 14, box_y + 10, "Window Switcher (Alt+Tab)", 0xFF38BDF8);
+    gfx_fill_round_rect(s, box_x, box_y, box_w, box_h, 12, 0xFF131A2A);
+    gfx_draw_round_rect(s, box_x, box_y, box_w, box_h, 12, 0xFF3D4F78);
+    draw_label(s, g_font, box_x + 16, box_y + 9, "Switch window", 0xFF93A0BA);
 
     int card_w = 80;
     int card_h = 50;
@@ -2286,19 +2369,11 @@ static void draw_window_switcher(gfx_surface_t* s) {
         int cx = start_x + i * (card_w + card_spacing);
         int is_selected = (i == g_switcher_idx);
 
-        uint32_t card_bg = is_selected ? 0xFF2563EB : 0xFF334155;
-        uint32_t border_col = is_selected ? 0xFF60A5FA : 0xFF64748B;
-        gfx_fill_rect(s, cx, start_y, card_w, card_h, card_bg);
-        gfx_draw_rect(s, cx, start_y, card_w, card_h, border_col);
-
-        char title_short[10];
-        strncpy(title_short, win->title, 8);
-        title_short[8] = '\0';
-        gfx_draw_text_transparent(s, cx + 6, start_y + 8, title_short, is_selected ? 0xFFFFFFFF : 0xFFCBD5E1);
-
-        char id_str[16];
-        snprintf(id_str, sizeof(id_str), "#%u", (unsigned int)win->id);
-        gfx_draw_text_transparent(s, cx + 6, start_y + 28, id_str, is_selected ? 0xFF93C5FD : 0xFF94A3B8);
+        gfx_fill_round_rect(s, cx, start_y, card_w, card_h, 8, is_selected ? 0xFF4F6BED : 0xFF1F2940);
+        char name[132];
+        snprintf(name, sizeof(name), "%s", win->title);
+        fit_label(g_font, name, card_w - 12);
+        draw_label(s, g_font, cx + 6, start_y + 17, name, is_selected ? 0xFFFFFFFF : 0xFFC3CDE0);
     }
 }
 
@@ -2385,9 +2460,10 @@ static void composite_screen(void) {
     for (int d = 0; d < num_dirty_rects; d++) {
         struct rect dr = dirty_rects[d];
 
-        /* 1. Desktop background (#2A4D69) */
-        uint32_t bg_color = 0xFF2A4D69;
-        gfx_fill_rect(ctx->backbuffer, dr.x, dr.y, dr.w, dr.h, bg_color);
+        gfx_set_clip(ctx->backbuffer, dr.x, dr.y, dr.x + dr.w, dr.y + dr.h);
+
+        /* 1. Background, seen when no desktop shell is running */
+        gfx_fill_gradient(ctx->backbuffer, 0, 0, screen_w, screen_h, 0xFF101828, 0xFF24365C);
 
         /* 2. Composite windows in Z-order */
         for (int z = 0; z < num_z_windows; z++) {
@@ -2397,21 +2473,27 @@ static void composite_screen(void) {
             int fx, fy, fw, fh;
             get_window_frame(win, &fx, &fy, &fw, &fh);
 
+            if (fx - 6 >= dr.x + dr.w || fx + fw + 6 <= dr.x || fy - 6 >= dr.y + dr.h || fy + fh + 10 <= dr.y) continue;
+
             /* Drop shadow */
-            draw_drop_shadow(ctx->backbuffer, fx, fy, fw, fh, 4, &dr);
+            if (!(win->flags & WIN_FLAG_BORDERLESS)) draw_drop_shadow(ctx->backbuffer, fx, fy, fw, fh);
 
             /* Server-side decorations */
             draw_window_decorations(ctx->backbuffer, win);
 
             /* Client buffer contents */
-            if (win->active_buffer < 0) continue;
-            struct client_buffer* buf = &win->buffers[win->active_buffer];
-            if (!buf->valid || !buf->pixels) continue;
+            struct client_buffer* buf = win->active_buffer < 0 ? NULL : &win->buffers[win->active_buffer];
+            /* While a window grows, its client still shows the old, smaller buffer */
+            if (!buf || !buf->pixels || buf->width < win->width || buf->height < win->height)
+                gfx_fill_rect(ctx->backbuffer, win->x, win->y, win->width, win->height, 0xFF0E1422);
+            if (!buf || !buf->valid || !buf->pixels) continue;
+            int show_w = win->width < buf->width ? (int)win->width : (int)buf->width;
+            int show_h = win->height < buf->height ? (int)win->height : (int)buf->height;
 
             int ix0 = (win->x > dr.x) ? win->x : dr.x;
             int iy0 = (win->y > dr.y) ? win->y : dr.y;
-            int ix1 = ((win->x + (int)win->width) < (dr.x + dr.w)) ? (win->x + (int)win->width) : (dr.x + dr.w);
-            int iy1 = ((win->y + (int)win->height) < (dr.y + dr.h)) ? (win->y + (int)win->height) : (dr.y + dr.h);
+            int ix1 = ((win->x + show_w) < (dr.x + dr.w)) ? (win->x + show_w) : (dr.x + dr.w);
+            int iy1 = ((win->y + show_h) < (dr.y + dr.h)) ? (win->y + show_h) : (dr.y + dr.h);
 
             if (ix1 <= ix0 || iy1 <= iy0) continue;
 
@@ -2473,63 +2555,58 @@ static void composite_screen(void) {
                 int dx = (screen_w - dw) / 2;
                 int dy = (screen_h - dh) / 2;
 
-                /* Modal dialog card */
-                gfx_fill_rect(ctx->backbuffer, dx, dy, dw, dh, 0xFF1E293B);
-                gfx_draw_rect(ctx->backbuffer, dx, dy, dw, dh, 0xFFEF4444);
-                gfx_draw_rect(ctx->backbuffer, dx + 1, dy + 1, dw - 2, dh - 2, 0xFFEF4444);
+                /* Dim everything else: only this dialog accepts input */
+                gfx_surface_t* bb = ctx->backbuffer;
+                gfx_fill_rect_alpha(bb, 0, 0, screen_w, screen_h, 0x90060A14);
+                gfx_fill_round_rect(bb, dx, dy, dw, dh, 14, 0xFF161E30);
+                gfx_draw_round_rect(bb, dx, dy, dw, dh, 14, 0xFFF5A524);
 
-                /* Title header */
-                gfx_fill_rect(ctx->backbuffer, dx, dy, dw, 32, 0xFFDC2626);
-                gfx_draw_text_transparent(ctx->backbuffer, dx + 12, dy + 8, "[!] AGENT APPROVAL REQUIRED", 0xFFFFFFFF);
-
-                /* Details */
-                char line[128];
-                snprintf(line, sizeof(line), "Agent: %s (ID %u)", g_approval.agent_name, (unsigned int)g_approval.agent_id);
-                gfx_draw_text_transparent(ctx->backbuffer, dx + 20, dy + 48, line, 0xFFF8FAFC);
-
-                snprintf(line, sizeof(line), "Skill: %s", g_approval.skill);
-                gfx_draw_text_transparent(ctx->backbuffer, dx + 20, dy + 72, line, 0xFF38BDF8);
-
-                char sum_line[128];
-                snprintf(sum_line, sizeof(sum_line), "Args: %.45s%s", g_approval.args_summary, strlen(g_approval.args_summary) > 45 ? "..." : "");
-                gfx_draw_text_transparent(ctx->backbuffer, dx + 20, dy + 96, sum_line, 0xFFCBD5E1);
-
+                char line[256];
+                draw_label(bb, g_font_title, dx + 20, dy + 16, "Allow this action?", 0xFFFFFFFF);
                 int sec_left = (int)((g_approval.expires_ms - now) / 1000);
-                snprintf(line, sizeof(line), "Auto-deny in: %ds", sec_left > 0 ? sec_left : 0);
-                gfx_draw_text_transparent(ctx->backbuffer, dx + 20, dy + 124, line, 0xFFF59E0B);
+                snprintf(line, sizeof(line), "Denied in %ds", sec_left > 0 ? sec_left : 0);
+                draw_label(bb, g_font, dx + dw - 20 - label_width(g_font, line), dy + 17, line, 0xFFF5A524);
 
-                /* Buttons: Deny (0), Allow Once (1), Allow Session (2) */
-                int by = dy + 180;
-                int bh = 34;
+                snprintf(line, sizeof(line), "Agent \"%s\" (ID %u) wants to run", g_approval.agent_name, (unsigned int)g_approval.agent_id);
+                draw_label(bb, g_font, dx + 20, dy + 52, line, 0xFFC3CDE0);
+                draw_label(bb, g_font_title, dx + 20, dy + 76, g_approval.skill, 0xFF8FA6FF);
+                gfx_fill_round_rect(bb, dx + 20, dy + 106, dw - 40, 54, 8, 0xFF0E1422);
+                /* Two lines of arguments, with a visible mark when more is cut */
+                const char* rest = g_approval.args_summary;
+                for (int row = 0; row < 2 && *rest; row++) {
+                    size_t n = strlen(rest);
+                    if (n >= sizeof(line)) n = sizeof(line) - 1;
+                    memcpy(line, rest, n);
+                    line[n] = '\0';
+                    while (n > 1 && label_width(g_font, line) > dw - 60) {
+                        do n--; while (n > 1 && ((unsigned char)line[n] & 0xC0) == 0x80);
+                        line[n] = '\0';
+                    }
+                    rest += n;
+                    if (row == 1 && *rest) fit_label(g_font, strcat(line, "....."), dw - 60);
+                    draw_label(bb, g_font, dx + 30, dy + 112 + row * 21, line, 0xFFE6EBF5);
+                }
 
-                /* Button 0: Deny */
-                int b0_x = dx + 20; int b0_w = 110;
-                uint32_t b0_bg = (g_approval.focused_btn == 0) ? 0xFFDC2626 : 0xFF991B1B;
-                gfx_fill_rect(ctx->backbuffer, b0_x, by, b0_w, bh, b0_bg);
-                gfx_draw_rect(ctx->backbuffer, b0_x, by, b0_w, bh, (g_approval.focused_btn == 0) ? 0xFFFFFFFF : 0xFFEF4444);
-                gfx_draw_text_transparent(ctx->backbuffer, b0_x + 30, by + 10, "Deny", 0xFFFFFFFF);
-
-                /* Button 1: Allow Once */
-                int b1_x = dx + 150; int b1_w = 130;
-                uint32_t b1_bg = (g_approval.focused_btn == 1) ? 0xFF2563EB : 0xFF1E3A8A;
-                gfx_fill_rect(ctx->backbuffer, b1_x, by, b1_w, bh, b1_bg);
-                gfx_draw_rect(ctx->backbuffer, b1_x, by, b1_w, bh, (g_approval.focused_btn == 1) ? 0xFFFFFFFF : 0xFF3B82F6);
-                gfx_draw_text_transparent(ctx->backbuffer, b1_x + 18, by + 10, "Allow Once", 0xFFFFFFFF);
-
-                /* Button 2: Allow Session */
-                int b2_x = dx + 300; int b2_w = 140;
-                uint32_t b2_bg = (g_approval.focused_btn == 2) ? 0xFF059669 : 0xFF065F46;
-                gfx_fill_rect(ctx->backbuffer, b2_x, by, b2_w, bh, b2_bg);
-                gfx_draw_rect(ctx->backbuffer, b2_x, by, b2_w, bh, (g_approval.focused_btn == 2) ? 0xFFFFFFFF : 0xFF10B981);
-                gfx_draw_text_transparent(ctx->backbuffer, b2_x + 14, by + 10, "Allow Session", 0xFFFFFFFF);
+                /* Hit areas are in route_mouse_event */
+                static const struct { int x, w; const char* text; uint32_t bg; } btn[3] = {
+                    { 20, 110, "Deny", 0xFFB4363B },
+                    { 150, 130, "Allow once", 0xFF4F6BED },
+                    { 300, 140, "Allow for session", 0xFF2B7A57 },
+                };
+                for (int i = 0; i < 3; i++) {
+                    gfx_fill_round_rect(bb, dx + btn[i].x, dy + 180, btn[i].w, 34, 8, btn[i].bg);
+                    if (g_approval.focused_btn == i)
+                        gfx_draw_round_rect(bb, dx + btn[i].x - 2, dy + 178, btn[i].w + 4, 38, 10, 0xFFFFFFFF);
+                    draw_label(bb, g_font, dx + btn[i].x + (btn[i].w - label_width(g_font, btn[i].text)) / 2, dy + 188, btn[i].text, 0xFFFFFFFF);
+                }
             }
         }
 
         /* 3c. Killswitch Emergency Banner */
         if (agent_killswitch_state()) {
             gfx_fill_rect(ctx->backbuffer, 0, 0, screen_w, 22, 0xFFEF4444);
-            gfx_draw_text_transparent(ctx->backbuffer, (screen_w - 530) / 2, 3,
-                          "[EMERGENCY STOP: ALL AGENTS SUSPENDED - Press Ctrl+Alt+Esc to resume]", 0xFFFFFFFF);
+            const char* msg = "Emergency stop: all agents are paused. Press Ctrl+Alt+Esc to resume.";
+            draw_label(ctx->backbuffer, g_font, (screen_w - label_width(g_font, msg)) / 2, 3, msg, 0xFFFFFFFF);
         }
 
         /* 4. Mouse cursor */
@@ -2537,6 +2614,8 @@ static void composite_screen(void) {
             mouse_y >= dr.y - 20 && mouse_y < dr.y + dr.h + 20) {
             draw_custom_cursor(ctx->backbuffer, mouse_x, mouse_y, g_current_cursor);
         }
+
+        gfx_reset_clip(ctx->backbuffer);
 
         /* 5. Flush to framebuffer */
         gfx_flip_rect(ctx, dr.x, dr.y, dr.w, dr.h);
@@ -2581,6 +2660,10 @@ int main(int argc, char** argv) {
     mouse_y = screen_h / 2;
     prev_mouse_x = mouse_x;
     prev_mouse_y = mouse_y;
+
+    gfx_font_t* bold = gfx_load_font("/share/fonts/dejavu-bold.ttf", 14.0f);
+    g_font = gfx_load_font("/share/fonts/dejavu.ttf", 14.0f);
+    g_font_title = bold ? bold : g_font;
 
     /* Display Server Socket (/run/display.sock) */
     unlink(WIN_SOCK_PATH);

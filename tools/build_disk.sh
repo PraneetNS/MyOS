@@ -176,6 +176,20 @@ fi
 if [ -f "userland/busybox.elf" ]; then
     mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/ash"
     mcopy -o -i "$IMAGE" userland/busybox.elf "::/bin/sh"
+
+    # Make every BusyBox command available. /bin comes first on PATH, so MyOS tools keep their names.
+    if command -v musl-gcc >/dev/null 2>&1; then
+        BBDIR="$(mktemp -d)"
+        musl-gcc -static -Os -s tools/bbwrap.c -o "$BBDIR/wrap"
+        mkdir "$BBDIR/bin"
+        for cmd in $(userland/busybox.elf --list); do
+            case "$cmd" in sh|ash|hush|busybox|init|linuxrc|halt|poweroff|reboot|'['*) continue ;; esac
+            cp "$BBDIR/wrap" "$BBDIR/bin/$cmd"
+        done
+        mcopy -o -i "$IMAGE" "$BBDIR"/bin/* "::/usr/bin/"
+        echo "Installed $(ls "$BBDIR/bin" | wc -l) BusyBox commands in /usr/bin"
+        rm -rf "$BBDIR"
+    fi
 fi
 
 if [ -f "userland/micropython.elf" ]; then
@@ -292,7 +306,17 @@ fi
 if [ -f "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" ]; then
     echo "Copying DejaVuSans font..."
     mcopy -i "$IMAGE" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "::/share/fonts/dejavu.ttf"
+    if [ -f "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" ]; then
+        mcopy -i "$IMAGE" /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf "::/share/fonts/dejavu-bold.ttf"
+    fi
 fi
+
+echo "Installing app manifests..."
+mmd -i "$IMAGE" "::/usr/share/apps" || true
+mmd -i "$IMAGE" "::/home/apps" || true
+for f in userland/data/apps/*.app; do
+    mcopy -o -i "$IMAGE" "$f" "::/usr/share/apps/$(basename "$f")"
+done
 
 if [ -f "userland/data/keymaps/us.map" ]; then
     echo "Copying US keymap..."

@@ -22,6 +22,7 @@
 #include <agent.h>
 #include <intent.h>
 #include <json.h>
+#include "include/apps.h"
 
 #define OP_TIMEOUT_MS 4000 /* below the bus default of 5 s */
 #define READ_MAX      8000
@@ -301,6 +302,45 @@ static int op_processes(const json_val_t* args, json_buf_t* out, char* err, size
     return 0;
 }
 
+static int op_app_list(const json_val_t* args, json_buf_t* out, char* err, size_t cap) {
+    (void)args; (void)err; (void)cap;
+    static app_t list[APPS_MAX];
+    int n = apps_load(list, APPS_MAX);
+    json_buf_obj_start(out);
+    json_buf_obj_key(out, "apps");
+    json_buf_arr_start(out);
+    for (int i = 0; i < n; i++) {
+        json_buf_obj_start(out);
+        json_buf_obj_key(out, "id");
+        json_buf_append_str(out, list[i].id);
+        json_buf_obj_key(out, "name");
+        json_buf_append_str(out, list[i].name);
+        json_buf_obj_key(out, "about");
+        json_buf_append_str(out, list[i].about);
+        json_buf_obj_end(out);
+    }
+    json_buf_arr_end(out);
+    json_buf_obj_end(out);
+    return 0;
+}
+
+/* Only opens the window. The app keeps its own rights and the agent gains no control over it. */
+static int op_app_open(const json_val_t* args, json_buf_t* out, char* err, size_t cap) {
+    const char* id = json_obj_get_str(args, "id");
+    app_t a;
+    if (!id || !app_find(id, &a)) {
+        snprintf(err, cap, "No such app. Use app.list to see the ids");
+        return -1;
+    }
+    if (access("/run/display.sock", F_OK) != 0) {
+        snprintf(err, cap, "The desktop is not running");
+        return -1;
+    }
+    if (!app_launch(&a)) return fail_errno(err, cap, "start", a.name);
+    json_buf_append_raw(out, "{\"opened\":true}", 15);
+    return 0;
+}
+
 /* Child: confine to the caller, run the op, send '+' result or '-' message. */
 static void run_child(int wfd, int bus_fd, int caller, skill_op_t op, const char* args_json,
                       char* result, size_t cap) {
@@ -310,7 +350,8 @@ static void run_child(int wfd, int bus_fd, int caller, skill_op_t op, const char
     json_buf_init(&out, result, cap);
     static json_doc_t doc;
     int rc = -1;
-    if (caller > 0 && agent_attach(caller) != 0) {
+    bool as_system = op == op_app_list || op == op_app_open;
+    if (caller > 0 && !as_system && agent_attach(caller) != 0) {
         snprintf(err, sizeof(err), "The calling agent is not running");
     } else if (json_parse(&doc, args_json, strlen(args_json)) != JSON_ERR_OK) {
         snprintf(err, sizeof(err), "Invalid JSON arguments");
@@ -389,6 +430,7 @@ static int handle(const char* skill, const char* args_json, char* result, size_t
 
 #define PATH_PROP "\"path\":{\"type\":\"string\",\"description\":\"Absolute path\"}"
 #define S_PATH "{\"type\":\"object\",\"properties\":{" PATH_PROP "},\"required\":[\"path\"]}"
+#define S_APP "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
 #define S_NONE "{\"type\":\"object\",\"properties\":{}}"
 #define S_READ "{\"type\":\"object\",\"properties\":{" PATH_PROP \
                ",\"offset\":{\"type\":\"integer\",\"description\":\"Byte to start at\"}},\"required\":[\"path\"]}"
@@ -410,6 +452,8 @@ static const struct {
     { "fs.delete", "Delete a file. The user is asked to approve it", S_PATH, true, op_delete },
     { "sys.meminfo", "Memory statistics", S_NONE, false, op_meminfo },
     { "sys.processes", "Running processes with memory and CPU use", S_NONE, false, op_processes },
+    { "app.list", "Apps that can be opened on the desktop", S_NONE, false, op_app_list },
+    { "app.open", "Open an app window for the user", S_APP, false, op_app_open },
     { "sys.time", "Current date, time and uptime", S_NONE, false, op_time },
 };
 

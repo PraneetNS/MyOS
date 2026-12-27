@@ -211,7 +211,7 @@ void ui_draw_advanced_widgets(ui_window_t* win, ui_widget_t* w, gfx_surface_t* s
                 gfx_fill_rect(s, ax + 1, iy, w->w - 2, item_h, theme->selection_bg);
             }
 
-            uint32_t text_col = is_selected ? 0xFF1E3A8A : theme->text_color;
+            uint32_t text_col = is_selected ? 0xFFFFFFFF : theme->text_color;
             gfx_draw_text_transparent(s, ax + 8, iy + 4, w->listbox.items[i], text_col);
         }
     } else if (w->type == UI_WIDGET_TABS) {
@@ -219,14 +219,14 @@ void ui_draw_advanced_widgets(ui_window_t* win, ui_widget_t* w, gfx_surface_t* s
         int cur_x = ax;
 
         /* Tab Header Bar */
-        gfx_fill_rect(s, ax, ay, w->w, tab_h, 0xFFE2E8F0);
+        gfx_fill_rect(s, ax, ay, w->w, tab_h, 0xFF1F2940);
         gfx_draw_rect(s, ax, ay, w->w, w->h, theme->border_color);
 
         for (int i = 0; i < w->tabs.num_tabs; i++) {
             int tw = strlen(w->tabs.tab_names[i]) * 8 + 24;
             int is_active = (i == w->tabs.active_tab);
 
-            uint32_t bg = is_active ? theme->panel_bg : 0xFFCBD5E1;
+            uint32_t bg = is_active ? theme->panel_bg : 0xFF1F2940;
             gfx_fill_rect(s, cur_x, ay, tw, tab_h, bg);
             gfx_draw_rect(s, cur_x, ay, tw, tab_h, theme->border_color);
 
@@ -241,7 +241,7 @@ void ui_draw_advanced_widgets(ui_window_t* win, ui_widget_t* w, gfx_surface_t* s
             cur_x += tw + 2;
         }
     } else if (w->type == UI_WIDGET_MENUBAR) {
-        gfx_fill_rect(s, ax, ay, w->w, w->h, 0xFFF8FAFC);
+        gfx_fill_rect(s, ax, ay, w->w, w->h, 0xFF161E30);
         gfx_draw_rect(s, ax, ay, w->w, w->h, theme->border_color);
 
         int cur_x = ax + 10;

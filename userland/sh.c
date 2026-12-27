@@ -151,7 +151,7 @@ static void sh_env_init(char** initial_env) {
     if (!sh_getenv("HOME")) sh_setenv("HOME", "/");
     if (!sh_getenv("PWD")) sh_setenv("PWD", "/");
     if (!sh_getenv("USER")) sh_setenv("USER", "root");
-    if (!sh_getenv("PATH")) sh_setenv("PATH", "/bin:/");
+    if (!sh_getenv("PATH")) sh_setenv("PATH", "/bin:/usr/bin:/");
 }
 
 static int is_assignment(const char* s) {

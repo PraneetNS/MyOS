@@ -72,6 +72,17 @@ isodir/boot/grub/grub.cfg: boot/grub.cfg
 	mkdir -p isodir/boot/grub
 	cp boot/grub.cfg isodir/boot/grub/grub.cfg
 
+# The same system, booting straight into the desktop
+myos-desktop.iso: $(ISO)
+	rm -rf isodir-desktop
+	cp -r isodir isodir-desktop
+	sed -i 's/^set default=0/set default=3/' isodir-desktop/boot/grub/grub.cfg
+	grub-mkrescue -o $@ isodir-desktop 2>/dev/null
+	rm -rf isodir-desktop
+
+run-desktop: myos-desktop.iso disk.img
+	bash tools/run_desktop.sh
+
 run: $(ISO) disk.img
 	qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot
 
@@ -81,22 +92,23 @@ test: $(ISO) disk.img
 disk.img: $(wildcard userland/*.c) tools/build_disk.sh
 	bash tools/build_disk.sh
 
-release: $(ISO) disk.img
+release: $(ISO) myos-desktop.iso disk.img
 	mkdir -p dist
 	cp $(ISO) dist/myos.iso
+	cp myos-desktop.iso dist/myos-desktop.iso
 	gzip -c -6 disk.img > dist/disk.img.gz
 	@if [ -d /opt/myos-thirdparty/mpkg-repo ]; then \
 		tar -czf dist/mpkg-repo.tar.gz -C /opt/myos-thirdparty mpkg-repo; \
-		cd dist && sha256sum myos.iso disk.img.gz mpkg-repo.tar.gz > SHA256SUMS; \
+		cd dist && sha256sum myos.iso myos-desktop.iso disk.img.gz mpkg-repo.tar.gz > SHA256SUMS; \
 	else \
-		cd dist && sha256sum myos.iso disk.img.gz > SHA256SUMS; \
+		cd dist && sha256sum myos.iso myos-desktop.iso disk.img.gz > SHA256SUMS; \
 	fi
 
 clean:
-	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO)
+	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
 	rm -rf isodir dist
 
-.PHONY: all run test clean release
+.PHONY: all run run-desktop test clean release
 
 demo: demo-redteam
 

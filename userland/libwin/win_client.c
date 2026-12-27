@@ -425,6 +425,12 @@ void win_set_state(win_t* win, uint32_t state) {
     send_msg(win->conn->sock_fd, WIN_MSG_SET_STATE, win->id, &ss, sizeof(ss));
 }
 
+void win_set_position(win_t* win, int x, int y) {
+    if (!win) return;
+    struct win_msg_set_position sp = { .x = x, .y = y };
+    send_msg(win->conn->sock_fd, WIN_MSG_SET_POSITION, win->id, &sp, sizeof(sp));
+}
+
 void win_request_move(win_t* win) {
     if (!win) return;
     send_msg(win->conn->sock_fd, WIN_MSG_REQUEST_MOVE, win->id, NULL, 0);

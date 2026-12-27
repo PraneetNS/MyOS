@@ -465,8 +465,20 @@ static int handle_ui_act(const char* skill, const char* args_json,
         return -1;
     }
 
+    /* Arguments may be a string or an object such as {"text": "..."} */
     const char* act_args = json_obj_get_str(doc.root, "args");
-    if (!act_args) act_args = "";
+    char args_text[sizeof(((struct win_msg_a11y_action*)0)->args)] = "";
+    const json_val_t* args_obj = json_obj_get_obj(doc.root, "args");
+    if (args_obj) {
+        json_buf_t ajb;
+        json_buf_init(&ajb, args_text, sizeof(args_text));
+        json_buf_append_val(&ajb, args_obj);
+        if (ajb.error) {
+            snprintf(err_buf, err_cap, "Action arguments are too long");
+            return -1;
+        }
+    }
+    if (!act_args) act_args = args_text;
 
     int caller_agent = intent_get_caller_agent();
 

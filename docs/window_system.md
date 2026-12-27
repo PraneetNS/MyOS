@@ -25,10 +25,8 @@ Key Subsystems:
    - `uidemo`: Showcase application for all `libui` widgets.
    - `term`: VT100/xterm-256color terminal emulator over PTY (`forkpty`).
    - `files`: File manager with LFN/UTF-8 support, path navigation, file execution, and deletion.
-   - `edit`: Graphical text editor with syntax/line numbering, search/replace, and undo/redo.
-   - `sysmon`: System task manager with process inspection, graphs, and kill actions.
-   - `viewer`: Image viewer for BMP and image formats.
-   - `panel`: Top panel with application launcher menu, taskbar buttons, and system tray (clock, memory, uptime, power menu).
+   - `desktop`: Home screen, top bar, dock and launcher. Started by `startdesktop`. See [apps.md](apps.md).
+   - `assistant`, `agents`, `appcenter`, `sysmon`, `settings`: built with `kit.h`, the immediate-mode UI kit in `libui`.
 
 ---
 
@@ -65,7 +63,8 @@ struct win_msg_header {
 | 10 | `WIN_MSG_CLIPBOARD_SET` | `struct win_msg_clipboard_set` | Sets global clipboard data and mime type. |
 | 11 | `WIN_MSG_CLIPBOARD_GET` | `struct win_msg_clipboard_get` | Requests current clipboard data. |
 | 12 | `WIN_MSG_REQUEST_MOVE` | None | Requests server interactive drag-to-move for this window. |
-| 13 | `WIN_MSG_SET_STATE` | `struct win_msg_set_state` | Sets window state (normal, maximize, minimize, fullscreen). |
+| 13 | `WIN_MSG_SET_STATE` | `struct win_msg_set_state` | Sets window state (normal, maximize, minimize). |
+| 14 | `WIN_MSG_SET_POSITION` | `struct win_msg_set_position` | Moves the window. Ignored for agent processes. |
 
 #### Control (Client to Server)
 | Type | Name | Payload Struct | Description |
@@ -101,6 +100,11 @@ struct win_msg_header {
 | 202 | `WIN_MSG_CTRL_STATS_DATA` | `struct win_msg_ctrl_stats_data` | Performance metrics (composite count, average/max ms, flushed bytes). |
 
 ---
+
+### 1.3 Window Numbers and Layers
+Each client numbers its own windows from 1. The server gives every window a separate global id, which `wmctl`, the `ui.*` skills and the control socket use.
+
+Windows stack in four layers: `WIN_FLAG_DESKTOP`, normal windows, panels (`WIN_FLAG_ALWAYS_TOP`), and popups (`ALWAYS_TOP` with `POPUP`). Panels never take the keyboard focus, and maximized windows leave room for them. The server removes the layer and borderless flags from windows of agent processes, so a sandboxed program cannot imitate system UI.
 
 ## 2. Shared Memory Buffer Management & Fault Isolation
 
@@ -214,14 +218,4 @@ int  win_clipboard_get(win_conn_t* conn, const char* mime, void* buf, uint32_t m
 - `wmctl quit`: Gracefully shuts down compositor and restores text console.
 
 ### 5.2 Desktop Configuration (`/etc/myos/desktop.conf`)
-```ini
-[desktop]
-wallpaper=none
-bg_color=0x2A4D69
-panel_height=28
-theme=dark
-
-[autostart]
-app1=/bin/panel.elf
-app2=/bin/files.elf
-```
+Colors, title bar height, border width and keymap of the window manager. See [`userland/data/desktop.conf`](../userland/data/desktop.conf). The wallpaper is chosen in Settings and kept in `/etc/myos/wallpaper`.

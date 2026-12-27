@@ -985,6 +985,15 @@ run_session_31() {
     record_pass "31" "AI loop end to end (ask, skilld, model adapters, approvals)" "$(( $(date +%s) - T0 ))"
 }
 
+run_session_32() {
+    local T0=$(date +%s)
+    local DISK=$(mk_disk "s32")
+    echo "[TEST] Session 32: Desktop shell, apps, app sandbox and assistant window..."
+    make -s myos-desktop.iso || { echo "FAIL: S32 desktop ISO"; return 1; }
+    MYOS_TMPDIR="$WORKDIR" python3 tools/test_desktop.py --disk "$DISK" || { echo "FAIL: S32 desktop"; return 1; }
+    record_pass "32" "Desktop shell, apps, app sandbox and assistant window" "$(( $(date +%s) - T0 ))"
+}
+
 DEFAULT_JOBS=$(nproc 2>/dev/null || echo 2)
 if [ "$DEFAULT_JOBS" -gt 4 ]; then DEFAULT_JOBS=4; fi
 MAX_JOBS="${MYOS_JOBS:-$DEFAULT_JOBS}"
@@ -993,7 +1002,7 @@ if [ -n "${MYOS_SESSIONS:-}" ]; then
     read -r -a WORK_UNITS <<< "$MYOS_SESSIONS"
 else
     # Order longest tasks first for optimal parallel packing
-    WORK_UNITS=(1_4 28 27 29 30 31 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
+    WORK_UNITS=(1_4 28 32 27 29 30 31 23 26 21 20 25 10B 15 18 24 19 22 17 16 12 11 10 8 7 6 9 13 5)
 fi
 
 echo "[SUITE] Running ${#WORK_UNITS[@]} session unit(s) with MYOS_JOBS=$MAX_JOBS (KVM=$([ -r /dev/kvm ] && [ -w /dev/kvm ] && [ "${MYOS_NO_KVM:-0}" != "1" ] && echo yes || echo no))"
@@ -1058,7 +1067,7 @@ echo ""
 echo "============================================================"
 echo "ONE-LINE-PER-SESSION SUMMARY"
 echo "============================================================"
-CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+CANONICAL_ORDER=(1 2 3 4 5 6 7 8 9 10 10B 11 12 13 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
 for s in "${CANONICAL_ORDER[@]}"; do
     if [ -f "$WORKDIR/status_${s}.txt" ]; then
         cat "$WORKDIR/status_${s}.txt"
