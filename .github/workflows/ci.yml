@@ -70,6 +70,15 @@ jobs:
         run: |
           python3 tools/syscall_policy_audit.py
 
+      - name: Model Adapter Tests
+        run: |
+          python3 tools/test_model_adapters.py
+
+      - name: AI Loop Test (ask to model to tools, no API key needed)
+        timeout-minutes: 10
+        run: |
+          python3 tools/test_ai_loop.py
+
       - name: Fast Smoke Test (Boot & Init under QEMU)
         timeout-minutes: 5
         run: |

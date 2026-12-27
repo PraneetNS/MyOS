@@ -171,7 +171,7 @@ class VMSession:
 
     def wait_boot_ready(self, timeout=60.0, wait_daemons=True):
         """Wait for initial shell prompt AND all init.conf daemons to finish registering."""
-        required = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status"] if wait_daemons else []
+        required = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status", "reg sys.time"] if wait_daemons else []
         deadline = time.monotonic() + timeout
         while True:
             has_prompt = PROMPT_RE.search(self.accum) is not None
@@ -278,7 +278,7 @@ def run_script_directives(vm: VMSession, script_text: str, default_timeout: floa
             parts = line.split()
             t = float(parts[1]) if len(parts) > 1 else 45.0
             if not vm.wait_boot_ready(timeout=t, wait_daemons=True):
-                req = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status"]
+                req = ["reg model.complete", "reg mem.put", "reg fs.index_status", "reg net.status", "reg sys.time"]
                 has_p = PROMPT_RE.search(vm.accum) is not None
                 miss = [m for m in req if m not in vm.accum]
                 tail = vm.accum[-800:].replace("\r", "\\r")

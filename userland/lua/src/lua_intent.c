@@ -337,12 +337,12 @@ static int l_intent_list(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    char buf[8192];
-    if (intent_list_skills(fd, buf, sizeof(buf)) != 0) {
+    static char buf[INTENT_MAX_MSG_LEN];
+    if (intent_list_callable(fd, buf, sizeof(buf)) != 0) {
         lua_pushnil(L);
         return 1;
     }
-    json_doc_t doc;
+    static json_doc_t doc;
     if (json_parse(&doc, buf, strlen(buf)) == JSON_ERR_OK && doc.root) {
         push_json_to_lua(L, doc.root);
     } else {
