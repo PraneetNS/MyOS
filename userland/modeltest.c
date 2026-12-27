@@ -505,6 +505,11 @@ static int test_model_backend_allowlist(void) {
             exit(4);
         }
 
+        /* "auto" must not be a way around the allowlist */
+        const char* areq = "{\"backend\":\"auto\",\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"Auto call\"}]}";
+        if (intent_call(fd, "model.complete", areq, lres, sizeof(lres), 5000) != 0) exit(6);
+        if (strstr(lres, "\"backend_used\":\"host\"")) exit(7);
+
         /* Test delegation narrowing: child cannot grant MODEL_BACKEND_HOST */
         agent_caps_t child_caps = caps;
         child_caps.model_backends = MODEL_BACKEND_HOST; /* Try widening */

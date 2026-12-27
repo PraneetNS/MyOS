@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define INTENT_SOCK_PATH        "/run/intent.sock"
-#define INTENT_MAX_MSG_LEN      16384
+#define INTENT_MAX_MSG_LEN      32768
 #define INTENT_DEFAULT_TIMEOUT  5000   /* 5s */
 #define INTENT_APPROVAL_TIMEOUT 30000  /* 30s */
 

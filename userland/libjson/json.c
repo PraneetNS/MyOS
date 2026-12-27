@@ -18,15 +18,6 @@ static json_val_t* alloc_val(json_doc_t* doc) {
     return v;
 }
 
-static const char* alloc_str(json_doc_t* doc, const char* s, size_t len) {
-    if (doc->str_pos + len + 1 > JSON_STR_POOL) return NULL;
-    char* dst = &doc->str_pool[doc->str_pos];
-    memcpy(dst, s, len);
-    dst[len] = '\0';
-    doc->str_pos += len + 1;
-    return dst;
-}
-
 static void skip_ws(const char** p, const char* end) {
     while (*p < end && (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n')) {
         (*p)++;
@@ -46,20 +37,46 @@ static int parse_hex4(const char* p) {
     return val;
 }
 
+static size_t utf8_encode(uint32_t cp, char* out) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Decodes straight into the document's string pool, so the pool is the only length limit. */
 static json_err_t parse_string(json_doc_t* doc, const char** p, const char* end, const char** out_str, size_t* out_len) {
     if (*p >= end || **p != '"') return JSON_ERR_INVALID_SYNTAX;
     (*p)++; /* skip open quote */
 
-    char temp[2048];
+    char* dst = &doc->str_pool[doc->str_pos];
+    size_t room = JSON_STR_POOL - doc->str_pos;
     size_t tlen = 0;
 
     while (*p < end) {
         char c = **p;
         if (c == '"') {
             (*p)++; /* skip close quote */
-            const char* stored = alloc_str(doc, temp, tlen);
-            if (!stored) return JSON_ERR_STRING_POOL_FULL;
-            *out_str = stored;
+            if (tlen + 1 > room) return JSON_ERR_STRING_POOL_FULL;
+            dst[tlen] = '\0';
+            doc->str_pos += tlen + 1;
+            *out_str = dst;
             *out_len = tlen;
             return JSON_ERR_OK;
         }
@@ -69,43 +86,52 @@ static json_err_t parse_string(json_doc_t* doc, const char** p, const char* end,
             return JSON_ERR_INVALID_SYNTAX;
         }
 
+        char enc[4];
+        size_t elen = 1;
+        enc[0] = c;
         if (c == '\\') {
             (*p)++;
             if (*p >= end) return JSON_ERR_UNEXPECTED_EOF;
-            char esc = **p;
-            char out_c = 0;
-            switch (esc) {
-                case '"': out_c = '"'; break;
-                case '\\': out_c = '\\'; break;
-                case '/': out_c = '/'; break;
-                case 'b': out_c = '\b'; break;
-                case 'f': out_c = '\f'; break;
-                case 'n': out_c = '\n'; break;
-                case 'r': out_c = '\r'; break;
-                case 't': out_c = '\t'; break;
+            switch (**p) {
+                case '"': enc[0] = '"'; break;
+                case '\\': enc[0] = '\\'; break;
+                case '/': enc[0] = '/'; break;
+                case 'b': enc[0] = '\b'; break;
+                case 'f': enc[0] = '\f'; break;
+                case 'n': enc[0] = '\n'; break;
+                case 'r': enc[0] = '\r'; break;
+                case 't': enc[0] = '\t'; break;
                 case 'u': {
                     if (*p + 5 > end) return JSON_ERR_UNEXPECTED_EOF;
                     int uval = parse_hex4(*p + 1);
                     if (uval < 0) return JSON_ERR_INVALID_ESCAPE;
                     *p += 4;
-                    if (uval < 0x80) {
-                        out_c = (char)uval;
-                    } else {
-                        out_c = '?'; /* Basic ASCII fallback */
+                    uint32_t cp = (uint32_t)uval;
+                    if (cp >= 0xD800 && cp <= 0xDFFF) {
+                        /* A surrogate is only valid as a high/low pair */
+                        int low = -1;
+                        if (cp < 0xDC00 && *p + 7 <= end && (*p)[1] == '\\' && (*p)[2] == 'u')
+                            low = parse_hex4(*p + 3);
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + ((uint32_t)low - 0xDC00);
+                            *p += 6;
+                        } else {
+                            cp = 0xFFFD;
+                        }
                     }
+                    /* An embedded NUL would silently cut every C string reader short */
+                    if (cp == 0) cp = 0xFFFD;
+                    elen = utf8_encode(cp, enc);
                     break;
                 }
                 default:
                     return JSON_ERR_INVALID_ESCAPE;
             }
-            if (tlen + 1 >= sizeof(temp)) return JSON_ERR_STRING_POOL_FULL;
-            temp[tlen++] = out_c;
-            (*p)++;
-        } else {
-            if (tlen + 1 >= sizeof(temp)) return JSON_ERR_STRING_POOL_FULL;
-            temp[tlen++] = c;
-            (*p)++;
         }
+        if (tlen + elen + 1 > room) return JSON_ERR_STRING_POOL_FULL;
+        memcpy(dst + tlen, enc, elen);
+        tlen += elen;
+        (*p)++;
     }
 
     return JSON_ERR_UNEXPECTED_EOF;
@@ -599,6 +625,45 @@ void json_buf_arr_start(json_buf_t* jb) {
 
 void json_buf_arr_end(json_buf_t* jb) {
     json_buf_append_raw(jb, "]", 1);
+}
+
+void json_buf_append_val(json_buf_t* jb, const json_val_t* v) {
+    if (!v) { json_buf_append_null(jb); return; }
+    switch (v->type) {
+        case JSON_TYPE_NULL:
+            json_buf_append_null(jb);
+            break;
+        case JSON_TYPE_BOOL:
+            json_buf_append_bool(jb, v->u.boolean);
+            break;
+        case JSON_TYPE_NUMBER:
+            if (v->u.num.is_int) {
+                json_buf_append_int(jb, v->u.num.int_val);
+            } else {
+                char s[40];
+                int n = snprintf(s, sizeof(s), "%.15g", v->u.num.dbl_val);
+                json_buf_maybe_comma(jb);
+                json_buf_append_raw(jb, s, (size_t)n);
+            }
+            break;
+        case JSON_TYPE_STRING:
+            json_buf_append_str_n(jb, v->u.str.ptr, v->u.str.len);
+            break;
+        case JSON_TYPE_ARRAY:
+            json_buf_arr_start(jb);
+            for (const json_val_t* c = v->u.arr.head; c; c = c->next) json_buf_append_val(jb, c);
+            json_buf_arr_end(jb);
+            break;
+        case JSON_TYPE_OBJECT:
+            json_buf_obj_start(jb);
+            for (const json_val_t* c = v->u.obj.head; c; c = c->next) {
+                if (!c->key) continue;
+                json_buf_obj_key(jb, c->key);
+                json_buf_append_val(jb, c);
+            }
+            json_buf_obj_end(jb);
+            break;
+    }
 }
 
 const char* json_strerror(json_err_t err) {

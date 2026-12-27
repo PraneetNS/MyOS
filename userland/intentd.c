@@ -283,57 +283,6 @@ static bool skill_prefix_matches(const char* skill, const char* prefix) {
     return false;
 }
 
-static void extract_json_value(const char* p, char* out, size_t cap) {
-    if (!p || !out || cap == 0) return;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p == '{' || *p == '[') {
-        int depth = 0;
-        const char* cur = p;
-        while (*cur) {
-            if (*cur == '"') {
-                cur++;
-                while (*cur && *cur != '"') {
-                    if (*cur == '\\' && *(cur + 1)) cur++;
-                    cur++;
-                }
-                if (*cur == '"') cur++;
-                continue;
-            }
-            if (*cur == '{' || *cur == '[') depth++;
-            else if (*cur == '}' || *cur == ']') {
-                depth--;
-                if (depth == 0) {
-                    cur++;
-                    break;
-                }
-            }
-            cur++;
-        }
-        size_t len = (size_t)(cur - p);
-        if (len >= cap) len = cap - 1;
-        memcpy(out, p, len);
-        out[len] = '\0';
-    } else if (*p == '"') {
-        const char* cur = p + 1;
-        while (*cur && *cur != '"') {
-            if (*cur == '\\' && *(cur + 1)) cur++;
-            cur++;
-        }
-        if (*cur == '"') cur++;
-        size_t len = (size_t)(cur - p);
-        if (len >= cap) len = cap - 1;
-        memcpy(out, p, len);
-        out[len] = '\0';
-    } else {
-        const char* cur = p;
-        while (*cur && *cur != ',' && *cur != '}' && *cur != ']' && *cur != ' ' && *cur != '\n') cur++;
-        size_t len = (size_t)(cur - p);
-        if (len >= cap) len = cap - 1;
-        memcpy(out, p, len);
-        out[len] = '\0';
-    }
-}
-
 static bool check_agent_cap(uint32_t agent_id, uint32_t cap_flag, const char* skill_name) {
     if (agent_id == 0) return true; /* Unconfined non-agent process */
 
@@ -480,17 +429,19 @@ static void handle_msg_register(int cslot, const struct intent_header* hdr, cons
     s_skills[slot].provider_pid = cli->pid;
     s_skills[slot].provider_agent_id = cli->agent_id;
 
-    /* Extract input_schema if provided */
-    const json_val_t* schema_v = json_obj_get(doc.root, "input_schema");
+    /* Keep the schema as standalone JSON: calls are validated against it */
+    s_skills[slot].input_schema[0] = '\0';
+    const json_val_t* schema_v = json_obj_get_obj(doc.root, "input_schema");
     if (schema_v) {
-        const char* p = strstr(body, "\"input_schema\":");
-        if (p) {
-            p += 15;
-            while (*p == ' ') p++;
-            strncpy(s_skills[slot].input_schema, p, sizeof(s_skills[slot].input_schema) - 1);
+        json_buf_t sjb;
+        json_buf_init(&sjb, s_skills[slot].input_schema, sizeof(s_skills[slot].input_schema));
+        json_buf_append_val(&sjb, schema_v);
+        if (sjb.error) {
+            s_skills[slot].active = false;
+            const char* e = "{\"ok\":false,\"error\":\"Input schema too large\"}";
+            send_frame(cli->fd, INTENT_MSG_REGISTER_ACK, hdr->call_id, e, strlen(e));
+            return;
         }
-    } else {
-        s_skills[slot].input_schema[0] = '\0';
     }
 
     s_skills[slot].active = true;
@@ -529,9 +480,17 @@ static void handle_msg_unregister(int cslot, const struct intent_header* hdr, co
     send_frame(cli->fd, INTENT_MSG_UNREGISTER_ACK, hdr->call_id, "{\"ok\":false,\"error\":\"Skill not found\"}", 38);
 }
 
-static void handle_msg_list(int cslot, const struct intent_header* hdr) {
+/* Options: "callable" keeps skills the caller may call, "schemas" adds input_schema. */
+static void handle_msg_list(int cslot, const struct intent_header* hdr, const char* body) {
     client_slot_t* cli = &s_clients[cslot];
-    char out_buf[4096];
+    static json_doc_t doc;
+    bool only_callable = false, with_schemas = false;
+    if (json_parse(&doc, body, strlen(body)) == JSON_ERR_OK) {
+        json_obj_get_bool(doc.root, "callable", &only_callable);
+        json_obj_get_bool(doc.root, "schemas", &with_schemas);
+    }
+
+    static char out_buf[INTENT_MAX_MSG_LEN - sizeof(struct intent_header)];
     json_buf_t jb;
     json_buf_init(&jb, out_buf, sizeof(out_buf));
     json_buf_obj_start(&jb);
@@ -541,6 +500,7 @@ static void handle_msg_list(int cslot, const struct intent_header* hdr) {
     int first_sk = 1;
     for (int i = 0; i < MAX_SKILLS; i++) {
         if (s_skills[i].active) {
+            if (only_callable && !check_agent_cap(cli->agent_id, CAP_BUS_CALL, s_skills[i].name)) continue;
             if (!first_sk) json_buf_append_raw(&jb, ",", 1);
             first_sk = 0;
             json_buf_obj_start(&jb);
@@ -552,6 +512,10 @@ static void handle_msg_list(int cslot, const struct intent_header* hdr) {
             json_buf_append_int(&jb, s_skills[i].provider_agent_id);
             json_buf_obj_key(&jb, "sensitive");
             json_buf_append_bool(&jb, s_skills[i].sensitive);
+            if (with_schemas && s_skills[i].input_schema[0]) {
+                json_buf_obj_key(&jb, "input_schema");
+                json_buf_append_raw(&jb, s_skills[i].input_schema, strlen(s_skills[i].input_schema));
+            }
             json_buf_obj_end(&jb);
         }
     }
@@ -678,15 +642,16 @@ static void handle_msg_call(int cslot, const struct intent_header* hdr, const ch
         }
     }
 
-    /* Calculate SHA-256 of args */
-    const char* raw_args = strstr(body, "\"args\":");
-    static char args_body_str[INTENT_MAX_MSG_LEN];
-    if (raw_args) {
-        raw_args += 7;
-        while (*raw_args == ' ') raw_args++;
-        extract_json_value(raw_args, args_body_str, sizeof(args_body_str));
-    } else {
-        strcpy(args_body_str, "{}");
+    /* Forward exactly the value that was validated, not a text match in the body */
+    static char args_body_str[INTENT_MAX_MSG_LEN - 512]; /* leaves room for the forward envelope */
+    json_buf_t ajb;
+    json_buf_init(&ajb, args_body_str, sizeof(args_body_str));
+    if (args_val) json_buf_append_val(&ajb, args_val);
+    else json_buf_append_raw(&ajb, "{}", 2);
+    if (ajb.error) {
+        const char* e = "{\"call_id\":0,\"ok\":false,\"error\":\"Arguments too large\"}";
+        send_frame(cli->fd, INTENT_MSG_RESULT, hdr->call_id, e, strlen(e));
+        return;
     }
 
     uint8_t hash[32];
@@ -733,7 +698,7 @@ static void handle_msg_call(int cslot, const struct intent_header* hdr, const ch
     } else {
         cs->timeout_ms = INTENT_DEFAULT_TIMEOUT;
     }
-    strncpy(cs->pending_body, args_body_str, sizeof(cs->pending_body) - 1);
+    memcpy(cs->pending_body, args_body_str, ajb.len + 1);
     cs->active = true;
     cli->in_flight++;
 
@@ -865,7 +830,7 @@ static void handle_msg_result(int cslot, const struct intent_header* hdr, const 
 
 static void handle_msg_list_approvals(int cslot, const struct intent_header* hdr) {
     client_slot_t* cli = &s_clients[cslot];
-    char out_buf[4096];
+    static char out_buf[INTENT_MAX_MSG_LEN - sizeof(struct intent_header)];
     json_buf_t jb;
     json_buf_init(&jb, out_buf, sizeof(out_buf));
     json_buf_obj_start(&jb);
@@ -886,6 +851,18 @@ static void handle_msg_list_approvals(int cslot, const struct intent_header* hdr
             json_buf_append_int(&jb, s_approvals[i].caller_agent);
             json_buf_obj_key(&jb, "provider_agent");
             json_buf_append_int(&jb, s_approvals[i].provider_agent);
+            if (cli->agent_id == 0) {
+                /* The person deciding must see what is asked for. Agents must not. */
+                for (int c = 0; c < MAX_CALLS; c++) {
+                    if (!s_calls[c].active || s_calls[c].call_id != s_approvals[i].call_id) continue;
+                    size_t alen = strlen(s_calls[c].pending_body);
+                    json_buf_obj_key(&jb, "args");
+                    json_buf_append_str_n(&jb, s_calls[c].pending_body, alen > 200 ? 200 : alen);
+                    json_buf_obj_key(&jb, "args_cut");
+                    json_buf_append_bool(&jb, alen > 200);
+                    break;
+                }
+            }
             json_buf_obj_end(&jb);
         }
     }
@@ -953,6 +930,14 @@ static bool resolve_approval_internal(uint32_t app_id, bool approved) {
 
 static void handle_msg_resolve_approval(int cslot, const struct intent_header* hdr, const char* body) {
     client_slot_t* cli = &s_clients[cslot];
+    if (cli->agent_id != 0) {
+        /* Approval is a human decision: an agent could otherwise approve its own calls */
+        audit_append((int)cli->agent_id, AUDIT_EVENT_BUS_DENIED, "denied approval resolve by agent");
+        s_stats_denied++;
+        const char* e = "{\"ok\":false,\"error\":\"Agents cannot resolve approvals\"}";
+        send_frame(cli->fd, INTENT_MSG_RESOLVE_APPROVAL_ACK, hdr->call_id, e, strlen(e));
+        return;
+    }
     static json_doc_t doc;
     if (json_parse(&doc, body, strlen(body)) != JSON_ERR_OK) {
         send_frame(cli->fd, INTENT_MSG_RESOLVE_APPROVAL_ACK, hdr->call_id, "{\"ok\":false,\"error\":\"Invalid JSON\"}", 36);
@@ -1034,7 +1019,7 @@ static void process_client_buffer(int slot) {
                 handle_msg_unregister(slot, &hdr, body);
                 break;
             case INTENT_MSG_LIST:
-                handle_msg_list(slot, &hdr);
+                handle_msg_list(slot, &hdr, body);
                 break;
             case INTENT_MSG_CALL:
                 handle_msg_call(slot, &hdr, body);
