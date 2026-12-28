@@ -317,6 +317,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     block_init();
     filesystem_init();
     drivers_init_early();
+    blkdev_late_init(); /* the root disk may belong to one of these drivers */
 
     if (fat16_init() == 0) {
         const char* ftype = fat16_is_fat32() ? "fat32" : "fat16";

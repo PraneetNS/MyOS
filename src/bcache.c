@@ -305,7 +305,7 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
         uint32_t fetch_cnt = miss_cnt;
         if (i + miss_cnt == count) {
             uint32_t ra_target = 0;
-            if (blkdev_is_virtio()) {
+            if (blkdev_is_dma()) {
                 ra_target = (s_seq_streak >= 1U) ? 64U : 32U; /* 16-32 KB read-ahead */
             } else if (s_seq_streak >= 2U) {
                 ra_target = 16U; /* Modest 8KB read-ahead on ATA PIO */
