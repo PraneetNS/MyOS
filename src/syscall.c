@@ -3147,8 +3147,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 uint64_t totalhigh;
                 uint64_t freehigh;
                 uint32_t mem_unit;
-                char     _f[8];
             };
+            _Static_assert(sizeof(struct linux_sysinfo) == 112, "as in Linux: a larger copy overwrites the caller's stack");
             int err = validate_user_buffer(uinfo, sizeof(struct linux_sysinfo), 1);
             if (err != 0) { regs->eax = (uint64_t) err; break; }
             struct linux_sysinfo ksi;
