@@ -53,7 +53,7 @@ tools/add_app.sh ./myprogram --name "My App"
 See [docs/apps.md](docs/apps.md) for the format, permissions, and how to write an app with a window.
 
 ### 4. Talk to It in Text Mode
-Connect a model and use the OS in plain language. This needs a build from source (step 5) until the next release. The API key stays on the host.
+Connect a model and use the OS in plain language. This needs a build from source (step 6) until the next release. The API key stays on the host.
 
 On the host, start the bridge with one of these:
 ```bash
@@ -75,7 +75,13 @@ sh:/$ ask --write /home/projects     # a conversation that may also write there
 ```
 The assistant runs as a confined kernel agent. By default it reads `/home`, `/proc`, `/share` and `/tmp`, writes only `/home/out`, and needs your `y` for each delete. See [docs/assistant.md](docs/assistant.md).
 
-### 5. Local One-Liner to Reproduce CI Locally
+### 5. Run It in 2 MB of RAM
+```bash
+make run-tiny
+```
+A smaller build of the same kernel, with a shell and confined agents but without network and desktop. It needs 1.25 MB of RAM; the BIOS does not start with less. See [docs/tiny.md](docs/tiny.md).
+
+### 6. Local One-Liner to Reproduce CI Locally
 ```bash
 make clean && make all && ./userland/build.sh && ./tools/build_disk.sh && ./tools/test_boot.sh
 ```
@@ -163,6 +169,31 @@ flowchart TD
 |  - Untrusted data framing prevents indirect prompt injections            |
 +--------------------------------------------------------------------------+
 ```
+
+---
+
+## 🧠 Agents as Part of the OS
+
+| | |
+|:---|:---|
+| **Undo** | Every file an agent changes through its skills is saved first. `undoctl undo last`, or **Undo changes** in the Assistant |
+| **Teams** | An agent can give work to helpers. The kernel makes sure that they get no right and no budget their parent lacks |
+| **Standing agents** | A file in `/home/agents` says what to do and when: on a schedule, or when a folder changes. It runs only while you have approved exactly that file |
+| **Fair model queue** | Requests of many agents share one model connection, and a waiting person comes first |
+
+See [docs/agentic.md](docs/agentic.md) for how each works and what it does not cover. These ideas follow other open work: scheduling model calls from *AIOS* (arXiv 2403.16971), agents that run on a schedule from *OpenFang*, and rolling back what agents did from *Crab* (arXiv 2604.28138) and *DeltaBox* (arXiv 2605.22781). The code is our own.
+
+---
+
+## 🔌 Drivers and File Systems
+
+- **Disks**: virtio, ATA, SATA, NVMe, SD cards, USB sticks; MBR and GPT partitions
+- **USB**: xHCI, hubs, keyboard, mouse, storage, hot plug
+- **Network**: virtio, Intel e1000 and e1000e, RTL8139, PCnet; DHCP
+- **Other**: AC97 sound, ACPI power off, virtio-rng
+- **File systems**: FAT, ext2 and exFAT for reading and writing; ext3, ext4, ISO 9660, SquashFS, Minix, cramfs and romfs for reading; overlay
+
+All of it is tested in QEMU only, not yet on real hardware. [docs/drivers.md](docs/drivers.md) has the limits, and shows how to add your own.
 
 ---
 
