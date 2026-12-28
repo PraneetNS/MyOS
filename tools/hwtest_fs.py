@@ -328,12 +328,60 @@ def host_part(work):
     test_squashfs(tool, work, src)
 
 
+# ---- in the VM -----------------------------------------------------------------
+
+
+def write_sums(top, path, skip=()):
+    """A list for sha256sum -c"""
+    with open(path, "w", encoding="utf-8") as out:
+        for line in describe(top):
+            p = line.split(" ", 5)
+            if p[0] == "f" and p[5] not in skip:
+                out.write(f"{p[4]}  .{p[5]}\n")
+
+
+def vm_read_only(vm, image, kind, entries):
+    """Mount an image of the source tree and compare everything in it"""
+    vm.check(f"mount /home/{image} /mnt ; mount", f"/home/{image} /mnt {kind} ro")
+    vm.check("cd /mnt ; /usr/bin/sha256sum -c -s /home/sums ; echo RC=$? ; cd /", "RC=0", timeout=60)
+    vm.check("/usr/bin/find /mnt | /usr/bin/wc -l", f"\n{entries}\n", timeout=60)
+    vm.check("cat /mnt/link ; /usr/bin/readlink /mnt/up", "hello from the image", "level0/../sizes/s511")
+    vm.check("cat /mnt/dirlink/file-number-0001.dat ; cat /mnt/level0/level1/back", "1", "hello from")
+    vm.check("/mnt/run.sh", "ok")
+    vm.run("echo x > /mnt/new ; rm /mnt/hello.txt ; mkdir /mnt/d ; mv /mnt/hello.txt /mnt/h2 ; echo x >> /mnt/hello.txt")
+    vm.check("ls /mnt ; cat /mnt/hello.txt", "hello from the image", absent=("h2", "\nd\n", "\nnew\n"))
+    vm.check("cd /mnt/many ; umount /mnt ; cd /", "busy")
+    vm.check("umount /mnt ; echo RC=$?", "RC=0")
+
+
+def vm_part(work):
+    from kernel_vm import KernelVM
+    src = f"{work}/src"
+    if not os.path.exists(src):
+        make_tree(src, random.Random(1))
+    entries = len(describe(src)) + 1
+    write_sums(src, f"{work}/sums")
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", f"{work}/vm.iso", src)
+    sh("mksquashfs", src, f"{work}/vm.sqsh", "-comp", "gzip", "-quiet", "-no-progress")
+    files = {"/home/" + n: f"{work}/{n}" for n in ("sums", "vm.iso", "vm.sqsh")}
+    with KernelVM(files) as vm:
+        vm.run("mkdir /mnt")
+        vm_read_only(vm, "vm.iso", "iso9660", entries)
+        vm_read_only(vm, "vm.sqsh", "squashfs", entries)
+        if "PAGE FAULT" in vm.console or "PANIC" in vm.console:
+            raise AssertionError(vm.console[-3000:])
+        vm.check("cat /proc/partitions", absent=("loop",))
+        vm.poweroff()
+
+
 def main():
     parts = sys.argv[1:] or ["host", "vm"]
     work = tempfile.mkdtemp(prefix="myos_fs_", dir=os.environ.get("MYOS_TMPDIR", "/var/tmp"))
     try:
         if "host" in parts:
             host_part(work)
+        if "vm" in parts:
+            vm_part(work)
     finally:
         if os.environ.get("MYOS_KEEP"):
             print("kept", work)
