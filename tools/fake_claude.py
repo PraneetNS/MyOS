@@ -161,11 +161,14 @@ class FakeClaude:
                     api.problems.append(str(e))
                     code, out = 400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}}
                 raw = json.dumps(out).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass  # the bridge was stopped meanwhile
 
         srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()

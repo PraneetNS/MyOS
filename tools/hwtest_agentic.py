@@ -9,11 +9,13 @@ Usage: hwtest_agentic.py [undo] [teams] [standing] [queue]     (default: all)
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -306,7 +308,11 @@ def s_selfedit(step, last, body):
     return "SELFEDIT-RAN", []
 
 
-STANDING_SCRIPTS = {"tidyjob": s_tidy, "selfedit": s_selfedit, "slowjob": s_slow}
+def s_hog(step, last, body):
+    return ("", [("fs_list", {"path": "/home/data"})]) if step == 0 else ("HOG-RAN", [])
+
+
+STANDING_SCRIPTS = {"tidyjob": s_tidy, "selfedit": s_selfedit, "hogjob": s_hog}
 
 
 def approve(g, name):
@@ -363,34 +369,33 @@ def test_standing(g, model):
     g.put("/home/inbox/b.txt", "news")
     g.until("run after a change", lambda: "TIDY-RAN" in g.run("agentd log tidy"), timeout=25)
     check("\x1b[31m" not in g.run("agentd log tidy"), "control codes reach the terminal")
-    runs = len(model.asked("tidyjob"))
-    time.sleep(13)
-    check(len(model.asked("tidyjob")) == runs, "its own change started it again")
+    ran, t0 = len(model.asked("tidyjob")), time.monotonic()
     check("240 of 2000" in g.run("agentd list"), "tokens are not counted: " + g.run("agentd list"))
-    g.check("undoctl undo last", "undone: created /home/inbox/log.txt")
+    tidy_id = re.search(r"\(agent (\d+)\)", g.run("agentd log tidy")).group(1)
+
+    # Two more, set up while waiting to see that nothing starts the first one again. One rewrites
+    # its own file. The other has tokens for one run: 240 of 1200 are used, and none starts below 1000.
+    describe("selfedit", "goal=selfedit now", "every=10s", "write=/home/agents", "read=/home/agents")
+    describe("hog", "goal=do the hogjob", "every=10s", "read=/home/data", "tokens=1200")
+    g.until("the files are seen", lambda: state("selfedit") == "needs approval" and state("hog") == "needs approval")
+    approve(g, "hog")
+    approve(g, "selfedit")
+    time.sleep(max(0, 14 - (time.monotonic() - t0)))
+    check(len(model.asked("tidyjob")) == ran, "its own change started it again")
 
     # Its rights are what the file says, and any change to the file withdraws the approval
     g.run("echo 'write=/home' >> /home/agents/tidy.agent")
     g.until("withdrawal", lambda: state("tidy") == "needs approval")
     g.check("ls /var/lib/agentd", absent=["tidy.ok"])
+    g.check(f"undoctl undo {tidy_id}", "undone: created /home/inbox/log.txt")
     describe("tidy", "goal=do the tidyjob", "on=/home/inbox", "read=/home/inbox", "write=/home/inbox", "tokens=2000")
-    time.sleep(3)
-    check(state("tidy") == "needs approval", "the approval came back with the old text")
 
-    describe("selfedit", "goal=selfedit now", "every=10s", "write=/home/agents", "read=/home/agents")
-    g.until("the file is seen", lambda: state("selfedit") == "needs approval")
-    approve(g, "selfedit")
-    g.until("it changes its own file", lambda: "write=/home" in g.run("cat /home/agents/selfedit.agent").split("\n"), timeout=25)
+    g.until("it changes its own file", lambda: "again" in g.run("cat /home/agents/selfedit.agent"), timeout=25)
     g.until("stopped and withdrawn", lambda: state("selfedit") == "needs approval")
     g.until("its run is ended", lambda: "Its file was changed" in g.run("agentd log selfedit"))
-    runs = len(model.asked("selfedit"))
-    time.sleep(12)
-    check(len(model.asked("selfedit")) == runs, "it ran again with rights it gave itself")
+    ran, t0 = len(model.asked("selfedit")), time.monotonic()
 
-    # The daily budget outlives the daemon: 240 of 1200 tokens a run, and none below 1000
-    describe("hog", "goal=do the tidyjob twice", "every=10s", "read=/home/inbox", "write=/home/inbox", "tokens=1200")
-    g.until("the file is seen", lambda: state("hog") == "needs approval")
-    approve(g, "hog")
+    # The daily budget outlives the daemon
     g.until("it has run", lambda: "240 of 1200" in g.run("agentd list"), timeout=25)
     pid = next(l.split()[0] for l in g.run("ps").splitlines() if "agentd.elf" in l)
     g.run(f"kill -9 {pid}")
@@ -399,29 +404,148 @@ def test_standing(g, model):
     check("240 of 1200" in g.run("agentd list"), "the count was lost")
     g.check("agentd deny hog", "withdrawn")
     check(state("hog") == "needs approval", "deny did not work")
+
+    time.sleep(max(0, 12 - (time.monotonic() - t0)))
+    check(len(model.asked("selfedit")) == ran, "it ran again with rights it gave itself")
+    check(state("tidy") == "needs approval", "the approval came back with the old text")
     g.until("no agent is left", lambda: "agentrun" not in g.run("ps"))
 
 
-def main():
-    parts = sys.argv[1:] or ["undo", "teams", "standing"]
+class Traffic:
+    """What the model sees: which requests came when, and how many at the same time"""
+
+    def __init__(self):
+        self.now, self.most, self.order, self.lock = 0, 0, [], threading.Lock()
+        self.gate = threading.Event()  # answers wait while this is not set
+        self.gate.set()
+
+    def script(self, step, last, body):
+        tag = re.search(r"job-(\w+)", json.dumps(body["messages"])).group(1)
+        with self.lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+            self.order.append(tag)
+        self.gate.wait(45)
+        time.sleep(0.2)
+        with self.lock:
+            self.now -= 1
+        return f"ANSWER-{tag}", []
+
+
+def test_queue(g, model, traffic):
+    def ask_model(agent, tag, wait=True, backend="host"):
+        text = json.dumps({"messages": [{"role": "user", "content": f"job-{tag}"}], "backend": backend, "max_tokens": 50})
+        who = f"agentctl run {agent} " if agent else ""
+        return g.run(f"{who}/bin/intentctl.elf call model.complete '{text}'" + ("" if wait else " &"))
+
+    def status():
+        return json.loads(re.search(r'\{"backends.*\}', g.call(0, "model.status")).group(0))
+
+    a, b, c, d = (g.agent(n, "--bus-call model.") for n in "abcd")
+    person = g.agent("person", "--bus-call model.", "--principal assistant")
+    traffic.gate.clear()
+    # One agent asks four times, then three others and a person ask once
+    for i in range(4):
+        ask_model(a, f"a{i}", wait=False)
+    g.until("two at the bridge", lambda: traffic.now == 2)
+    ask_model(b, "b0", wait=False)
+    ask_model(c, "c0", wait=False)
+    ask_model(d, "d0", wait=False)
+    g.until("a third one goes out", lambda: "b0" in traffic.order)
+    st = status()
+    check(st["in_flight"] == 3 and st["queue_depth"] == 4 and st["waiting"]["normal"] == 4, f"status: {st}")
     t0 = time.monotonic()
-    if "undo" in parts:
-        with KernelVM() as vm:
-            test_undo(Guest(vm))
-            vm.poweroff()
-    if "teams" in parts:
-        with Model(TEAM_SCRIPTS) as model, KernelVM(extra=model.qemu) as vm:
-            try:
-                test_teams(Guest(vm), model)
-            finally:
-                check(not model.api.problems, f"the API rejected requests: {model.api.problems}")
-            vm.poweroff()
-    if "standing" in parts:
-        with Model(STANDING_SCRIPTS) as model, KernelVM(extra=model.qemu) as vm:
-            test_standing(Guest(vm), model)
-            check(not model.api.problems, f"the API rejected requests: {model.api.problems}")
-            vm.poweroff()
-    print(f"PASSED: agentic layer ({', '.join(parts)}) in {time.monotonic() - t0:.0f}s")
+    ask_model(person, "person", wait=False)
+    g.until("the person is served at once", lambda: "person" in traffic.order, timeout=9)
+    check(time.monotonic() - t0 < 10 * SLOW, "a person had to wait for other agents")
+    check(traffic.now <= 4, "too many at the bridge")
+    check("too many" in ask_model(a, "a4").lower(), "one agent may fill the queue")
+    traffic.gate.set()
+    g.until("all are served", lambda: len(traffic.order) == 8, timeout=40)
+    order = traffic.order
+    check(max(order.index("c0"), order.index("d0")) < min(order.index("a2"), order.index("a3")), f"not in turn: {order}")
+    check(traffic.most == 4, f"{traffic.most} at the same time")
+    g.until("the queue is empty", lambda: status()["in_flight"] == 0)
+
+    # A caller cannot call itself urgent, and a helper is not a person
+    boss = g.agent("boss", "--spawn", "--bus-call model.", "--principal x")
+    out = g.run(f"agentctl run {boss} /bin/agentctl.elf create kid --principal assistant")
+    check("created:" not in out, "a helper took the assistant's name")
+
+    # Requests of callers that are gone are dropped, not paid for
+    traffic.gate.clear()
+    for i in range(3):
+        ask_model(a, f"g{i}", wait=False)
+    g.until("two at the bridge", lambda: traffic.now == 2)
+    g.run(f"agentctl kill {a}")
+    g.until("the third is dropped", lambda: status()["queue_depth"] == 0)
+    traffic.gate.set()
+    g.until("the bridge is idle", lambda: status()["in_flight"] == 0)
+    check("g2" not in traffic.order, "a request of an ended agent went out")
+
+    # A model that is stuck does not stop the daemon
+    pids = [l.split()[0] for l in g.run("ps").splitlines() if "modeld.elf" in l]
+    check(len(pids) == 2, f"modeld and its local model: {pids}")
+    worker = max(pids, key=int)
+    g.run(f"kill -STOP {worker}")
+    ask_model(0, "local", wait=False, backend="local")
+    time.sleep(1)
+    t0 = time.monotonic()
+    st = status()
+    check(st["in_flight"] == 1 and time.monotonic() - t0 < 4 * SLOW, f"the daemon is stuck: {st}")
+    check("ANSWER-free" in ask_model(b, "free"), "no answer while the local model is stuck")
+    g.run(f"kill -CONT {worker}")
+    g.until("the local model answers", lambda: status()["in_flight"] == 0)
+
+    # A bridge that dies is noticed long before the 55 s timeout
+    os.kill(model.bridge.pid, signal.SIGSTOP)
+    t0 = time.monotonic()
+    ask_model(b, "dead", wait=False)
+    g.until("the bridge is given up", lambda: not status()["backends"]["host"], timeout=30)
+    check(time.monotonic() - t0 < 30 * SLOW, "too slow")
+    os.kill(model.bridge.pid, signal.SIGCONT)
+    g.until("the bridge is back", lambda: status()["backends"]["host"], timeout=20)
+
+
+def vm_undo():
+    with KernelVM() as vm:
+        test_undo(Guest(vm))
+        vm.poweroff()
+
+
+def vm_with_model(scripts, test, *args):
+    with Model(scripts) as model, KernelVM(extra=model.qemu) as vm:
+        test(Guest(vm), model, *args)
+        check(not model.api.problems, f"the API rejected requests: {model.api.problems}")
+        vm.poweroff()
+
+
+def vm_queue():
+    traffic = Traffic()
+    vm_with_model({"job-": traffic.script}, test_queue, traffic)
+
+
+PARTS = {
+    "standing": lambda: vm_with_model(STANDING_SCRIPTS, test_standing),
+    "queue": vm_queue,
+    "undo": vm_undo,
+    "teams": lambda: vm_with_model(TEAM_SCRIPTS, test_teams),
+}
+
+
+def main():
+    names = sys.argv[1:] or list(PARTS)
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(2) as pool: # two VMs at a time
+        jobs = {n: pool.submit(PARTS[n]) for n in names}
+    failed = False
+    for n, job in jobs.items():
+        if job.exception():
+            failed = True
+            print(f"FAILED: {n}: {type(job.exception()).__name__}: {job.exception()}")
+    if failed:
+        sys.exit(1)
+    print(f"PASSED: agentic layer ({', '.join(names)}) in {time.monotonic() - t0:.0f}s")
 
 
 if __name__ == "__main__":

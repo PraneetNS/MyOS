@@ -214,6 +214,7 @@ static inline void standing_when(const standing_t* s, char* out, size_t cap) {
     uint32_t e = s->every;
     if (s->at >= 0) snprintf(out, cap, "every day at %02d:%02d", s->at / 60, s->at % 60);
     else if (s->on[0]) snprintf(out, cap, "when %s changes", s->on);
+    else if (e == 86400 || e == 3600 || e == 60) snprintf(out, cap, "every %s", e == 86400 ? "day" : e == 3600 ? "hour" : "minute");
     else if (e % 86400 == 0) snprintf(out, cap, "every %u days", (unsigned)(e / 86400));
     else if (e % 3600 == 0) snprintf(out, cap, "every %u hours", (unsigned)(e / 3600));
     else if (e % 60 == 0) snprintf(out, cap, "every %u minutes", (unsigned)(e / 60));
