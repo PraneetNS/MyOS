@@ -197,16 +197,18 @@ static const struct { const char* path; int hide; } s_guarded[] = {
 
 static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
-/* above: also match folders that contain a guarded one, for calls that move or remove them */
+/* Is path the guarded folder g (in small letters) or inside it? above: also match folders that
+ * contain it, for calls that move or remove them */
+static int inside_folder(const char* path, const char* g, int above) {
+    size_t n = 0;
+    while (g[n] && lower(path[n]) == g[n]) n++;
+    if (!g[n]) return path[n] == '\0' || path[n] == '/';
+    return above && path[n] == '\0' && (g[n] == '/' || n <= 1);
+}
+
 static int path_guarded(const char* path, int write, int above) {
-    for (size_t i = 0; i < sizeof(s_guarded) / sizeof(s_guarded[0]); i++) {
-        const char* g = s_guarded[i].path;
-        size_t n = 0;
-        if (!write && !s_guarded[i].hide) continue;
-        while (g[n] && lower(path[n]) == g[n]) n++;
-        if (!g[n] && (path[n] == '\0' || path[n] == '/')) return 1;
-        if (above && path[n] == '\0' && (g[n] == '/' || n <= 1)) return 1;
-    }
+    for (size_t i = 0; i < sizeof(s_guarded) / sizeof(s_guarded[0]); i++)
+        if ((write || s_guarded[i].hide) && inside_folder(path, s_guarded[i].path, above)) return 1;
     return 0;
 }
 
@@ -919,7 +921,7 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
             }
         } else if (cap_bit == CAP_FS_WRITE) {
 #ifndef MYOS_MUTATE_PKG_INSTALL
-            if ((path_matches_prefix(canon, "/var/lib/mpkg") || path_matches_prefix(canon, "/etc/mpkg")) &&
+            if ((inside_folder(canon, "/var/lib/mpkg", above) || inside_folder(canon, "/etc/mpkg", above)) &&
                 !(ag->caps.mask & CAP_PKG_INSTALL)) {
                 agent_audit_log(ag->id, AUDIT_EVENT_DENIED, "pkg_install: missing CAP_PKG_INSTALL");
                 return -EACCES;
