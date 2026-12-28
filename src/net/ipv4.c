@@ -199,7 +199,7 @@ int route_get_table_text(char* buf, size_t max_len) {
                 "%-16s %-16s 0x0001   %-16s 0        %-8s\n",
                 "127.0.0.0", "0.0.0.0", "255.0.0.0", d->name);
             if (n > 0) off += (size_t)n;
-        } else {
+        } else if (d->ip) {
             /* Local network route */
             char net_str[20], mask_str[20], gw_str[20];
             uint32_t net = d->ip & d->netmask;

@@ -3,6 +3,7 @@
 #include "ipv4.h"
 #include "timer.h"
 #include "scheduler.h"
+#include "idt.h"
 #include "console.h"
 #include "serial.h"
 #include <string.h>
@@ -81,7 +82,7 @@ void arp_rx(netdev_t* dev, pbuf_t* pbuf) {
     /* Update ARP cache with sender info */
     arp_table_set(arp->src_ip, arp->src_mac);
 
-    if (op == ARP_OP_REQUEST && arp->dst_ip == dev->ip) {
+    if (op == ARP_OP_REQUEST && dev->ip && arp->dst_ip == dev->ip) {
         /* Build ARP reply */
         pbuf_t* reply = pbuf_alloc();
         if (reply) {
@@ -151,6 +152,8 @@ int arp_resolve(netdev_t* dev, uint32_t ip, uint8_t* out_mac) {
 
         ethernet_send(dev, req, NULL, ETHERTYPE_ARP);
         pbuf_free(req);
+        /* A reply sent from the receive interrupt cannot wait; the peer retries */
+        if (in_interrupt()) return -1;
 
         /* Wait for response (up to 50 ticks = 500ms per attempt) */
         uint32_t start_tick = timer_get_ticks();
@@ -198,8 +201,8 @@ int arp_get_table_text(char* buf, size_t max_len) {
                   m[0], m[1], m[2], m[3], m[4], m[5]);
 
         n = ksnprintf(buf + off, max_len - off,
-            "%-16s 0x1      0x2      %-18s *        eth0\n",
-            ip_str, mac_str);
+            "%-16s 0x1      0x2      %-18s *        %s\n",
+            ip_str, mac_str, netdev_get_default()->name);
         if (n > 0) off += (size_t)n;
     }
 
