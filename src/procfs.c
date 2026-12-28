@@ -529,14 +529,15 @@ static int proc_partitions_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint
     if (!text) return -ENOMEM;
     int pos = 0;
     append_str(text, &pos, 4096, "major minor  #blocks  name\n\n");
-    block_device_t* d;
-    for (int i = 0; (d = block_at(i)) != 0; i++) {
+    char name[16];
+    uint64_t sectors;
+    for (int i = 0; block_info(i, name, &sectors) == 0; i++) {
         append_str(text, &pos, 4096, " 259 ");
         append_uint(text, &pos, 4096, (uint32_t) i);
         append_str(text, &pos, 4096, " ");
-        append_uint(text, &pos, 4096, (uint32_t) (d->sectors / 2));
+        append_uint(text, &pos, 4096, (uint32_t) (sectors / 2));
         append_str(text, &pos, 4096, " ");
-        append_str(text, &pos, 4096, d->name);
+        append_str(text, &pos, 4096, name);
         append_str(text, &pos, 4096, "\n");
     }
     int res = procfs_read_helper(text, pos, offset, buf, count);

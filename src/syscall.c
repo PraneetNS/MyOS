@@ -456,7 +456,7 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
             }
         }
     } else {
-        if (ret == -ELOOP || ret == -ENOTDIR || ret == -ENAMETOOLONG) {
+        if (ret == -ELOOP || ret == -ENOTDIR || ret == -ENAMETOOLONG || ret == -EIO) {
             return ret;
         }
         if (!(flags & O_CREAT)) {

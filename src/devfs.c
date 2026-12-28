@@ -890,11 +890,13 @@ static int devfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
             return 0;
         }
     }
-    block_device_t* disk = block_find(name);
+    block_device_t* disk = block_get(name);
     if (disk) {
         vnode_t* vn = vnode_alloc(VNODE_FILE, &blockdev_ops, disk);
-        if (!vn) return -ENFILE;
-        block_claim(disk);
+        if (!vn) {
+            block_release(disk);
+            return -ENFILE;
+        }
         vn->size = disk->sectors > 0x7FFFFF ? 0xFFFFFE00U : (uint32_t)(disk->sectors * 512);
         *out = vn;
         return 0;
@@ -935,12 +937,13 @@ static int devfs_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
         return 1;
     }
 
-    block_device_t* disk = block_at(dev_idx - (int) NUM_ROOT_DEV_ENTRIES);
-    if (disk) {
+    char disk[16];
+    uint64_t sectors;
+    if (block_info(dev_idx - (int) NUM_ROOT_DEV_ENTRIES, disk, &sectors) == 0) {
         entry->d_ino = 100 + (uint32_t) dev_idx;
         entry->d_type = 1;
         entry->d_size = 0;
-        strncpy(entry->d_name, disk->name, NAME_MAX);
+        strncpy(entry->d_name, disk, NAME_MAX);
         entry->d_name[NAME_MAX] = '\0';
         return 1;
     }

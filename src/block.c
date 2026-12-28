@@ -60,6 +60,30 @@ block_device_t* block_at(int index) {
     return d;
 }
 
+block_device_t* block_get(const char* name) {
+    kmutex_lock(&s_list_lock);
+    block_device_t* d = s_devices;
+    while (d && !same(d->name, name)) d = d->next;
+    if (d) {
+        d->users++;
+        if (d->parent) d->parent->users++;
+    }
+    kmutex_unlock(&s_list_lock);
+    return d;
+}
+
+int block_info(int index, char name[16], uint64_t* sectors) {
+    kmutex_lock(&s_list_lock);
+    block_device_t* d = s_devices;
+    while (d && index-- > 0) d = d->next;
+    if (d) {
+        memcpy(name, d->name, sizeof(d->name));
+        *sectors = d->sectors;
+    }
+    kmutex_unlock(&s_list_lock);
+    return d ? 0 : -ENODEV;
+}
+
 int block_claim(block_device_t* dev) {
     if (!dev) return -ENODEV;
     kmutex_lock(&s_list_lock);
@@ -144,6 +168,10 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
     kmutex_lock(&dev->lock);
     kmutex_begin_long_op(&dev->lock);
     while (len > 0 && rc == 0) {
+        if (dev->gone) { /* the cache must not hide it */
+            rc = -EIO;
+            break;
+        }
         uint64_t page = off / BLOCK_PAGE;
         uint32_t at = (uint32_t)(off % BLOCK_PAGE), n = BLOCK_PAGE - at;
         if (n > len) n = len;
@@ -195,12 +223,14 @@ int block_flush(block_device_t* dev) {
 
 int block_flush_all(void) {
     int rc = 0;
-    block_device_t* d;
-    for (int i = 0; (d = block_at(i)) != 0; i++)
-        if (!d->parent && d != &s_boot) {
+    kmutex_lock(&s_list_lock); /* nothing is unregistered meanwhile */
+    kmutex_begin_long_op(&s_list_lock);
+    for (block_device_t* d = s_devices; d; d = d->next)
+        if (!d->parent && d != &s_boot && !d->gone) {
             int r = block_flush(d);
             if (r != 0) rc = r;
         }
+    kmutex_unlock(&s_list_lock);
     return rc;
 }
 

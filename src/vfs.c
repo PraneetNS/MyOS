@@ -573,7 +573,7 @@ restart_walk:
             if (curr != mount_table[best_mount].root) {
                 vnode_unref(curr);
             }
-            return -ENOENT;
+            return ret == -EIO ? -EIO : -ENOENT; /* a failed disk is not a missing file */
         }
 
         if (!next->parent) {

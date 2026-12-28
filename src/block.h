@@ -24,6 +24,7 @@ typedef struct block_device {
     uint64_t sectors;       /* capacity in 512-byte sectors */
     int read_only;
     void* priv;             /* for the driver */
+    volatile int gone;      /* set by the driver when the hardware was unplugged: all I/O returns -EIO */
     /*
      * Transfer count (1..8) sectors at lba. buf is always one page-aligned 4 KB
      * page in the direct map, so V2P(buf) is valid for DMA. Calls for one device
@@ -49,6 +50,10 @@ int block_register(block_device_t* dev);
 int block_unregister(block_device_t* dev);
 block_device_t* block_find(const char* name);       /* name without /dev/ */
 block_device_t* block_at(int index);
+/* The two above do not claim: a disk that can be unplugged may vanish right after them. */
+block_device_t* block_get(const char* name);        /* find and claim in one step */
+/* Name and size of the device at this position, or -ENODEV. Safe while devices come and go. */
+int block_info(int index, char name[16], uint64_t* sectors);
 int block_claim(block_device_t* dev);               /* for the time of a mount */
 void block_release(block_device_t* dev);
 
