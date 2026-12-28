@@ -384,7 +384,6 @@ static int is_restricted_ld_env(const char* s) {
 }
 
 static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
-    (void) mode;
     int err = validate_user_string(path);
     if (err != 0) return err;
 
@@ -451,7 +450,11 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
         if (flags & O_TRUNC) {
             if (vn->ops && vn->ops->truncate) {
-                vn->ops->truncate(vn, 0);
+                int terr = vn->ops->truncate(vn, 0);
+                if (terr == -EROFS || terr == -EPERM || terr == -EIO) { /* never pretend that it is empty now */
+                    vnode_unref(vn);
+                    return terr;
+                }
                 vn->size = 0;
             }
         }
@@ -491,6 +494,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         if (ret != 0 || !vn) {
             return ret;
         }
+        /* open() of libmyos passes mode 0 whatever the program said, so 0 means the default */
+        if ((mode & 07777) != 0 && vn->ops && vn->ops->chmod) vn->ops->chmod(vn, (uint32_t) mode & 07777U & ~me->umask_val);
     }
 
     if (devfs_is_ptmx_vnode(vn)) {
@@ -1829,6 +1834,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* buf = (void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
+            if (pos > 0xFFFFFFFFLL) { regs->eax = 0; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1849,6 +1855,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             const void* buf = (const void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
+            if (pos > 0xFFFFFFFFLL) { regs->eax = (uint32_t) -EFBIG; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1955,6 +1962,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             const char* path = (const char*) regs->ebx;
             int32_t length = (int32_t) regs->ecx;
 
+            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
+                regs->eax = (uint32_t) -EFBIG;
+                break;
+            }
             if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
@@ -2003,6 +2014,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int fd = (int) regs->ebx;
             int32_t length = (int32_t) regs->ecx;
 
+            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
+                regs->eax = (uint32_t) -EFBIG;
+                break;
+            }
             if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
@@ -2134,7 +2149,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int dirfd = (regs->eax == __NR_mkdirat) ? (int) regs->ebx : AT_FDCWD;
             const char* path = (const char*) ((regs->eax == __NR_mkdirat) ? regs->ecx : regs->ebx);
             int mode = (int) ((regs->eax == __NR_mkdirat) ? regs->edx : regs->ecx);
-            (void) mode;
 
             int err = validate_user_string(path);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -2181,6 +2195,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             vnode_t* out = 0;
             ret = parent->ops->mkdir(parent, child, &out);
             vnode_unref(parent);
+            if (ret == 0 && out && out->ops && out->ops->chmod) out->ops->chmod(out, (uint32_t) mode & 07777U & ~me->umask_val);
             if (out) vnode_unref(out);
             regs->eax = (uint32_t) ret;
             break;
@@ -2312,6 +2327,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOSYS;
                 break;
             }
+            if (old_parent->ops != new_parent->ops) { /* a driver cannot use the nodes of another one */
+                vnode_unref(old_parent);
+                vnode_unref(new_parent);
+                regs->eax = (uint32_t) -EXDEV;
+                break;
+            }
             ret = old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
             vnode_unref(old_parent);
             vnode_unref(new_parent);
@@ -2440,10 +2461,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 uint32_t mode = (uint32_t) (regs->eax == SYS_FCHMODAT ? regs->edx : regs->ecx);
                 if (tmpfs_is_tmpfs_vnode(vn)) {
                     tmpfs_chmod_vnode(vn, mode);
+                } else if (vn->ops && vn->ops->chmod) {
+                    ret = vn->ops->chmod(vn, mode);
                 }
             }
             vnode_unref(vn);
-            regs->eax = 0;
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -2464,6 +2487,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && tmpfs_is_tmpfs_vnode(of->vnode)) {
                 tmpfs_chmod_vnode(of->vnode, (uint32_t) regs->ecx);
+            } else if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && of->vnode->ops && of->vnode->ops->chmod) {
+                regs->eax = (uint32_t) of->vnode->ops->chmod(of->vnode, (uint32_t) regs->ecx);
+                break;
             }
             regs->eax = 0;
             break;
@@ -5116,28 +5142,48 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (me->agent_id > 0) {
                 int aerr = agent_check_access(me, CAP_FS_READ, old_full, "link_old");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                /* Writing through the new name changes the old file, so that needs the right to write it */
+                aerr = agent_check_access(me, CAP_FS_WRITE, old_full, "link_old");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
                 aerr = agent_check_access(me, CAP_FS_WRITE, new_full, "link_new");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
-            /* Support hard links on tmpfs; FAT16 does not support hard links (-EPERM) */
+            /* tmpfs and file systems with a link op; FAT16 does not support hard links (-EPERM) */
             vnode_t* old_vn = 0;
+            char old_canon[PATH_MAX], new_pcanon[PATH_MAX];
+            old_canon[0] = '\0'; new_pcanon[0] = '\0';
             int follow_old = (regs->eax == 265 && (regs->edi & AT_SYMLINK_FOLLOW)) ? 1 : 0;
-            int lret = vfs_resolve_path_ex(oldpath, old_base, &old_vn, follow_old, 0, 0);
+            int lret = vfs_resolve_path_ex(oldpath, old_base, &old_vn, follow_old, old_canon, sizeof(old_canon));
             if (lret != 0 || !old_vn) {
                 regs->eax = (uint64_t) (lret ? lret : -ENOENT);
                 break;
             }
             vnode_t* new_dir = 0;
             char new_name[NAME_MAX + 1];
-            lret = vfs_resolve_parent_ex(newpath, new_base, &new_dir, new_name, sizeof(new_name), 0, 0);
+            lret = vfs_resolve_parent_ex(newpath, new_base, &new_dir, new_name, sizeof(new_name), new_pcanon, sizeof(new_pcanon));
             if (lret != 0 || !new_dir) {
                 vnode_unref(old_vn);
                 regs->eax = (uint64_t) (lret ? lret : -ENOENT);
                 break;
             }
+            if (me->agent_id > 0) { /* again for where symbolic links led */
+                char tc[PATH_MAX];
+                vfs_path_canonical(new_name, new_pcanon[0] ? new_pcanon : new_base, tc, sizeof(tc));
+                int aerr = agent_check_access(me, CAP_FS_READ, old_canon[0] ? old_canon : old_full, "link_old");
+                if (aerr >= 0) aerr = agent_check_access(me, CAP_FS_WRITE, old_canon[0] ? old_canon : old_full, "link_old");
+                if (aerr >= 0) aerr = agent_check_access(me, CAP_FS_WRITE, tc, "link_new");
+                if (aerr < 0) {
+                    vnode_unref(old_vn);
+                    vnode_unref(new_dir);
+                    regs->eax = (uint32_t) aerr;
+                    break;
+                }
+            }
             if (tmpfs_is_tmpfs_vnode(old_vn) && tmpfs_is_tmpfs_vnode(new_dir)) {
                 lret = tmpfs_link_vnode(old_vn, new_dir, new_name);
+            } else if (new_dir->ops && new_dir->ops->link) {
+                lret = new_dir->ops->link(new_dir, new_name, old_vn);
             } else {
                 lret = -EPERM;
             }
