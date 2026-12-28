@@ -179,6 +179,7 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
         uint32_t at = (uint32_t)(off % BLOCK_PAGE), n = BLOCK_PAGE - at;
         if (n > len) n = len;
         uint8_t* data;
+        if (dev == &s_boot && dev->cache) drop_page(dev, page); /* the root file system writes past this cache */
         rc = get_page(dev, page, !wbuf || n < BLOCK_PAGE, &data);
         if (rc != 0) break;
         if (rbuf) {
