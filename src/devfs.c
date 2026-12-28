@@ -13,6 +13,7 @@
 #include "keyboard.h"
 #include "random.h"
 #include "block.h"
+#include "drivers/ac97.h"
 #include <string.h>
 
 /* Flat device count (console, tty, null, zero, serial0, fb0, input_dir, mice, mouse0, kbd0, serial1, urandom, random) */
@@ -789,6 +790,33 @@ static const struct fs_ops random_dev_ops = {
     .stat = dev_chr_stat
 };
 
+/* /dev/dsp: exists only with a sound card */
+static int dsp_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn; (void) offset; (void) buf; (void) count;
+    return -EINVAL; /* no recording */
+}
+
+static int dsp_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+    (void) vn; (void) offset;
+    return ac97_write(buf, count, (vfs_get_current_flags() & (O_NONBLOCK | O_NONBLOCK_LINUX)) != 0);
+}
+
+static short dsp_poll(vnode_t* vn, short events, void** chan_out) {
+    (void) vn;
+    return ac97_poll(events, chan_out);
+}
+
+static int dsp_ioctl(vnode_t* vn, unsigned long req, void* argp) {
+    (void) vn;
+    return ac97_ioctl(req, argp);
+}
+
+static const struct fs_ops dsp_ops = {
+    .read = dsp_read, .write = dsp_write, .poll = dsp_poll, .ioctl = dsp_ioctl, .stat = dev_chr_stat
+};
+
+static vnode_t dsp_node = { .type = VNODE_CONSOLE, .ops = &dsp_ops, .refcount = 1000, .parent = &dev_root_node };
+
 /* /dev/<disk>: raw access to a block device */
 static int blockdev_io(vnode_t* vn, uint32_t offset, uint8_t* rbuf, const uint8_t* wbuf, uint32_t count) {
     block_device_t* d = vn->fs_data;
@@ -890,6 +918,11 @@ static int devfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
             return 0;
         }
     }
+    if (streq(name, "dsp") && ac97_present()) {
+        *out = &dsp_node;
+        vnode_ref(&dsp_node);
+        return 0;
+    }
     block_device_t* disk = block_find(name);
     if (disk) {
         vnode_t* vn = vnode_alloc(VNODE_FILE, &blockdev_ops, disk);
@@ -935,7 +968,15 @@ static int devfs_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
         return 1;
     }
 
-    block_device_t* disk = block_at(dev_idx - (int) NUM_ROOT_DEV_ENTRIES);
+    int next = dev_idx - (int) NUM_ROOT_DEV_ENTRIES;
+    if (ac97_present() && next-- == 0) {
+        entry->d_ino = 50;
+        entry->d_type = 1;
+        entry->d_size = 0;
+        strcpy(entry->d_name, "dsp");
+        return 1;
+    }
+    block_device_t* disk = block_at(next);
     if (disk) {
         entry->d_ino = 100 + (uint32_t) dev_idx;
         entry->d_type = 1;
