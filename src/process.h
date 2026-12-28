@@ -219,6 +219,8 @@ process_t* process_find_by_tid(int tid);
 thread_group_t* thread_group_alloc(void);
 void thread_group_free(thread_group_t* tg);
 void kernel_idle_task(void);
+/* Run fn, which must not return, as a kernel thread once the scheduler starts. For drivers, during init. */
+int kthread_at_boot(const char* name, void (*fn)(void));
 process_t* process_spawn_by_name(const char* name, int parent_pid);
 process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64_t image_size, int parent_pid, vnode_t* vn);
 void process_destroy(process_t* p);

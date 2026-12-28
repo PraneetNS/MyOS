@@ -132,6 +132,46 @@ static void init_fds(process_t* p) {
     p->cwd[1] = '\0';
 }
 
+#define MAX_KTHREADS 4
+static struct { const char* name; void (*fn)(void); } s_kthreads[MAX_KTHREADS];
+static int s_kthread_count;
+
+int kthread_at_boot(const char* name, void (*fn)(void)) {
+    if (s_kthread_count == MAX_KTHREADS) return -1;
+    s_kthreads[s_kthread_count].name = name;
+    s_kthreads[s_kthread_count++].fn = fn;
+    return 0;
+}
+
+/* Kernel threads share the address space and thread group of process 0. Their pid is 0 too, so
+   that kill, ps, wait and shutdown pass over them; a negative tid tells them apart for kmutexes. */
+static void start_kthreads(void) {
+    for (int i = 0; i < s_kthread_count; i++) {
+        int slot = MAX_PROCESSES - 1 - i;
+        process_t* p = &table[slot];
+        thread_group_t* tg = &thread_group_table[0];
+        if (kstack_alloc(slot, 0, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
+            serial_printf("[process] no stack for kernel thread %s\n", s_kthreads[i].name);
+            continue;
+        }
+        p->kstack_slot = slot;
+        p->group = tg;
+        p->as = tg->as;
+        p->fds = tg->fds;
+        p->fd_flags = tg->fd_flags;
+        p->cwd = tg->cwd;
+        p->sig_actions = tg->sig_actions;
+        p->is_kernel_task = 1;
+        p->pid = 0;
+        p->tid = -2 - i;
+        p->ppid = p->pgid = p->sid = -1;
+        p->waiting_for_pid = -999;
+        strncpy(p->name, s_kthreads[i].name, sizeof(p->name) - 1);
+        fabricate_initial_frame(p, s_kthreads[i].fn);
+        p->state = PROC_READY;
+    }
+}
+
 void process_init_table(int use_kshell) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         table[i].state = PROC_UNUSED;
@@ -198,6 +238,7 @@ void process_init_table(int use_kshell) {
         int i = 0; for (; n[i] && i < 31; i++) shell->name[i] = n[i]; shell->name[i] = '\0';
         fabricate_initial_frame(shell, kernel_idle_task);
     }
+    start_kthreads();
 }
 
 process_t* process_spawn_by_name(const char* name, int parent_pid) {
