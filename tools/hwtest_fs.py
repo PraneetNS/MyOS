@@ -14,9 +14,11 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -306,6 +308,448 @@ def test_squashfs(tool, work, src):
         fuzz(tool, "squashfs", img, 1, 4000)
 
 
+# ---- exfat ---------------------------------------------------------------------
+
+# There may be no mkfs.exfat or fsck.exfat here, so this is our own, after the specification
+# of Microsoft. GRUB has an independent reader, which test_exfat asks for a second opinion.
+
+UPCASE = [ord(chr(c).upper()) if len(chr(c).upper()) == 1 and ord(chr(c).upper()) < 0x10000 and not 0xD800 <= c < 0xE000 else c
+          for c in range(0x10000)]
+
+
+def ror(v, bits):
+    return (v >> 1) | ((v & 1) << (bits - 1))
+
+
+def ex_checksum(data, bits, skip=()):
+    s = 0
+    for i, b in enumerate(data):
+        if i not in skip:
+            s = (ror(s, bits) + b) & ((1 << bits) - 1)
+    return s
+
+
+def units(name):
+    raw = name.encode("utf-16-le")
+    return [raw[i] | raw[i + 1] << 8 for i in range(0, len(raw), 2)]
+
+
+def ex_hash(name):
+    return ex_checksum(b"".join(UPCASE[u].to_bytes(2, "little") for u in units(name)), 16)
+
+
+def exfat_image(tree, size, cluster=4096, sector=512, scatter=False):
+    """tree: {name: bytes | (bytes, valid length) | dict}. scatter: no file has two clusters in a row."""
+    P = struct.pack_into
+    total = size // sector
+    fat_at = 128
+    count = (total - fat_at) * sector // (cluster + 4)
+    fat_len = ((count + 2) * 4 + sector - 1) // sector
+    heap = -(-(fat_at + fat_len) * sector // cluster) * cluster // sector
+    count = (total - heap) * sector // cluster
+    img = bytearray(size)
+    fat = [0] * (count + 2)
+    fat[0], fat[1] = 0xFFFFFFF8, 0xFFFFFFFF
+    used = bytearray((count + 7) // 8)
+    state = {"next": 2}
+
+    def place(data, chain):
+        """Store data; returns first cluster and whether it has a FAT chain"""
+        n = -(-len(data) // cluster)
+        if n == 0:
+            return 0, True
+        got = []
+        for _ in range(n):
+            got.append(state["next"])
+            state["next"] += 2 if chain and scatter else 1
+        for i, c in enumerate(got):
+            used[(c - 2) // 8] |= 1 << (c - 2) % 8
+            at = heap * sector + (c - 2) * cluster
+            img[at:at + cluster] = data[i * cluster:(i + 1) * cluster].ljust(cluster, b"\0")
+            if chain:
+                fat[c] = got[i + 1] if i + 1 < n else 0xFFFFFFFF
+        return got[0], chain
+
+    def entry_set(name, attr, first, chain, valid, length):
+        u = units(name)
+        names = b""
+        for i in range(0, len(u), 15):
+            part = b"".join(x.to_bytes(2, "little") for x in u[i:i + 15])
+            names += b"\xC1\0" + part.ljust(30, b"\0")
+        stamp = (2020 - 1980) << 25 | 9 << 21 | 13 << 16 | 12 << 11 | 26 << 5 | 40 // 2
+        e = bytearray(64)
+        P("<BBHHHIIIBBBBB", e, 0, 0x85, 1 + len(names) // 32, 0, attr, 0, stamp, stamp, stamp, 0, 0, 0x80, 0x80, 0x80)
+        P("<BBBBHHQIIQ", e, 32, 0xC0, 1 | (0 if chain or not first else 2), 0, len(u), ex_hash(name), 0, valid, 0, first, length)
+        e += names
+        P("<H", e, 2, ex_checksum(e, 16, (2, 3)))
+        return bytes(e)
+
+    def directory(items, head=b"", root=False):
+        out = bytearray(head)
+        for i, (n, v) in enumerate(items.items()):
+            if i % 5 == 1: # a deleted file in between
+                gone = bytearray(entry_set("deleted file", 0x20, 0, True, 0, 0))
+                for k in range(0, len(gone), 32):
+                    gone[k] &= 0x7F
+                out += gone
+            if isinstance(v, dict):
+                first, length = directory(v)
+                out += entry_set(n, 0x10, first, True, length, length)
+            else:
+                data, valid = v if isinstance(v, tuple) else (v, len(v))
+                raw = data[:valid] + b"\xAA" * (len(data) - valid)     # what is behind the valid part must not show
+                first, chain = place(raw, scatter or i % 3 == 0)
+                out += entry_set(n, 0x20, first, chain, valid, len(data))
+        n = max(1, -(-len(out) // cluster))
+        first, _ = place(bytes(out).ljust(n * cluster, b"\0"), True)
+        return first, n * cluster
+
+    bitmap_first = state["next"]
+    state["next"] += -(-len(used) // cluster)
+    for c in range(bitmap_first, state["next"]):
+        used[(c - 2) // 8] |= 1 << (c - 2) % 8
+        fat[c] = c + 1 if c + 1 < state["next"] else 0xFFFFFFFF
+    table, c = bytearray(), 0
+    while c < 0x10000:
+        run = c
+        while run < 0x10000 and UPCASE[run] == run:
+            run += 1
+        if run - c > 2:
+            n = min(run - c, 0xFFFE)
+            table += struct.pack("<HH", 0xFFFF, n)
+            c += n
+        else:
+            table += struct.pack("<H", UPCASE[c])
+            c += 1
+    up_first, _ = place(bytes(table), True)
+    head = bytearray(96)
+    head[0:4] = b"\x83\x04T\0"
+    head[4:10] = "EST".encode("utf-16-le")
+    P("<BB18xIQ", head, 32, 0x81, 0, bitmap_first, len(used))
+    P("<B3xI12xIQ", head, 64, 0x82, ex_checksum(table, 32), up_first, len(table))
+    root, _ = directory(tree, bytes(head))
+    at = heap * sector + (bitmap_first - 2) * cluster
+    img[at:at + len(used)] = used
+    P(f"<{len(fat)}I", img, fat_at * sector, *fat)
+    boot = bytearray(sector * 11)
+    boot[0:11] = b"\xEB\x76\x90EXFAT   "
+    P("<QQIIIIIIHHBBBBB", boot, 64, 0, total, fat_at, fat_len, heap, count, root, 0x1234, 0x100, 0,
+      sector.bit_length() - 1, (cluster // sector).bit_length() - 1, 1, 0x80, 0xFF)
+    boot[510:512] = b"\x55\xAA"
+    for i in range(1, 9):
+        P("<I", boot, sector * (i + 1) - 4, 0xAA550000)
+    boot += ex_checksum(boot, 32, (106, 107, 112)).to_bytes(4, "little") * (sector // 4)
+    img[0:len(boot)] = img[len(boot):2 * len(boot)] = boot
+    return bytes(img)
+
+
+def exfat_check(path):
+    """Check everything in an image, and return its tree in the format of `fshost dump` without meta data"""
+    with open(path, "rb") as f:
+        img = f.read()
+    U = struct.unpack_from
+    _, total, fat_at, fat_len, heap, count, root, _, rev, flags, ss, cs, fats = U("<QQIIIIIIHHBBB", img, 64)
+    sector, cluster = 1 << ss, 1 << ss + cs
+    want = U("<I", img, 11 * sector)[0]
+
+    def need(ok, what):
+        if not ok:
+            raise AssertionError(f"{path}: {what}")
+
+    need(img[3:11] == b"EXFAT   " and ex_checksum(img[:11 * sector], 32, (106, 107, 112)) == want, "boot sector checksum")
+    need(flags & 2 == 0, "the volume is marked dirty")
+    fat = U(f"<{count + 2}I", img, fat_at * sector)
+    owner = {}
+    out = []
+
+    def clusters(first, length, chained, who):
+        n = -(-length // cluster)
+        got, c = [], first
+        if length == 0:
+            need(first == 0, f"{who}: a cluster, but no size")
+            return got
+        while True:
+            need(2 <= c < count + 2, f"{who}: cluster {c}")
+            need(c not in owner, f"{who}: cluster {c} belongs to {owner.get(c)}")
+            owner[c] = who
+            got.append(c)
+            if length >= 0 and len(got) == n:
+                need(not chained or fat[c] == 0xFFFFFFFF, f"{who}: the chain goes on after {n} clusters")
+                return got
+            if length < 0 and fat[c] == 0xFFFFFFFF:
+                return got
+            c = fat[c] if chained else c + 1
+
+    def content(cl):
+        return b"".join(img[heap * sector + (c - 2) * cluster:heap * sector + (c - 1) * cluster] for c in cl)
+
+    def walk(data, top):
+        names, i, ended = set(), 0, False
+        while i < len(data):
+            e = data[i:i + 32]
+            kind = e[0]
+            need(not ended or kind == 0, f"{top}: an entry after the end")
+            i += 32
+            if kind == 0:
+                ended = True
+            elif kind == 0x81:
+                first, length = U("<IQ", e, 20)
+                walk.bitmap = content(clusters(first, length, True, "bitmap"))[:length]
+            elif kind == 0x82:
+                first, length = U("<IQ", e, 20)
+                need(ex_checksum(content(clusters(first, length, True, "upcase"))[:length], 32) == U("<I", e, 4)[0], "upcase")
+            elif kind == 0x85:
+                n = e[1]
+                s = data[i - 32:i + n * 32]
+                need(len(s) == (n + 1) * 32 and ex_checksum(s, 16, (2, 3)) == U("<H", s, 2)[0], f"{top}: checksum of a set")
+                need(s[32] == 0xC0 and all(s[k] == 0xC1 for k in range(64, len(s), 32)), f"{top}: entry types")
+                fl, _, ln, h, _, valid, _, first, length = U("<BBBHHQIIQ", s, 33)
+                raw = b"".join(s[k + 2:k + 32] for k in range(64, len(s), 32))
+                name = raw[:ln * 2].decode("utf-16-le")
+                full = f"{top}/{name}"
+                need(n == 1 + -(-ln // 15) and not any(raw[ln * 2:]), f"{full}: name entries")
+                need(ex_hash(name) == h, f"{full}: name hash")
+                key = tuple(UPCASE[u] for u in units(name))
+                need(key not in names, f"{full}: twice")
+                names.add(key)
+                need(fl & 1 and (first or fl == 1) and valid <= length, f"{full}: stream entry")
+                cl = clusters(first, length, not fl & 2, full)
+                if e[4] & 0x10:
+                    need(length % cluster == 0 and valid == length, f"{full}: size of a directory")
+                    out.append(f"d {full}")
+                    walk(content(cl), full)
+                else:
+                    body = content(cl)[:valid] + bytes(length - valid)
+                    out.append(f"f {length} {hashlib.sha256(body).hexdigest()} {full}")
+                i += n * 32
+            else:
+                need(kind < 0x80 or kind == 0x83, f"{top}: entry {kind:#x}")
+
+    walk(content(clusters(root, -1, True, "root")), "")
+    used = {c + 2 for c in range(count) if walk.bitmap[c // 8] >> c % 8 & 1}
+    need(used == set(owner), f"bitmap: {len(used - set(owner))} clusters lost, {len(set(owner) - used)} not marked")
+    return out
+
+
+def test_exfat(tool, work):
+    rnd = random.Random(7)
+    big = rnd.randbytes(300_000)
+    tree = {"hello.txt": b"hello from the image\n", "empty": b"", "big.bin": big, "Mixed Case.TXT": b"case\n",
+            "half.bin": (big[:50_000] + bytes(50_000), 50_000), "exact.bin": big[:8192], "none.bin": (bytes(10_000), 0),
+            "\u00fcml\u00e4ut-\u65e5\u672c-\U0001F600.txt": b"unicode\n", "n" * 200: b"long\n", "sub": {"deep": {"er": {"x": b"x" * 5000}}, "e": {}},
+            "many": {f"file number {i}.dat": b"%d" % i for i in range(300)}}
+    want = flat({k: v[0] if isinstance(v, tuple) else v for k, v in tree.items()})
+    for name, options in (("plain", {}), ("scatter", {"scatter": True}), ("big", {"cluster": 32768}), ("4k", {"sector": 4096, "cluster": 16384}),
+                          ("tiny", {"cluster": 1024, "scatter": True})):
+        path = f"{work}/{name}.exfat"
+        with open(path, "wb") as f:
+            f.write(exfat_image(tree, max(14 << 20, 1500 * options.get("cluster", 0)), **options))
+        compare(f"exfat {name}, own checker", exfat_check(path), want)
+        got = dump(tool, "exfat", path)
+        compare(f"exfat {name}", strip_meta(got), want)
+        if not any(f" {MTIME} " in l and l.endswith("/hello.txt") for l in got):
+            raise AssertionError("exfat: wrong time")
+        if shutil.which("grub-fstest"):
+            for file in ("big.bin", "sub/deep/er/x", "many/file number 299.dat"):
+                node = tree
+                for part in file.split("/"):
+                    node = node[part]
+                r = subprocess.run(["grub-fstest", path, "cat", "/" + file], stdout=subprocess.PIPE)
+                if r.stdout != node:
+                    raise AssertionError(f"GRUB reads something else from {path}: {file}")
+        out = sh(tool, "write", "exfat", path, 1, 1500)
+        lines = exfat_check(path)
+        compare(f"exfat {name} after writing", strip_meta(dump(tool, "exfat", path)), lines)
+        print(f"  {out.strip()}, {len(lines)} files in the end")
+    path = f"{work}/tight.exfat"
+    for seed in range(4): # nearly full: everything may fail, but the volume must stay right
+        with open(path, "wb") as f:
+            f.write(exfat_image({"a": big, "b": {"c": big}}, 900_000 // 4096 * 4096, cluster=512 << seed))
+        out = sh(tool, "write", "exfat", path, seed, 1500, "tight")
+        lines = exfat_check(path)
+        print(f"  {out.strip()}, tight, {len(lines)} files in the end")
+    del tree["big.bin"], tree["many"]
+    path = f"{work}/fuzz.exfat"
+    with open(path, "wb") as f:
+        f.write(exfat_image(tree, 400 << 10, cluster=512, scatter=True))
+    fuzz(tool, "exfat", path, 1, 4000)
+
+
+# ---- minix and cramfs ----------------------------------------------------------
+
+
+def minix_image(tree, version, name_len=30, block=1024):
+    """tree: {name: bytes | ("link", target) | dict}. Runs of zero blocks become holes."""
+    B = block if version == 3 else 1024
+    P = struct.pack_into
+    width = 2 if version == 1 else 4
+    isize = 32 if version == 1 else 64
+    entry = 64 if version == 3 else name_len + 2
+    nodes = []          # (mode, size, zone numbers)
+
+    def count(items):
+        return sum(1 + (count(v) if isinstance(v, dict) else 0) for v in items.values())
+
+    inodes = count(tree) + 9
+    zones = 24000
+    imap, zmap = inodes // (B * 8) + 1, zones // (B * 8) + 1
+    first = 2 + imap + zmap + -(-inodes * isize // B)
+    data = bytearray()
+
+    def zone(chunk):
+        data.extend(chunk.ljust(B, b"\0"))
+        return first + len(data) // B - 1
+
+    def store(content):
+        blocks = [content[i:i + B] for i in range(0, len(content), B)]
+        num = [zone(b) if any(b) else 0 for b in blocks]
+        per = B // width
+        pack = lambda z: b"".join(x.to_bytes(width, "little") for x in z)
+        out = (num[:7] + [0] * 10)[:7]
+        rest = num[7:]
+        for depth in range(1, 3 if version == 1 else 4):
+            span = per ** depth
+            part, rest = rest[:span], rest[span:]
+            for _ in range(depth):
+                part = [zone(pack(part[i:i + per])) if any(part[i:i + per]) else 0 for i in range(0, len(part), per)]
+            out.append(part[0] if part else 0)
+        assert not rest, "too large"
+        return out
+
+    def add(v, parent):
+        me = len(nodes) + 1
+        nodes.append(None)
+        if isinstance(v, dict):
+            num = {n: 0 for n in v}
+            for n, c in v.items():
+                num[n] = add(c, me)
+            rows = [(me, "."), (parent or me, "..")] + [(i, n) for n, i in num.items()]
+            rows.insert(3, (0, "deleted"))
+            content = b"".join(i.to_bytes(4 if version == 3 else 2, "little") + n.encode().ljust(entry - (4 if version == 3 else 2), b"\0")
+                               for i, n in rows)
+            mode = 0o40755
+        else:
+            content, mode = (v[1].encode(), 0o120777) if isinstance(v, tuple) else (v, 0o100640)
+        nodes[me - 1] = (mode, len(content), store(content))
+        return me
+
+    add(tree, 0)
+    img = bytearray(B * zones)
+    if version == 3:
+        P("<IHHHHHHIIHHHB", img, 1024, inodes, 0, imap, zmap, first, 0, 0, 0x7FFFFFFF, zones, 0x4D5A, 0, B, 0)
+    else:
+        magic = {(1, 14): 0x137F, (1, 30): 0x138F, (2, 14): 0x2468, (2, 30): 0x2478}[version, name_len]
+        P("<HHHHHHIHHI", img, 1024, inodes, zones if version == 1 else 0, imap, zmap, first, 0, 0x10081C00, magic, 1, zones)
+    for i, (mode, size, z) in enumerate(nodes):
+        at = (2 + imap + zmap) * B + i * isize
+        if version == 1:
+            P("<HHIIBB9H", img, at, mode, 0, size, MTIME, 0, 1, *z[:9])
+        else:
+            P("<HHHHIIII10I", img, at, mode, 1, 0, 0, size, MTIME, MTIME, MTIME, *z)
+    used = first + len(data) // B
+    assert used <= zones
+    img[first * B:used * B] = data
+    for i in range(len(nodes) + 1):
+        img[2 * B + i // 8] |= 1 << i % 8
+    for i in range(used - first + 1):
+        img[(2 + imap) * B + i // 8] |= 1 << i % 8
+    return bytes(img)
+
+
+def cramfs_image(tree, shift=0):
+    img = bytearray(76)
+
+    def inode(v, name=b""):
+        mode, size, at = v
+        n = (len(name) + 3) // 4
+        return struct.pack("<HHII", mode, 0, size, n | at // 4 << 6) + name.ljust(n * 4, b"\0")
+
+    def add(v):
+        if isinstance(v, dict):
+            sub = {n.encode(): add(c) for n, c in v.items()}
+            raw = b"".join(inode(sub[n], n) for n in sorted(sub))
+            at = len(img)
+            img.extend(raw)
+            return 0o40755, len(raw), at if raw else 0
+        content, mode = (v[1].encode(), 0o120777) if isinstance(v, tuple) else (v, 0o100640)
+        if not content:
+            return mode, 0, 0
+        at = len(img)
+        blocks = [content[i:i + 4096] for i in range(0, len(content), 4096)]
+        img.extend(bytes(4 * len(blocks)))
+        for i, b in enumerate(blocks):
+            if any(b):
+                img.extend(zlib.compress(b, 9))
+            struct.pack_into("<I", img, at + 4 * i, len(img))
+        img.extend(bytes(-len(img) % 4))
+        return mode, len(content), at
+
+    root = add(tree)
+    img.extend(bytes(-len(img) % 4096))
+    struct.pack_into("<IIII", img, 0, 0x28CD3D45, len(img), 0x103, 0)
+    img[16:32] = b"Compressed ROMFS"
+    struct.pack_into("<IIII", img, 32, 0, 0, 0, 0)
+    img[48:64] = b"Compressed".ljust(16, b"\0")
+    img[64:76] = inode(root)
+    struct.pack_into("<I", img, 32, zlib.crc32(img))
+    return bytes(shift) + bytes(img)
+
+
+def with_links(tree, top=""):
+    """Like flat, but with symbolic links"""
+    out = []
+    for n, v in tree.items():
+        if isinstance(v, tuple):
+            out.append(f"l {top}/{n} -> {v[1]}")
+        elif isinstance(v, dict):
+            out += [f"d {top}/{n}"] + with_links(v, f"{top}/{n}")
+        else:
+            out += flat({n: v}, top)
+    return out
+
+
+def test_minix_cramfs(tool, work):
+    rnd = random.Random(11)
+    noise = rnd.randbytes(700_000)
+    tree = {"hello.txt": b"hello from the image\n", "empty": b"", "one": b"1" * 7168, "two": noise[:7169], "hole": bytes(300_000) + b"end",
+            "big.bin": noise, "link": ("link", "sub/deep/x"), "sub": {"deep": {"x": b"x" * 5000}, "none": {}},
+            "many": {f"f{i}": b"%d" % i for i in range(200)}}
+    want = with_links(tree)
+    huge = dict(tree, huge=bytes(67_500_000) + noise)   # needs the triple indirect zone
+    small = {k: v for k, v in tree.items() if k not in ("big.bin", "many")}
+    for name, t, options in (("v1-14", tree, (1, 14)), ("v1-30", tree, (1, 30)), ("v2-14", tree, (2, 14)), ("v2-30", huge, (2, 30)),
+                             ("v3", tree, (3,)), ("v3-4k", tree, (3, 0, 4096))):
+        path = f"{work}/{name}.minix"
+        with open(path, "wb") as f:
+            f.write(minix_image(t, *options))
+        compare(f"minix {name}", strip_meta(dump(tool, "minix", path)), with_links(t))
+        if shutil.which("grub-fstest"):
+            for file, data in (("/big.bin", noise), ("/sub/deep/x", b"x" * 5000)):
+                r = subprocess.run(["grub-fstest", path, "cat", file], stdout=subprocess.PIPE)
+                if r.stdout != data:
+                    raise AssertionError(f"GRUB reads something else from {path}: {file}")
+        os.unlink(path)
+    for name, options in (("v1", (1, 30)), ("v3", (3,))):
+        path = f"{work}/fuzz-{name}.minix"
+        with open(path, "wb") as f:
+            f.write(minix_image(small, *options)[:512 << 10])
+        img = bytearray(open(path, "rb").read())
+        struct.pack_into("<I" if name == "v3" else "<H", img, 1024 + (20 if name == "v3" else 2), 512) # as many zones as are left
+        with open(path, "wb") as f:
+            f.write(img)
+        compare(f"minix {name} small", strip_meta(dump(tool, "minix", path)), with_links(small))
+        fuzz(tool, "minix", path, 1, 2000)
+    for shift in (0, 512):
+        path = f"{work}/{shift}.cramfs"
+        with open(path, "wb") as f:
+            f.write(cramfs_image(tree, shift))
+        compare(f"cramfs at {shift}", strip_meta(dump(tool, "cramfs", path)), want)
+    path = f"{work}/fuzz.cramfs"
+    with open(path, "wb") as f:
+        f.write(cramfs_image(small))
+    fuzz(tool, "cramfs", path, 1, 4000)
+
+
 def make_small(top):
     """A few small files, so that most of an image is metadata"""
     if os.path.exists(top):
@@ -326,6 +770,8 @@ def host_part(work):
     make_tree(src, random.Random(1))
     test_iso(tool, work, src)
     test_squashfs(tool, work, src)
+    test_exfat(tool, work)
+    test_minix_cramfs(tool, work)
     test_overlay(tool)
 
 

@@ -605,4 +605,32 @@ void overlay_test(int ops) {
     free_mfs(ofs, orig);
 }
 
-void write_test(filesystem_t* fs, block_device_t* dev, int ops) { (void)fs; (void)dev; (void)ops; }
+/*
+ * Random changes to an image with the driver. It must be large enough; with `tight` it is
+ * not, and then operations may fail, and only the image is checked afterwards.
+ */
+void write_test(filesystem_t* fs, block_device_t* dev, int ops, int tight) {
+    vnode_t *root, *model;
+    void* state;
+    make_noise();
+    mfs_t* mfs = new_mfs(1, &model);
+    s_fold = 1;
+    s_free_case = 1;
+    if (fs->mount(dev, "", 0, &state, &root) != 0) fail("mount", fs->name);
+    if (!tight) copy_tree(root, model);
+    for (int i = 0; i < ops; i++) {
+        step(root, model, tight);
+        if (!tight && rnd(100) == 0) same_tree(root, model);
+        if (rnd(300) == 0) {
+            for (int h = 0; h < HANDLES; h++) close_handle(h);
+            if (fs->unmount(state, root) != 0) fail("unmount", fs->name);
+            if (fs->mount(dev, "", 0, &state, &root) != 0) fail("mount", fs->name);
+            if (!tight) same_tree(root, model);
+        }
+    }
+    if (!tight) same_tree(root, model);
+    for (int h = 0; h < HANDLES; h++) close_handle(h);
+    if (fs->unmount(state, root) != 0) fail("unmount", fs->name);
+    printf("%s: %d operations, %d errors\n", fs->name, s_done, s_errors);
+    free_mfs(mfs, model);
+}

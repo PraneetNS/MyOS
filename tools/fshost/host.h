@@ -16,7 +16,7 @@ void fail(const char* what, const char* detail) __attribute__((noreturn));
 int vnodes_in_use(void);
 long allocations(void);
 void check_idle(const char* where, long allocs);
-void write_test(filesystem_t* fs, block_device_t* dev, int ops);
+void write_test(filesystem_t* fs, block_device_t* dev, int ops, int tight);
 void overlay_test(int ops);
 
 int printf(const char*, ...);

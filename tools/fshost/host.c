@@ -5,7 +5,7 @@
  *
  *   fshost dump TYPE IMAGE [OPTIONS]         one line for each file
  *   fshost fuzz TYPE IMAGE SEED COUNT        mount and walk COUNT damaged copies
- *   fshost write TYPE IMAGE SEED OPS         random writes, checked against a model
+ *   fshost write TYPE IMAGE SEED OPS [tight] random writes, checked against a model
  *   fshost overlay SEED OPS                  random operations on overlayfs, same
  *
  * The kernel headers clash with those of the C library, hence the prototypes here.
@@ -51,7 +51,7 @@ void kfree(void* p) {
 void kprintf(const char* fmt, ...) { (void)fmt; }
 void serial_printf(const char* fmt, ...) { (void)fmt; }
 uint32_t timer_get_ticks(void) { static uint32_t t; return t++ / 64; }
-uint64_t rtc_get_epoch(void) { return 1700000000; }
+uint32_t rtc_get_epoch(void) { return 1700000000; }
 
 static int s_locks;
 void kmutex_init(kmutex_t* m, const char* name) { memset(m, 0, sizeof(*m)); m->name = name; }
@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
     }
     g_rand = (uint32_t)atoi(argv[4]) * 2654435761u | 1;
     dev.read_only = 0;
-    write_test(fs, &dev, atoi(argv[5]));
+    write_test(fs, &dev, atoi(argv[5]), argc > 6);
     check_idle("write", 0);
     void* f = fopen(argv[3], "wb");
     fwrite(s_image, 1, s_size, f);
