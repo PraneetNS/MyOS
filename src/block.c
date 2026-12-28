@@ -24,6 +24,9 @@ struct block_cache {
 static block_device_t* s_devices;
 static kmutex_t s_list_lock;
 static block_device_t s_boot;
+static block_device_t* s_root;      /* see block_use_as_root */
+static uint8_t* s_root_buf;         /* DMA buffer, protected by the lock of the disk */
+static uint32_t s_root_buf_sectors;
 
 static int same(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
@@ -122,6 +125,7 @@ static int get_page(block_device_t* d, uint64_t page, int load, uint8_t** out) {
 }
 
 static void drop_page(block_device_t* d, uint64_t page) {
+    if (!d->cache) return;
     for (int i = 0; i < BLOCK_CACHE_PAGES; i++)
         if (d->cache->slot[i].page == page) {
             d->cache->slot[i].page = ~0ULL;
@@ -137,8 +141,7 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
     /* Partitions share the cache of their disk, so both views agree */
     if (dev->parent) {
         off += dev->start * BLOCK_SECTOR;
-        dev = dev->parent;
-        if (wbuf && dev->read_only) return -EROFS;
+        dev = dev->parent; /* may be read-only for raw access because another partition is the root */
     }
     int rc = 0;
     kmutex_lock(&dev->lock);
@@ -201,6 +204,64 @@ int block_flush_all(void) {
             int r = block_flush(d);
             if (r != 0) rc = r;
         }
+    return rc;
+}
+
+/* ---- root file system ---------------------------------------------------- */
+
+int block_use_as_root(block_device_t* dev) {
+    block_device_t* disk = dev->parent ? dev->parent : dev;
+    if (s_root) return -EBUSY;
+    if (disk->max_sectors == 0) return -EINVAL;
+    uint32_t frames = (disk->max_sectors < 256 ? disk->max_sectors : 256) / 8;
+    /* Large requests need contiguous memory that every controller can reach */
+    uint64_t phys = frames > 1 ? pmm_alloc_contiguous_frames(frames) : 0;
+    if (phys && phys + frames * BLOCK_PAGE > 1ULL << 32) {
+        pmm_free_contiguous_frames(phys, frames);
+        phys = 0;
+    }
+    if (!phys) {
+        frames = 1;
+        phys = pmm_alloc_frame_low();
+        if (!phys) return -ENOMEM;
+    }
+    s_root_buf = P2V(phys);
+    s_root_buf_sectors = frames * 8 < disk->max_sectors ? frames * 8 : disk->max_sectors;
+    block_claim(dev);
+    dev->read_only = 1;
+    disk->read_only = 1;
+    s_root = dev;
+    return 0;
+}
+
+int block_root_io(uint64_t lba, uint32_t count, void* rbuf, const void* wbuf) {
+    block_device_t* dev = s_root;
+    if (!dev) return -ENODEV;
+    if (lba > dev->sectors || count > dev->sectors - lba) return -EINVAL;
+    if (dev->parent) {
+        lba += dev->start;
+        dev = dev->parent;
+    }
+    int rc = 0;
+    kmutex_lock(&dev->lock);
+    kmutex_begin_long_op(&dev->lock);
+    while (count > 0 && rc == 0) {
+        uint32_t n = count < s_root_buf_sectors ? count : s_root_buf_sectors;
+        if (wbuf) {
+            memcpy(s_root_buf, wbuf, n * BLOCK_SECTOR);
+            rc = dev->write(dev, lba, n, s_root_buf);
+            for (uint64_t page = lba / 8; page <= (lba + n - 1) / 8; page++) drop_page(dev, page);
+            wbuf = (const uint8_t*)wbuf + n * BLOCK_SECTOR;
+        } else {
+            rc = dev->read(dev, lba, n, s_root_buf);
+            if (rc == 0) memcpy(rbuf, s_root_buf, n * BLOCK_SECTOR);
+            rbuf = (uint8_t*)rbuf + n * BLOCK_SECTOR;
+        }
+        lba += n;
+        count -= n;
+    }
+    kmutex_end_long_op(&dev->lock);
+    kmutex_unlock(&dev->lock);
     return rc;
 }
 
