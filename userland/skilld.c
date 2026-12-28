@@ -63,6 +63,7 @@ static const char* arg_path(const json_val_t* args, char* err, size_t cap) {
 /* Set in the child of a call that changes files: skilld waits for the announcement on the
  * first and allows the change on the second, once it can be undone. */
 static int s_tell = -1, s_go = -1;
+static int s_bus_fd = -1;
 
 /* Tell skilld what is about to change. fd is the open file, or -1 when there is none yet.
  * False means that it must not happen; skilld already has the reason. */
@@ -574,6 +575,9 @@ static int undo_in_sandbox(const undo_rec_t* r, int data_fd, char* err, size_t c
     pid_t pid = fork();
     if (pid == 0) {
         close(p[1]);
+        close(s_bus_fd);
+        close(s_undo_fd);
+        if (data_fd >= 0) close(data_fd);
         if (agent_attach(box) != 0) _exit(EPERM);
         int rc = 0;
         if (r->op == UNDO_CREATE) rc = unlink(r->path);
@@ -804,8 +808,6 @@ static void run_child(int wfd, int bus_fd, int caller, skill_op_t op, const char
     _exit(0);
 }
 
-static int s_bus_fd = -1;
-
 /* Read what the child sends until the deadline. Returns false when it had to be given up. */
 static bool from_child(int fd, char* buf, size_t* got, size_t cap, size_t want, uint64_t deadline, bool* eof) {
     while (!*eof && *got < want && *got < cap) {
@@ -895,6 +897,7 @@ static int handle(const char* skill, const char* args_json, char* result, size_t
                 if (rec.op == UNDO_WRITE && !probe.exists) rec.op = UNDO_CREATE;
                 slot = undo_begin(&rec, &probe, err, err_cap);
                 refused = slot < 0;
+                deadline = now_ms() + OP_TIMEOUT_MS; /* a slow disk is not the child's fault */
                 undo_io(go[1], refused ? "n" : "y", 1, true);
             }
         }

@@ -211,6 +211,31 @@ static int recv_reply(int fd, uint32_t call_id, struct intent_header* hdr, char*
     }
 }
 
+/* A skill can be called as soon as it is registered, so calls may arrive while the provider
+ * still registers the next one. They are kept here for intent_serve_one(). */
+#define MAX_EARLY 8
+static struct {
+    struct intent_header hdr;
+    char* body;
+} s_early[MAX_EARLY];
+static int s_num_early;
+
+static void keep_early(const struct intent_header* hdr, const char* body) {
+    char* copy = s_num_early < MAX_EARLY ? strdup(body) : NULL;
+    if (!copy) return; /* the caller gets a timeout from the bus */
+    s_early[s_num_early].hdr = *hdr;
+    s_early[s_num_early++].body = copy;
+}
+
+static bool take_early(struct intent_header* hdr, char* body, size_t cap) {
+    if (s_num_early == 0) return false;
+    *hdr = s_early[0].hdr;
+    snprintf(body, cap, "%s", s_early[0].body);
+    free(s_early[0].body);
+    memmove(&s_early[0], &s_early[1], sizeof(s_early[0]) * (size_t)--s_num_early);
+    return true;
+}
+
 int intent_register_skill(int fd, const char* name, const char* description,
                           const char* input_schema_json, const char* output_schema_json,
                           bool sensitive, intent_skill_handler_t handler, void* udata) {
@@ -256,9 +281,11 @@ int intent_register_skill(int fd, const char* name, const char* description,
     }
 
     struct intent_header rh;
-    char resp[1024];
-    if (recv_frame(fd, &rh, resp, sizeof(resp), INTENT_DEFAULT_TIMEOUT) < 0) {
-        return -1;
+    static char resp[INTENT_MAX_MSG_LEN];
+    for (;;) {
+        if (recv_frame(fd, &rh, resp, sizeof(resp), INTENT_DEFAULT_TIMEOUT) < 0) return -1;
+        if (rh.type != INTENT_MSG_CALL_FORWARD) break;
+        keep_early(&rh, resp);
     }
 
     static json_doc_t s_reg_doc;
@@ -333,6 +360,10 @@ int intent_reply(int fd, uint32_t call_id, bool ok, const char* text) {
 
 static uint32_t s_current_call;
 
+int intent_pending(void) {
+    return s_num_early;
+}
+
 uint32_t intent_current_call(void) {
     return s_current_call;
 }
@@ -350,9 +381,11 @@ int intent_serve(int fd) {
 int intent_serve_one(int fd, int timeout_ms) {
     static char body[INTENT_MAX_MSG_LEN];
     struct intent_header hdr;
-    int rc = recv_frame(fd, &hdr, body, sizeof(body), timeout_ms);
-    if (rc == -ETIMEDOUT) return rc;
-    if (rc < 0) return -1;
+    if (!take_early(&hdr, body, sizeof(body))) {
+        int rc = recv_frame(fd, &hdr, body, sizeof(body), timeout_ms);
+        if (rc == -ETIMEDOUT) return rc;
+        if (rc < 0) return -1;
+    }
 
     if (hdr.type == INTENT_MSG_CALL_FORWARD) {
         static json_doc_t doc;

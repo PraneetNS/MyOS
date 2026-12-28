@@ -96,8 +96,8 @@ static bool undo_load(int slot, undo_rec_t* r) {
 }
 
 static bool undo_save(int slot, undo_rec_t* r) {
-    if (lseek(s_undo_fd, (off_t)slot * (off_t)sizeof(*r), SEEK_SET) < 0 || !undo_io(s_undo_fd, r, sizeof(*r), true) ||
-        fsync(s_undo_fd) != 0) return false;
+    if (lseek(s_undo_fd, (off_t)slot * (off_t)sizeof(*r), SEEK_SET) < 0 || !undo_io(s_undo_fd, r, sizeof(*r), true))
+        return false;
     s_undo[slot] = (undo_key_t){ r->state, r->seq, r->stored, r->boot, r->when, r->agent, r->team };
     return true;
 }
@@ -294,7 +294,6 @@ static int undo_begin(undo_rec_t* r, const undo_probe_t* probe, char* err, size_
             sha256_add(&c, buf, n);
             left -= (uint32_t)n;
         }
-        if (ok && content) ok = fsync(out) == 0;
         if (in >= 0) close(in);
         if (out >= 0) close(out);
         if (!ok) {
@@ -305,7 +304,8 @@ static int undo_begin(undo_rec_t* r, const undo_probe_t* probe, char* err, size_
         r->before.size = probe->size;
         sha256_end(&c, r->before.hash);
     }
-    if (!undo_save(slot, r)) {
+    /* On the disk before the change is. One flush per change: it writes out all files at once. */
+    if (!undo_save(slot, r) || fsync(s_undo_fd) != 0) {
         undo_drop(slot);
         snprintf(err, cap, "Refused: the undo record could not be written");
         return -1;

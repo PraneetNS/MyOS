@@ -226,6 +226,17 @@ def test_assistant(work, disk):
         d.settle(3)
         d.shot("a-answer")
 
+        # Take the note back with the button, then have it written again
+        d.act("assistant", "Undo changes")
+        d.until("undone", lambda: "line two" not in d.run("cat /home/out/note.txt"))
+        d.settle(0.5)
+        d.shot("a2-undone")
+        check('"Undo changes"' not in d.tree("assistant"), "the undo button is still there")
+        d.act("assistant", "Message", "set_text", "save a note")
+        d.act("assistant", "Send")
+        d.until("note saved again", lambda: "line two" in d.run("cat /home/out/note.txt"))
+        d.settle(3)
+
         # A delete needs the trusted dialog: first refuse, then allow with the mouse
         d.act("assistant", "Message", "set_text", "delete it")
         d.act("assistant", "Send")

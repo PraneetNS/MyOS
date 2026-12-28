@@ -29,6 +29,8 @@ int intent_serve(int fd);
 /* For providers with their own event loop: handle one message, waiting up to timeout_ms for it.
  * Returns 0, -ETIMEDOUT when nothing came, or -1 when the bus is gone. */
 int intent_serve_one(int fd, int timeout_ms);
+/* Calls that came in during registration. Serve these before polling the descriptor. */
+int intent_pending(void);
 
 /* A handler that cannot answer yet keeps intent_current_call(), returns INTENT_DEFERRED and
  * answers later with intent_reply(). text is the JSON result, or the error message. */
