@@ -9,6 +9,8 @@
 #define MAX_PATH_RULES 8
 #define MAX_PATH_PREFIX_LEN 64
 #define AGENT_NAME_MAX 32
+#define AGENT_MAX_DEPTH 3   /* an agent, its helpers, and their helpers */
+#define AGENT_MAX_HELPERS 4 /* running helpers per agent */
 
 /* Capability bitmask flags */
 #define CAP_FS_READ         (1 << 0)

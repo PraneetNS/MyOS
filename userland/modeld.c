@@ -1,3 +1,11 @@
+/*
+ * modeld - gives agents access to language models over the Intent Bus.
+ *
+ * Requests wait in one queue. Several may be outstanding at the host bridge, which answers
+ * them by id in any order. Local models run in a child process, one request at a time, so
+ * that a slow one never keeps the others or model.status waiting. See docs/agentic.md for
+ * the order in which waiting requests are served.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,12 +26,24 @@
 #include <intent.h>
 #include <json.h>
 #include <llm.h>
+#include "include/team.h"
 
 #define SERIAL_PORT_PATH "/dev/serial1"
 #define MAX_SERIAL_FRAME 65536
 #define BRIDGE_TIMEOUT_MS 55000   /* below intentd's 60 s ceiling */
 #define BRIDGE_PROBE_MS 1000
 #define BRIDGE_PROBE_TTL_MS 5000
+#define BRIDGE_SILENCE_MS 8000    /* ask an unusually quiet bridge whether it is still there */
+#define BRIDGE_PONG_MS 5000
+#define LOCAL_TIMEOUT_MS 130000
+
+#define MAX_JOBS 24
+#define MAX_JOBS_AGENT 4
+#define MAX_JOBS_TEAM 8
+#define MAX_SENT 4          /* outstanding at the bridge */
+#define MAX_SENT_OTHERS 3   /* of these, not interactive: a person never waits for a free place */
+#define MAX_SENT_TEAM 2
+#define AGED_MS 20000       /* after this wait a request is as urgent as an interactive one */
 
 /* CRC32 lookup table */
 static uint32_t s_crc32_table[256];
@@ -408,61 +428,6 @@ static size_t take_frame(char* out_buf, size_t cap) {
     return 0;
 }
 
-/* Wait for the reply to req_id. Handles push-key frames and drops replies to requests
- * that already timed out, so one caller never receives another caller's answer. */
-static int recv_bridge_reply(int fd, uint32_t req_id, char* out_buf, size_t cap, int timeout_ms) {
-    if (fd < 0 || !out_buf || cap == 0) return -1;
-    static json_doc_t fdoc;
-    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
-
-    for (;;) {
-        size_t flen;
-        while ((flen = take_frame(out_buf, cap)) > 0) {
-            if (json_parse(&fdoc, out_buf, flen) != JSON_ERR_OK || !fdoc.root) continue;
-            const char* ptype = json_obj_get_str(fdoc.root, "type");
-            if (ptype && strcmp(ptype, "push-key") == 0) {
-                const char* pkey = json_obj_get_str(fdoc.root, "key");
-                if (pkey) {
-                    snprintf(s_direct_api_key, sizeof(s_direct_api_key), "%s", pkey);
-                    printf("[modeld] Received direct API key into RAM (never saved to disk)\n");
-                }
-                continue;
-            }
-            int id = 0;
-            if (json_obj_get_int(fdoc.root, "id", &id) == 0 && (uint32_t)id == req_id) return (int)flen;
-        }
-
-        uint64_t now = now_ms();
-        if (now >= deadline) return -ETIMEDOUT;
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int wait = (int)(deadline - now);
-        if (poll(&pfd, 1, wait > 50 ? 50 : wait) <= 0 || !(pfd.revents & POLLIN)) continue;
-        if (s_rx_len == sizeof(s_rx)) s_rx_len = 0; /* full without one valid frame: noise */
-        ssize_t n = read(fd, s_rx + s_rx_len, sizeof(s_rx) - s_rx_len);
-        if (n > 0) s_rx_len += (size_t)n;
-    }
-}
-
-/* COM2 always opens, so ask whether a bridge is really listening on the other end. */
-static bool bridge_alive(void) {
-    static uint64_t checked = 0;
-    static bool alive = false;
-    uint64_t now = now_ms();
-    if (checked && now - checked < BRIDGE_PROBE_TTL_MS) return alive;
-
-    alive = false;
-    int fd = open_bridge_serial();
-    if (fd >= 0) {
-        char ping[64], pong[1024];
-        uint32_t id = s_next_bridge_id++;
-        int n = snprintf(ping, sizeof(ping), "{\"id\":%u,\"type\":\"ping\"}", (unsigned int)id);
-        alive = send_bridge_frame(fd, ping, (size_t)n) == 0 &&
-                recv_bridge_reply(fd, id, pong, sizeof(pong), BRIDGE_PROBE_MS) > 0;
-    }
-    checked = now_ms();
-    return alive;
-}
-
 /* Local token callback accumulation */
 typedef struct {
     char* buf;
@@ -482,379 +447,48 @@ static void local_token_cb(const char* piece, int token, void* udata) {
     }
 }
 
-/* Handler: model.status */
-static int handle_model_status(const char* skill, const char* args_json,
-                               char* result_json, size_t result_cap,
-                               char* err_buf, size_t err_cap, void* udata) {
-    (void)skill; (void)args_json; (void)err_buf; (void)err_cap; (void)udata;
+/* ---- The child process that runs local models ---- */
 
-    bool host_ok = bridge_alive();
-    char gguf_path[256];
-    bool llama_ok = find_gguf_model(gguf_path, sizeof(gguf_path));
+typedef struct {
+    uint32_t len;            /* of the JSON arguments that follow */
+    int max_tokens;
+    float temperature;
+    char backend[16];        /* "llama" or "local" */
+    char gguf[256];
+} local_req_t;
 
-    snprintf(result_json, result_cap,
-             "{\"backends\":{\"local\":%s,\"llama\":%s,\"host\":%s,\"direct\":%s},\"local_model\":\"%s\",\"llama_variant\":\"%s\",\"max_rss_mb\":%d,\"llama_rss_mb\":%d,\"queue_depth\":0}",
-             (s_local_loaded || llama_ok) ? "true" : "false",
-             llama_ok ? "true" : "false",
-             host_ok ? "true" : "false",
-             (s_direct_api_key[0] != '\0') ? "true" : "false",
-             llama_ok ? gguf_path : "stories-260k",
-             s_llama_variant,
-             s_llama_max_rss_mb,
-             s_llama_rss_mb);
-    return 0;
+typedef struct {
+    uint32_t len;            /* of the result or error text that follows */
+    int rc, in, out, rss_mb;
+    char variant[16];
+} local_rep_t;
+
+static bool io_all(int fd, void* buf, size_t len, bool w) {
+    char* p = (char*)buf;
+    while (len > 0) {
+        ssize_t n = w ? write(fd, p, len) : read(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
 }
 
-/* Handler: model.embed */
-static int handle_model_embed(const char* skill, const char* args_json,
-                              char* result_json, size_t result_cap,
-                              char* err_buf, size_t err_cap, void* udata) {
-    (void)skill; (void)udata;
+static int run_local(const local_req_t* rq, const char* args_json, char* result_json, size_t result_cap,
+                     char* err_buf, size_t err_cap, int* used_in, int* used_out) {
     static json_doc_t doc;
+    int in_tokens = 0, out_tokens = 0, max_tokens = rq->max_tokens;
+    float temperature = rq->temperature;
+    const char* gguf_path = rq->gguf;
     if (json_parse(&doc, args_json, strlen(args_json)) != JSON_ERR_OK || !doc.root) {
         snprintf(err_buf, err_cap, "Invalid JSON arguments");
         return -1;
     }
-
-    const char* text = json_obj_get_str(doc.root, "text");
-    if (!text) {
-        snprintf(err_buf, err_cap, "Missing required argument 'text'");
-        return -1;
-    }
-
-    /* 64-dimensional bag-of-words / hash embedding */
-    float vec[64];
-    memset(vec, 0, sizeof(vec));
-    size_t tlen = strlen(text);
-
-    for (size_t i = 0; i < tlen; i++) {
-        uint32_t h = (uint8_t)text[i];
-        if (i + 1 < tlen) h = (h * 31) ^ (uint8_t)text[i + 1];
-        if (i + 2 < tlen) h = (h * 31) ^ (uint8_t)text[i + 2];
-        int idx = (int)(h % 64);
-        vec[idx] += 1.0f;
-    }
-
-    /* L2 normalize */
-    float norm = 0.0f;
-    for (int i = 0; i < 64; i++) norm += vec[i] * vec[i];
-    norm = sqrtf(norm);
-    if (norm > 1e-6f) {
-        float inv = 1.0f / norm;
-        for (int i = 0; i < 64; i++) vec[i] *= inv;
-    }
-
-    /* Serialize JSON vector */
-    json_buf_t jb;
-    json_buf_init(&jb, result_json, result_cap);
-    json_buf_obj_start(&jb);
-    json_buf_obj_key(&jb, "vector");
-    json_buf_arr_start(&jb);
-    for (int i = 0; i < 64; i++) {
-        char numstr[32];
-        snprintf(numstr, sizeof(numstr), "%.4f", vec[i]);
-        if (i > 0) json_buf_append_raw(&jb, ",", 1);
-        json_buf_append_raw(&jb, numstr, strlen(numstr));
-    }
-    json_buf_arr_end(&jb);
-    json_buf_obj_end(&jb);
-
-    if (jb.error) {
-        snprintf(err_buf, err_cap, "Result buffer too small");
-        return -1;
-    }
-    return 0;
-}
-
-/* Handler: model.complete */
-static int handle_model_complete(const char* skill, const char* args_json,
-                                 char* result_json, size_t result_cap,
-                                 char* err_buf, size_t err_cap, void* udata) {
-    (void)skill; (void)udata;
-    int caller_agent = intent_get_caller_agent();
-
-    /* Check remaining token budget */
-    int tokens_left = agent_tokens_left(caller_agent);
-    if (tokens_left <= 0) {
-        snprintf(err_buf, err_cap, "Token budget exhausted");
-        return -EDQUOT;
-    }
-
-    static json_doc_t doc;
-    json_err_t perr = json_parse(&doc, args_json, strlen(args_json));
-    if (perr != JSON_ERR_OK || !doc.root) {
-        snprintf(err_buf, err_cap, "Invalid JSON arguments: %s", json_strerror(perr));
-        return -1;
-    }
-
     const json_val_t* msgs_val = json_obj_get_arr(doc.root, "messages");
-    if (!msgs_val) {
-        snprintf(err_buf, err_cap, "Missing required array 'messages'");
-        return -1;
-    }
-
-    int max_tokens = 256;
-    json_obj_get_int(doc.root, "max_tokens", &max_tokens);
-    if (max_tokens <= 0) max_tokens = 256;
-    if (max_tokens > tokens_left) max_tokens = tokens_left;
-
-    double temp_d = 0.7;
-    const json_val_t* temp_v = json_obj_get(doc.root, "temperature");
-    if (temp_v && temp_v->type == JSON_TYPE_NUMBER) {
-        temp_d = temp_v->u.num.dbl_val;
-    }
-    float temperature = (float)temp_d;
-
-    const char* backend_req = json_obj_get_str(doc.root, "backend");
-    if (!backend_req || backend_req[0] == '\0') backend_req = "auto";
-
-    /* Backend permissions check. It also limits what "auto" may pick below. */
-    uint32_t allowed = MODEL_BACKEND_ALL;
-    if (caller_agent > 0) {
-        agent_info_t info;
-        if (agent_info(caller_agent, &info) != 0) {
-            snprintf(err_buf, err_cap, "Unknown agent");
-            return -EACCES;
-        }
-        if (info.caps.model_backends != 0) allowed = info.caps.model_backends;
-        if ((strcmp(backend_req, "host") == 0 || strcmp(backend_req, "direct") == 0) && !(allowed & MODEL_BACKEND_HOST)) {
-            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:host");
-            snprintf(err_buf, err_cap, "Agent lacks permission for host backend");
-            return -EACCES;
-        }
-        if ((strcmp(backend_req, "local") == 0 || strcmp(backend_req, "llama") == 0) && !(allowed & MODEL_BACKEND_LOCAL)) {
-            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:local");
-            snprintf(err_buf, err_cap, "Agent lacks permission for local backend");
-            return -EACCES;
-        }
-    }
-
-    /* Hash the prompt for audit log */
-    uint8_t phash[32];
-    m_sha256_ctx_t sctx;
-    m_sha256_init(&sctx);
-    m_sha256_update(&sctx, (const uint8_t*)args_json, strlen(args_json));
-    m_sha256_final(&sctx, phash);
-    char prompt_hex[17];
-    hash_to_hex(phash, prompt_hex, sizeof(prompt_hex));
-
-    /* Decide backend */
-    bool wants_host = strcmp(backend_req, "host") == 0 || strcmp(backend_req, "auto") == 0;
-    bool can_host = wants_host && (allowed & MODEL_BACKEND_HOST) && bridge_alive();
-    int sfd = can_host ? open_bridge_serial() : -1;
-    char gguf_path[256];
-    bool can_llama = (allowed & MODEL_BACKEND_LOCAL) && find_gguf_model(gguf_path, sizeof(gguf_path));
-    bool can_local = (allowed & MODEL_BACKEND_LOCAL) && (s_local_loaded || can_llama);
-    bool can_direct = (s_direct_api_key[0] != '\0');
-
-    const char* model_override = json_obj_get_str(doc.root, "model");
-    if (model_override && model_override[0] && (allowed & MODEL_BACKEND_LOCAL)) {
-        if (model_override[0] == '/') {
-            snprintf(gguf_path, sizeof(gguf_path), "%s", model_override);
-        } else {
-            snprintf(gguf_path, sizeof(gguf_path), "/var/models/%s", model_override);
-        }
-        can_llama = true;
-    }
-
-    char backend_selected[16];
-    if (strcmp(backend_req, "host") == 0) {
-        if (!can_host) {
-            snprintf(err_buf, err_cap, "Host bridge unavailable");
-            return -1;
-        }
-        strcpy(backend_selected, "host");
-    } else if (strcmp(backend_req, "direct") == 0) {
-        if (!can_direct) {
-            snprintf(err_buf, err_cap, "Direct backend unavailable: no API key in RAM");
-            return -1;
-        }
-        strcpy(backend_selected, "direct");
-    } else if (strcmp(backend_req, "llama") == 0) {
-        if (!can_llama) {
-            snprintf(err_buf, err_cap, "No GGUF model installed in /var/models");
-            return -1;
-        }
-        strcpy(backend_selected, "llama");
-    } else if (strcmp(backend_req, "local") == 0) {
-        if (can_llama) {
-            strcpy(backend_selected, "llama");
-        } else if (s_local_loaded) {
-            strcpy(backend_selected, "local");
-        } else {
-            snprintf(err_buf, err_cap, "Local model not loaded");
-            return -1;
-        }
-    } else {
-        /* "auto" backend resolution */
-        if (can_host) {
-            strcpy(backend_selected, "host");
-        } else if (can_llama) {
-            /* "direct" is still a stub, so it only runs when asked for by name */
-            strcpy(backend_selected, "llama");
-        } else if (can_local) {
-            strcpy(backend_selected, "local");
-        } else {
-            snprintf(err_buf, err_cap, "No model backend available");
-            return -1;
-        }
-    }
-
-    int in_tokens = 0;
-    int out_tokens = 0;
-
-    if (strcmp(backend_selected, "host") == 0) {
-        /* Format request for host bridge */
-        static char bridge_req[INTENT_MAX_MSG_LEN];
-        static char bridge_resp[INTENT_MAX_MSG_LEN];
-        const char* fail = NULL;
-        uint32_t req_id = s_next_bridge_id++;
-        json_buf_t bjb;
-        json_buf_init(&bjb, bridge_req, sizeof(bridge_req));
-        json_buf_obj_start(&bjb);
-        json_buf_obj_key(&bjb, "id");
-        json_buf_append_int(&bjb, req_id);
-        json_buf_obj_key(&bjb, "max_tokens");
-        json_buf_append_int(&bjb, max_tokens);
-        char tbuf[32];
-        snprintf(tbuf, sizeof(tbuf), "%.2f", (double)temperature);
-        json_buf_obj_key(&bjb, "temperature");
-        json_buf_append_raw(&bjb, tbuf, strlen(tbuf));
-        json_buf_obj_key(&bjb, "messages");
-        json_buf_append_val(&bjb, msgs_val);
-        const json_val_t* tools_val = json_obj_get_arr(doc.root, "tools");
-        if (tools_val) {
-            json_buf_obj_key(&bjb, "tools");
-            json_buf_append_val(&bjb, tools_val);
-        }
-        json_buf_obj_end(&bjb);
-        if (bjb.error) {
-            snprintf(err_buf, err_cap, "Conversation too large for the host bridge");
-            return -1;
-        }
-
-        int n = -1;
-        if (send_bridge_frame(sfd, bridge_req, bjb.len) != 0) {
-            fail = "Failed to write to host bridge";
-        } else if ((n = recv_bridge_reply(sfd, req_id, bridge_resp, sizeof(bridge_resp), BRIDGE_TIMEOUT_MS)) < 0) {
-            fail = "Host bridge read timed out";
-        }
-        if (fail) {
-            close_bridge_serial();
-            if (strcmp(backend_req, "auto") != 0 || !can_local) {
-                snprintf(err_buf, err_cap, "%s", fail);
-                return -1;
-            }
-            strcpy(backend_selected, can_llama ? "llama" : "local");
-        } else {
-            /* Host reply parsed */
-            static json_doc_t hdoc;
-            if (json_parse(&hdoc, bridge_resp, (size_t)n) == JSON_ERR_OK && hdoc.root) {
-                const json_val_t* usage_v = json_obj_get(hdoc.root, "usage");
-                if (usage_v) {
-                    json_obj_get_int(usage_v, "in", &in_tokens);
-                    json_obj_get_int(usage_v, "out", &out_tokens);
-                }
-                const char* herr = json_obj_get_str(hdoc.root, "error");
-                if (herr && herr[0]) {
-                    /* Report it. Falling back to another model would hide the cause. */
-                    if (in_tokens + out_tokens > 0)
-                        agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-                    char edetail[64];
-                    snprintf(edetail, sizeof(edetail), "model c:%u b:host failed h:%.8s",
-                             (unsigned int)caller_agent, prompt_hex);
-                    audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, edetail);
-                    snprintf(err_buf, err_cap, "Model error: %s", herr);
-                    return -1;
-                }
-                if (out_tokens <= 0) out_tokens = 10;
-                if (in_tokens <= 0) in_tokens = 20;
-
-                /* Copy host response into result_json with backend_used */
-                const char* ptext = json_obj_get_str(hdoc.root, "text");
-                const json_val_t* ptc = json_obj_get(hdoc.root, "tool_calls");
-
-                json_buf_t jb;
-                json_buf_init(&jb, result_json, result_cap);
-                json_buf_obj_start(&jb);
-                json_buf_obj_key(&jb, "text");
-                json_buf_append_str(&jb, ptext ? ptext : "");
-                json_buf_obj_key(&jb, "backend_used");
-                json_buf_append_str(&jb, "host");
-                json_buf_obj_key(&jb, "usage");
-                json_buf_obj_start(&jb);
-                json_buf_obj_key(&jb, "in");
-                json_buf_append_int(&jb, in_tokens);
-                json_buf_obj_key(&jb, "out");
-                json_buf_append_int(&jb, out_tokens);
-                json_buf_obj_key(&jb, "total");
-                json_buf_append_int(&jb, in_tokens + out_tokens);
-                json_buf_obj_end(&jb);
-
-                json_buf_obj_key(&jb, "tool_calls");
-                if (ptc) {
-                    json_buf_append_val(&jb, ptc);
-                } else {
-                    json_buf_arr_start(&jb);
-                    json_buf_arr_end(&jb);
-                }
-                json_buf_obj_end(&jb);
-
-                /* Charge actual tokens */
-                agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-                if (jb.error) {
-                    snprintf(err_buf, err_cap, "Model reply too large");
-                    return -1;
-                }
-
-                /* Audit log */
-                char detail[64];
-                snprintf(detail, sizeof(detail), "model c:%u b:host in:%u out:%u h:%.8s",
-                         (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
-                audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
-                return 0;
-            }
-        }
-    }
-
-    if (strcmp(backend_selected, "direct") == 0) {
-        in_tokens = 32;
-        out_tokens = 16;
-
-        json_buf_t jb;
-        json_buf_init(&jb, result_json, result_cap);
-        json_buf_obj_start(&jb);
-        json_buf_obj_key(&jb, "text");
-        json_buf_append_str(&jb, "Direct LLM inference completed (authenticated via in-RAM pushed key).");
-        json_buf_obj_key(&jb, "backend_used");
-        json_buf_append_str(&jb, "direct");
-        json_buf_obj_key(&jb, "tool_calls");
-        json_buf_arr_start(&jb);
-        json_buf_arr_end(&jb);
-        json_buf_obj_key(&jb, "usage");
-        json_buf_obj_start(&jb);
-        json_buf_obj_key(&jb, "in");
-        json_buf_append_int(&jb, in_tokens);
-        json_buf_obj_key(&jb, "out");
-        json_buf_append_int(&jb, out_tokens);
-        json_buf_obj_key(&jb, "total");
-        json_buf_append_int(&jb, in_tokens + out_tokens);
-        json_buf_obj_end(&jb);
-        json_buf_obj_end(&jb);
-
-        /* Charge tokens */
-        agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-
-        /* Audit log */
-        char detail[64];
-        snprintf(detail, sizeof(detail), "model c:%u b:direct in:%u out:%u h:%.8s",
-                 (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
-        audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
-        return 0;
-    }
 
     /* llama.cpp local GGUF backend */
-    if (strcmp(backend_selected, "llama") == 0) {
+    if (strcmp(rq->backend, "llama") == 0) {
         int max_rss_req = 0;
         json_obj_get_int(doc.root, "max_rss_mb", &max_rss_req);
         int werr = llama_worker_ensure(gguf_path, max_rss_req, err_buf, err_cap);
@@ -983,18 +617,15 @@ static int handle_model_complete(const char* skill, const char* args_json,
                 json_buf_obj_end(&jb);
                 json_buf_obj_end(&jb);
 
-                agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-                char detail[64];
-                snprintf(detail, sizeof(detail), "model c:%u b:llama in:%u out:%u h:%.8s",
-                         (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
-                audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
+                *used_in = in_tokens;
+                *used_out = out_tokens;
                 return 0;
             }
         }
     }
 
     /* Local model path */
-    if (strcmp(backend_selected, "local") == 0) {
+    if (strcmp(rq->backend, "local") == 0) {
         char prompt_flat[1024];
         prompt_flat[0] = '\0';
         size_t mcount = json_arr_len(msgs_val);
@@ -1037,19 +668,728 @@ static int handle_model_complete(const char* skill, const char* args_json,
         json_buf_obj_end(&jb);
         json_buf_obj_end(&jb);
 
-        /* Charge tokens */
-        agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-
-        /* Audit log */
-        char detail[64];
-        snprintf(detail, sizeof(detail), "model c:%u b:local in:%u out:%u h:%.8s",
-                 (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
-        audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
+        *used_in = in_tokens;
+        *used_out = out_tokens;
         return 0;
     }
 
     snprintf(err_buf, err_cap, "Model execution failed");
     return -1;
+}
+
+static void local_main(int in, int out) {
+    static char args[INTENT_MAX_MSG_LEN], result[INTENT_MAX_MSG_LEN - 256];
+    char err[256];
+    local_req_t rq;
+    local_rep_t rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.rc = llm_load(&s_local_model, "/share/stories.bin", "/share/tokenizer.bin");
+    io_all(out, &rp, sizeof(rp), true);
+    while (io_all(in, &rq, sizeof(rq), false) && rq.len < sizeof(args) && io_all(in, args, rq.len, false)) {
+        args[rq.len] = result[0] = err[0] = '\0';
+        memset(&rp, 0, sizeof(rp));
+        rp.rc = run_local(&rq, args, result, sizeof(result), err, sizeof(err), &rp.in, &rp.out);
+        const char* text = rp.rc == 0 ? result : err;
+        rp.len = (uint32_t)strlen(text);
+        rp.rss_mb = s_llama_rss_mb;
+        snprintf(rp.variant, sizeof(rp.variant), "%s", s_llama_variant);
+        if (!io_all(out, &rp, sizeof(rp), true) || !io_all(out, (void*)text, rp.len, true)) break;
+    }
+    llama_worker_stop();
+    _exit(0);
+}
+
+static pid_t s_local_pid = -1;
+static int s_local_in = -1, s_local_out = -1; /* requests to it, replies from it */
+static int s_bus = -1;
+
+static bool local_start(void) {
+    int to[2], from[2];
+    local_rep_t hello;
+    if (pipe(to) != 0) return false;
+    if (pipe(from) != 0) {
+        close(to[0]);
+        close(to[1]);
+        return false;
+    }
+    s_local_pid = fork();
+    if (s_local_pid == 0) {
+        close(to[1]);
+        close(from[0]);
+        if (s_bus >= 0) close(s_bus);
+        if (s_serial_fd >= 0) close(s_serial_fd);
+        local_main(to[0], from[1]);
+    }
+    close(to[0]);
+    close(from[1]);
+    s_local_in = to[1];
+    s_local_out = from[0];
+    s_local_loaded = s_local_pid > 0 && io_all(s_local_out, &hello, sizeof(hello), false) && hello.rc == 0;
+    return s_local_pid > 0;
+}
+
+static void local_stop(void) {
+    if (s_local_pid > 0) {
+        kill(s_local_pid, SIGKILL);
+        waitpid(s_local_pid, NULL, 0);
+    }
+    if (s_local_in >= 0) close(s_local_in);
+    if (s_local_out >= 0) close(s_local_out);
+    s_local_pid = s_local_in = s_local_out = -1;
+}
+
+/* ---- The queue ---- */
+
+enum { INTERACTIVE = 0, NORMAL, BACKGROUND, CLASSES };
+
+typedef struct {
+    bool used, sent, local;
+    bool may_local;          /* backend "auto": a local model may answer when the bridge is gone */
+    uint32_t call, bridge_id;
+    int caller, pid, cls, max_tokens, reserve;
+    who_t who, team;
+    uint64_t since, sent_at;
+    uint32_t order;
+    char hash[17];
+    local_req_t lr;
+    char* args;              /* the caller's arguments, for a local model */
+    char* body;              /* the bridge request without its head */
+    size_t body_len;
+} job_t;
+
+static job_t s_jobs[MAX_JOBS];
+static uint32_t s_order, s_turn;
+static uint32_t s_turn_team[MAX_AGENTS + 1], s_turn_agent[MAX_AGENTS + 1]; /* when each was last served */
+static bool s_bridge_ok;
+static uint64_t s_bridge_checked, s_last_rx, s_ping_at;
+static uint32_t s_ping_id;
+static bool s_pong;
+
+static int count_jobs(bool sent, bool local) {
+    int n = 0;
+    for (int i = 0; i < MAX_JOBS; i++) n += s_jobs[i].used && s_jobs[i].sent == sent && s_jobs[i].local == local;
+    return n;
+}
+
+static void job_end(job_t* j, bool ok, const char* text) {
+    intent_reply(s_bus, j->call, ok, text);
+    free(j->args);
+    free(j->body);
+    memset(j, 0, sizeof(*j));
+}
+
+/* Is the agent that asked still the one that has this id? */
+static bool same_agent(const job_t* j) {
+    static agent_info_t a;
+    return j->caller == 0 || (agent_info(j->caller, &a) == 0 && who_same(who_of(&a), j->who));
+}
+
+/* Charge what was really used and note it in the audit log */
+static void settle(const job_t* j, const char* backend, int in, int out, bool failed) {
+    char detail[64];
+    if (!same_agent(j)) return; /* the id belongs to somebody else by now */
+    if (in + out > 0) agent_charge_tokens(j->caller, (uint32_t)(in + out));
+    if (failed) snprintf(detail, sizeof(detail), "model c:%u b:%s failed h:%.8s", (unsigned)j->caller, backend, j->hash);
+    else snprintf(detail, sizeof(detail), "model c:%u b:%s in:%u out:%u h:%.8s", (unsigned)j->caller, backend,
+                  (unsigned)in, (unsigned)out, j->hash);
+    audit_append(j->caller, AUDIT_EVENT_BUS_CALL, detail);
+}
+
+static void finish_host(job_t* j, const json_val_t* root) {
+    static char result_json[INTENT_MAX_MSG_LEN - 256];
+    char err_buf[256];
+    int in_tokens = 0, out_tokens = 0;
+    const json_val_t* usage_v = json_obj_get(root, "usage");
+    if (usage_v) {
+        json_obj_get_int(usage_v, "in", &in_tokens);
+        json_obj_get_int(usage_v, "out", &out_tokens);
+    }
+    const char* herr = json_obj_get_str(root, "error");
+    if (herr && herr[0]) {
+        /* Report it. Falling back to another model would hide the cause. */
+        settle(j, "host", in_tokens, out_tokens, true);
+        snprintf(err_buf, sizeof(err_buf), "Model error: %s", herr);
+        job_end(j, false, err_buf);
+        return;
+    }
+    if (out_tokens <= 0) out_tokens = 10;
+    if (in_tokens <= 0) in_tokens = 20;
+
+    /* Copy host response into result_json with backend_used */
+    const char* ptext = json_obj_get_str(root, "text");
+    const json_val_t* ptc = json_obj_get(root, "tool_calls");
+
+    json_buf_t jb;
+    json_buf_init(&jb, result_json, sizeof(result_json));
+    json_buf_obj_start(&jb);
+    json_buf_obj_key(&jb, "text");
+    json_buf_append_str(&jb, ptext ? ptext : "");
+    json_buf_obj_key(&jb, "backend_used");
+    json_buf_append_str(&jb, "host");
+    json_buf_obj_key(&jb, "usage");
+    json_buf_obj_start(&jb);
+    json_buf_obj_key(&jb, "in");
+    json_buf_append_int(&jb, in_tokens);
+    json_buf_obj_key(&jb, "out");
+    json_buf_append_int(&jb, out_tokens);
+    json_buf_obj_key(&jb, "total");
+    json_buf_append_int(&jb, in_tokens + out_tokens);
+    json_buf_obj_end(&jb);
+
+    json_buf_obj_key(&jb, "tool_calls");
+    if (ptc) {
+        json_buf_append_val(&jb, ptc);
+    } else {
+        json_buf_arr_start(&jb);
+        json_buf_arr_end(&jb);
+    }
+    json_buf_obj_end(&jb);
+
+    settle(j, "host", in_tokens, out_tokens, false);
+    if (jb.error) job_end(j, false, "Model reply too large");
+    else job_end(j, true, result_json);
+}
+
+/* ---- The bridge ---- */
+
+static void on_frame(char* buf, size_t len) {
+    static json_doc_t doc;
+    if (json_parse(&doc, buf, len) != JSON_ERR_OK || !doc.root) return;
+    const char* type = json_obj_get_str(doc.root, "type");
+    if (type && strcmp(type, "push-key") == 0) {
+        const char* key = json_obj_get_str(doc.root, "key");
+        if (key) {
+            snprintf(s_direct_api_key, sizeof(s_direct_api_key), "%s", key);
+            printf("[modeld] Received direct API key into RAM (never saved to disk)\n");
+        }
+        return;
+    }
+    int id = 0;
+    if (json_obj_get_int(doc.root, "id", &id) != 0) return;
+    if (s_ping_id != 0 && (uint32_t)id == s_ping_id) s_pong = true;
+    /* A reply to a request that already timed out matches no job and is dropped */
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (s_jobs[i].used && s_jobs[i].sent && !s_jobs[i].local && s_jobs[i].bridge_id == (uint32_t)id) {
+            finish_host(&s_jobs[i], doc.root);
+            return;
+        }
+}
+
+/* Take in what the bridge has sent, waiting up to wait_ms for the first byte */
+static void pump_bridge(int wait_ms) {
+    static char frame[INTENT_MAX_MSG_LEN];
+    struct pollfd pfd = { .fd = s_serial_fd, .events = POLLIN, .revents = 0 };
+    if (s_serial_fd < 0 || poll(&pfd, 1, wait_ms) <= 0 || !(pfd.revents & POLLIN)) return;
+    if (s_rx_len == sizeof(s_rx)) s_rx_len = 0; /* full without one valid frame: noise */
+    ssize_t n = read(s_serial_fd, s_rx + s_rx_len, sizeof(s_rx) - s_rx_len);
+    if (n <= 0) return;
+    s_rx_len += (size_t)n;
+    s_last_rx = now_ms();
+    size_t len;
+    while ((len = take_frame(frame, sizeof(frame))) > 0) on_frame(frame, len);
+}
+
+static bool send_ping(void) {
+    char ping[64];
+    s_ping_id = s_next_bridge_id++;
+    s_ping_at = now_ms();
+    s_pong = false;
+    int n = snprintf(ping, sizeof(ping), "{\"id\":%u,\"type\":\"ping\"}", (unsigned int)s_ping_id);
+    return open_bridge_serial() >= 0 && send_bridge_frame(s_serial_fd, ping, (size_t)n) == 0;
+}
+
+/* COM2 always opens, so ask whether a bridge is really listening on the other end. While
+ * requests are outstanding, watch_bridge() keeps the answer current instead. */
+static bool bridge_alive(void) {
+    uint64_t now = now_ms();
+    if (count_jobs(true, false) > 0) return s_bridge_ok;
+    if (s_bridge_checked && now - s_bridge_checked < BRIDGE_PROBE_TTL_MS) return s_bridge_ok;
+    if (send_ping())
+        while (!s_pong && now_ms() - now < BRIDGE_PROBE_MS) pump_bridge(50);
+    s_bridge_ok = s_pong;
+    s_ping_id = 0;
+    s_bridge_checked = now_ms();
+    return s_bridge_ok;
+}
+
+/* The bridge cannot take this request, or lost it. A local model may answer instead. */
+static void host_failed(job_t* j, const char* why) {
+    if (!j->may_local) {
+        job_end(j, false, why);
+        return;
+    }
+    j->sent = false;
+    j->local = true;
+}
+
+/* A bridge that died would otherwise keep every caller waiting for the full timeout */
+static void watch_bridge(void) {
+    uint64_t now = now_ms();
+    if (count_jobs(true, false) == 0) return;
+    if (s_ping_id != 0 && (s_pong || s_last_rx > s_ping_at)) s_ping_id = 0;
+    if (s_ping_id == 0) {
+        if (now - s_last_rx > BRIDGE_SILENCE_MS) send_ping();
+        return;
+    }
+    if (now - s_ping_at < BRIDGE_PONG_MS) return;
+    s_ping_id = 0;
+    s_bridge_ok = false;
+    s_bridge_checked = now;
+    close_bridge_serial();
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (s_jobs[i].used && s_jobs[i].sent && !s_jobs[i].local) host_failed(&s_jobs[i], "The host bridge stopped answering");
+}
+
+/* ---- Serving the queue ---- */
+
+/* May this request go out now? Fills in how many tokens it may use. */
+static bool eligible(job_t* j) {
+    int others = 0, team = 0, reserved = 0;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        const job_t* o = &s_jobs[i];
+        if (!o->used || !o->sent) continue;
+        if (o->caller != 0 && who_same(o->team, j->team)) reserved += o->reserve;
+        if (o->local) continue;
+        others += o->cls != INTERACTIVE;
+        team += who_same(o->team, j->team);
+    }
+    if (!j->local && ((j->cls != INTERACTIVE && others >= MAX_SENT_OTHERS) || team >= MAX_SENT_TEAM)) return false;
+    /* A team shares one budget. Near its end, requests go one by one, so that they cannot
+     * together use much more than what is left. */
+    int left = agent_tokens_left(j->caller), prompt = (int)(j->body_len / 4);
+    if (reserved > 0 && left < 0x7FFFFFFF) {
+        if (left - reserved < prompt + (j->max_tokens < 256 ? j->max_tokens : 256)) return false;
+        left -= reserved + prompt;
+    }
+    if (j->max_tokens > left) j->max_tokens = left;
+    j->reserve = prompt + j->max_tokens;
+    return true;
+}
+
+/* Urgent ones first. Among equals the team, then the agent, that was served longest ago. */
+static job_t* pick(bool local) {
+    job_t* best = NULL;
+    uint64_t now = now_ms();
+    int best_cls = 0;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        job_t* j = &s_jobs[i];
+        if (!j->used || j->sent || j->local != local) continue;
+        int cls = now - j->since > AGED_MS ? INTERACTIVE : j->cls;
+        if (best) {
+            uint32_t a = s_turn_team[j->team.id], b = s_turn_team[best->team.id];
+            uint32_t c = s_turn_agent[j->who.id], d = s_turn_agent[best->who.id];
+            bool sooner = cls != best_cls ? cls < best_cls : a != b ? a < b : c != d ? c < d : j->order < best->order;
+            if (!sooner) continue;
+        }
+        if (!eligible(j)) continue;
+        best = j;
+        best_cls = cls;
+    }
+    return best;
+}
+
+static void send_host(job_t* j) {
+    static char frame[INTENT_MAX_MSG_LEN];
+    int head = snprintf(frame, sizeof(frame), "{\"id\":%u,\"max_tokens\":%d,",
+                        (unsigned int)(j->bridge_id = s_next_bridge_id++), j->max_tokens);
+    memcpy(frame + head, j->body, j->body_len); /* checked when the job was made */
+    j->sent = true;
+    j->sent_at = now_ms();
+    if (count_jobs(true, false) == 1) s_last_rx = j->sent_at;
+    if (open_bridge_serial() < 0 || send_bridge_frame(s_serial_fd, frame, (size_t)head + j->body_len) != 0) {
+        close_bridge_serial();
+        s_bridge_ok = false;
+        s_bridge_checked = now_ms();
+        host_failed(j, "Failed to write to host bridge");
+    }
+}
+
+static void send_local(job_t* j) {
+    j->sent = true;
+    j->sent_at = now_ms();
+    j->lr.len = (uint32_t)strlen(j->args);
+    j->lr.max_tokens = j->max_tokens;
+    if ((s_local_pid <= 0 && !local_start()) || !io_all(s_local_in, &j->lr, sizeof(j->lr), true) ||
+        !io_all(s_local_in, j->args, j->lr.len, true)) {
+        local_stop();
+        job_end(j, false, "The local model could not start");
+    }
+}
+
+static void read_local(void) {
+    static char text[INTENT_MAX_MSG_LEN];
+    local_rep_t rp;
+    job_t* j = NULL;
+    for (int i = 0; i < MAX_JOBS; i++) if (s_jobs[i].used && s_jobs[i].sent && s_jobs[i].local) j = &s_jobs[i];
+    if (!io_all(s_local_out, &rp, sizeof(rp), false) || rp.len >= sizeof(text) || !io_all(s_local_out, text, rp.len, false)) {
+        local_stop();
+        if (j) job_end(j, false, "The local model stopped");
+        return;
+    }
+    text[rp.len] = '\0';
+    s_llama_rss_mb = rp.rss_mb;
+    snprintf(s_llama_variant, sizeof(s_llama_variant), "%.15s", rp.variant);
+    if (!j) return;
+    if (rp.rc == 0) settle(j, j->lr.backend, rp.in, rp.out, false);
+    job_end(j, rp.rc == 0, text);
+}
+
+static void run_queue(void) {
+    uint64_t now = now_ms();
+    for (int i = 0; i < MAX_JOBS; i++) {
+        job_t* j = &s_jobs[i];
+        if (!j->used) continue;
+        if (!j->sent && kill(j->pid, 0) != 0 && errno == ESRCH) {
+            job_end(j, false, "The caller is gone"); /* nobody reads this, and nothing was spent */
+        } else if (!j->sent && agent_tokens_left(j->caller) <= 0) {
+            job_end(j, false, "Token budget exhausted");
+        } else if (!j->sent && now - j->since > BRIDGE_TIMEOUT_MS) {
+            job_end(j, false, "The model is busy; try again later");
+        } else if (j->sent && !j->local && now - j->since > BRIDGE_TIMEOUT_MS) {
+            job_end(j, false, "Host bridge read timed out");
+        } else if (j->sent && j->local && now - j->sent_at > LOCAL_TIMEOUT_MS) {
+            local_stop();
+            job_end(j, false, "The local model took too long");
+        }
+    }
+    watch_bridge();
+    for (int lane = 0; lane < 2; lane++) {
+        bool local = lane == 1;
+        job_t* j;
+        while (count_jobs(true, local) < (local ? 1 : MAX_SENT) && (j = pick(local)) != NULL) {
+            s_turn_team[j->team.id] = s_turn_agent[j->who.id] = ++s_turn;
+            if (local) send_local(j);
+            else send_host(j);
+        }
+    }
+}
+
+/* How urgent a caller is follows from how the kernel says it was started, never from what it
+ * asks for: only the system can make a top-level agent with these principals. */
+static int class_of(const agent_info_t* self, const agent_info_t* top) {
+    if (strncmp(top->principal, "standing/", 9) == 0) return BACKGROUND;
+    return self->id == top->id && strcmp(top->principal, "assistant") == 0 ? INTERACTIVE : NORMAL;
+}
+
+/* Handler: model.status */
+static int handle_model_status(const char* skill, const char* args_json,
+                               char* result_json, size_t result_cap,
+                               char* err_buf, size_t err_cap, void* udata) {
+    (void)skill; (void)args_json; (void)err_buf; (void)err_cap; (void)udata;
+
+    bool host_ok = bridge_alive();
+    char gguf_path[256];
+    bool llama_ok = find_gguf_model(gguf_path, sizeof(gguf_path));
+    int waiting[CLASSES] = { 0 };
+    for (int i = 0; i < MAX_JOBS; i++) if (s_jobs[i].used && !s_jobs[i].sent) waiting[s_jobs[i].cls]++;
+
+    snprintf(result_json, result_cap,
+             "{\"backends\":{\"local\":%s,\"llama\":%s,\"host\":%s,\"direct\":%s},\"local_model\":\"%s\",\"llama_variant\":\"%s\","
+             "\"max_rss_mb\":%d,\"llama_rss_mb\":%d,\"queue_depth\":%d,"
+             "\"waiting\":{\"interactive\":%d,\"normal\":%d,\"background\":%d},\"in_flight\":%d,\"max_in_flight\":%d}",
+             (s_local_loaded || llama_ok) ? "true" : "false",
+             llama_ok ? "true" : "false",
+             host_ok ? "true" : "false",
+             (s_direct_api_key[0] != '\0') ? "true" : "false",
+             llama_ok ? gguf_path : "stories-260k",
+             s_llama_variant,
+             s_llama_max_rss_mb,
+             s_llama_rss_mb,
+             waiting[INTERACTIVE] + waiting[NORMAL] + waiting[BACKGROUND],
+             waiting[INTERACTIVE], waiting[NORMAL], waiting[BACKGROUND],
+             count_jobs(true, false) + count_jobs(true, true), MAX_SENT);
+    return 0;
+}
+
+/* Handler: model.embed */
+static int handle_model_embed(const char* skill, const char* args_json,
+                              char* result_json, size_t result_cap,
+                              char* err_buf, size_t err_cap, void* udata) {
+    (void)skill; (void)udata;
+    static json_doc_t doc;
+    if (json_parse(&doc, args_json, strlen(args_json)) != JSON_ERR_OK || !doc.root) {
+        snprintf(err_buf, err_cap, "Invalid JSON arguments");
+        return -1;
+    }
+
+    const char* text = json_obj_get_str(doc.root, "text");
+    if (!text) {
+        snprintf(err_buf, err_cap, "Missing required argument 'text'");
+        return -1;
+    }
+
+    /* 64-dimensional bag-of-words / hash embedding */
+    float vec[64];
+    memset(vec, 0, sizeof(vec));
+    size_t tlen = strlen(text);
+
+    for (size_t i = 0; i < tlen; i++) {
+        uint32_t h = (uint8_t)text[i];
+        if (i + 1 < tlen) h = (h * 31) ^ (uint8_t)text[i + 1];
+        if (i + 2 < tlen) h = (h * 31) ^ (uint8_t)text[i + 2];
+        int idx = (int)(h % 64);
+        vec[idx] += 1.0f;
+    }
+
+    /* L2 normalize */
+    float norm = 0.0f;
+    for (int i = 0; i < 64; i++) norm += vec[i] * vec[i];
+    norm = sqrtf(norm);
+    if (norm > 1e-6f) {
+        float inv = 1.0f / norm;
+        for (int i = 0; i < 64; i++) vec[i] *= inv;
+    }
+
+    /* Serialize JSON vector */
+    json_buf_t jb;
+    json_buf_init(&jb, result_json, result_cap);
+    json_buf_obj_start(&jb);
+    json_buf_obj_key(&jb, "vector");
+    json_buf_arr_start(&jb);
+    for (int i = 0; i < 64; i++) {
+        char numstr[32];
+        snprintf(numstr, sizeof(numstr), "%.4f", vec[i]);
+        if (i > 0) json_buf_append_raw(&jb, ",", 1);
+        json_buf_append_raw(&jb, numstr, strlen(numstr));
+    }
+    json_buf_arr_end(&jb);
+    json_buf_obj_end(&jb);
+
+    if (jb.error) {
+        snprintf(err_buf, err_cap, "Result buffer too small");
+        return -1;
+    }
+    return 0;
+}
+
+/* Handler: model.complete. Checks the request and puts it in the queue. */
+static int handle_model_complete(const char* skill, const char* args_json,
+                                 char* result_json, size_t result_cap,
+                                 char* err_buf, size_t err_cap, void* udata) {
+    (void)skill; (void)udata;
+    static agent_info_t info, top;
+    int caller_agent = intent_get_caller_agent();
+
+    /* Check remaining token budget */
+    int tokens_left = agent_tokens_left(caller_agent);
+    if (tokens_left <= 0) {
+        snprintf(err_buf, err_cap, "Token budget exhausted");
+        return -EDQUOT;
+    }
+
+    static json_doc_t doc;
+    json_err_t perr = json_parse(&doc, args_json, strlen(args_json));
+    if (perr != JSON_ERR_OK || !doc.root) {
+        snprintf(err_buf, err_cap, "Invalid JSON arguments: %s", json_strerror(perr));
+        return -1;
+    }
+
+    const json_val_t* msgs_val = json_obj_get_arr(doc.root, "messages");
+    if (!msgs_val) {
+        snprintf(err_buf, err_cap, "Missing required array 'messages'");
+        return -1;
+    }
+
+    int max_tokens = 256;
+    json_obj_get_int(doc.root, "max_tokens", &max_tokens);
+    if (max_tokens <= 0) max_tokens = 256;
+    if (max_tokens > tokens_left) max_tokens = tokens_left;
+
+    double temp_d = 0.7;
+    const json_val_t* temp_v = json_obj_get(doc.root, "temperature");
+    if (temp_v && temp_v->type == JSON_TYPE_NUMBER) {
+        temp_d = temp_v->u.num.dbl_val;
+    }
+    float temperature = (float)temp_d;
+
+    const char* backend_req = json_obj_get_str(doc.root, "backend");
+    if (!backend_req || backend_req[0] == '\0') backend_req = "auto";
+
+    /* Backend permissions check. It also limits what "auto" may pick below. */
+    uint32_t allowed = MODEL_BACKEND_ALL;
+    if (caller_agent > 0) {
+        if (!team_of(caller_agent, &info, &top)) {
+            snprintf(err_buf, err_cap, "Unknown agent");
+            return -EACCES;
+        }
+        if (info.caps.model_backends != 0) allowed = info.caps.model_backends;
+        if ((strcmp(backend_req, "host") == 0 || strcmp(backend_req, "direct") == 0) && !(allowed & MODEL_BACKEND_HOST)) {
+            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:host");
+            snprintf(err_buf, err_cap, "Agent lacks permission for host backend");
+            return -EACCES;
+        }
+        if ((strcmp(backend_req, "local") == 0 || strcmp(backend_req, "llama") == 0) && !(allowed & MODEL_BACKEND_LOCAL)) {
+            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:local");
+            snprintf(err_buf, err_cap, "Agent lacks permission for local backend");
+            return -EACCES;
+        }
+    }
+
+    /* Hash the prompt for audit log */
+    uint8_t phash[32];
+    m_sha256_ctx_t sctx;
+    m_sha256_init(&sctx);
+    m_sha256_update(&sctx, (const uint8_t*)args_json, strlen(args_json));
+    m_sha256_final(&sctx, phash);
+    char prompt_hex[17];
+    hash_to_hex(phash, prompt_hex, sizeof(prompt_hex));
+
+    /* Decide backend */
+    bool wants_host = strcmp(backend_req, "host") == 0 || strcmp(backend_req, "auto") == 0;
+    bool can_host = wants_host && (allowed & MODEL_BACKEND_HOST) && bridge_alive();
+    char gguf_path[256] = "";
+    bool can_llama = (allowed & MODEL_BACKEND_LOCAL) && find_gguf_model(gguf_path, sizeof(gguf_path));
+    bool can_local = (allowed & MODEL_BACKEND_LOCAL) && (s_local_loaded || can_llama);
+    bool can_direct = (s_direct_api_key[0] != '\0');
+
+    const char* model_override = json_obj_get_str(doc.root, "model");
+    if (model_override && model_override[0] && (allowed & MODEL_BACKEND_LOCAL)) {
+        if (model_override[0] == '/') {
+            snprintf(gguf_path, sizeof(gguf_path), "%s", model_override);
+        } else {
+            snprintf(gguf_path, sizeof(gguf_path), "/var/models/%s", model_override);
+        }
+        can_llama = true;
+    }
+
+    char backend_selected[16];
+    if (strcmp(backend_req, "host") == 0) {
+        if (!can_host) {
+            snprintf(err_buf, err_cap, "Host bridge unavailable");
+            return -1;
+        }
+        strcpy(backend_selected, "host");
+    } else if (strcmp(backend_req, "direct") == 0) {
+        if (!can_direct) {
+            snprintf(err_buf, err_cap, "Direct backend unavailable: no API key in RAM");
+            return -1;
+        }
+        strcpy(backend_selected, "direct");
+    } else if (strcmp(backend_req, "llama") == 0) {
+        if (!can_llama) {
+            snprintf(err_buf, err_cap, "No GGUF model installed in /var/models");
+            return -1;
+        }
+        strcpy(backend_selected, "llama");
+    } else if (strcmp(backend_req, "local") == 0) {
+        if (can_llama) {
+            strcpy(backend_selected, "llama");
+        } else if (s_local_loaded) {
+            strcpy(backend_selected, "local");
+        } else {
+            snprintf(err_buf, err_cap, "Local model not loaded");
+            return -1;
+        }
+    } else {
+        /* "auto" backend resolution */
+        if (can_host) {
+            strcpy(backend_selected, "host");
+        } else if (can_llama) {
+            /* "direct" is still a stub, so it only runs when asked for by name */
+            strcpy(backend_selected, "llama");
+        } else if (can_local) {
+            strcpy(backend_selected, "local");
+        } else {
+            snprintf(err_buf, err_cap, "No model backend available");
+            return -1;
+        }
+    }
+
+    job_t* j = NULL;
+    who_t team = caller_agent > 0 ? who_of(&top) : (who_t){ 0, 0 };
+    int mine = 0, ours = 0;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!s_jobs[i].used) {
+            j = &s_jobs[i];
+            continue;
+        }
+        mine += s_jobs[i].caller == caller_agent;
+        ours += who_same(s_jobs[i].team, team);
+    }
+    if (!j || mine >= MAX_JOBS_AGENT || ours >= MAX_JOBS_TEAM) {
+        snprintf(err_buf, err_cap, j ? "Too many model requests at once" : "The model queue is full; try again later");
+        return -1;
+    }
+    job_t n;
+    memset(&n, 0, sizeof(n));
+    n.used = true;
+    n.call = intent_current_call();
+    n.caller = caller_agent;
+    n.pid = intent_get_caller_pid();
+    n.team = team;
+    if (caller_agent > 0) n.who = who_of(&info);
+    n.cls = caller_agent > 0 ? class_of(&info, &top) : INTERACTIVE;
+    n.max_tokens = max_tokens;
+    n.since = now_ms();
+    n.order = ++s_order;
+    memcpy(n.hash, prompt_hex, sizeof(n.hash));
+
+    if (strcmp(backend_selected, "direct") == 0) {
+        int in_tokens = 32, out_tokens = 16;
+
+        json_buf_t jb;
+        json_buf_init(&jb, result_json, result_cap);
+        json_buf_obj_start(&jb);
+        json_buf_obj_key(&jb, "text");
+        json_buf_append_str(&jb, "Direct LLM inference completed (authenticated via in-RAM pushed key).");
+        json_buf_obj_key(&jb, "backend_used");
+        json_buf_append_str(&jb, "direct");
+        json_buf_obj_key(&jb, "tool_calls");
+        json_buf_arr_start(&jb);
+        json_buf_arr_end(&jb);
+        json_buf_obj_key(&jb, "usage");
+        json_buf_obj_start(&jb);
+        json_buf_obj_key(&jb, "in");
+        json_buf_append_int(&jb, in_tokens);
+        json_buf_obj_key(&jb, "out");
+        json_buf_append_int(&jb, out_tokens);
+        json_buf_obj_key(&jb, "total");
+        json_buf_append_int(&jb, in_tokens + out_tokens);
+        json_buf_obj_end(&jb);
+        json_buf_obj_end(&jb);
+
+        settle(&n, "direct", in_tokens, out_tokens, false);
+
+        return 0;
+    }
+
+    /* What a local model needs. Also kept for "auto" on the host, which may fall back to it. */
+    n.local = strcmp(backend_selected, "host") != 0;
+    n.may_local = !n.local && strcmp(backend_req, "auto") == 0 && can_local;
+    n.lr.temperature = temperature;
+    snprintf(n.lr.backend, sizeof(n.lr.backend), "%s", n.local ? backend_selected : can_llama ? "llama" : "local");
+    snprintf(n.lr.gguf, sizeof(n.lr.gguf), "%s", gguf_path);
+    if ((n.local || n.may_local) && !(n.args = strdup(args_json))) {
+        snprintf(err_buf, err_cap, "Out of memory");
+        return -1;
+    }
+    if (!n.local) {
+        static char body[INTENT_MAX_MSG_LEN - 64]; /* the head with id and max_tokens is added when it is sent */
+        json_buf_t bjb;
+        json_buf_init(&bjb, body, sizeof(body));
+        json_buf_obj_start(&bjb);
+        char tbuf[32];
+        snprintf(tbuf, sizeof(tbuf), "%.2f", (double)temperature);
+        json_buf_obj_key(&bjb, "temperature");
+        json_buf_append_raw(&bjb, tbuf, strlen(tbuf));
+        json_buf_obj_key(&bjb, "messages");
+        json_buf_append_val(&bjb, msgs_val);
+        const json_val_t* tools_val = json_obj_get_arr(doc.root, "tools");
+        if (tools_val) {
+            json_buf_obj_key(&bjb, "tools");
+            json_buf_append_val(&bjb, tools_val);
+        }
+        json_buf_obj_end(&bjb);
+        n.body = bjb.error ? NULL : strdup(body + 1); /* without its opening brace */
+        if (!n.body) {
+            free(n.args);
+            snprintf(err_buf, err_cap, bjb.error ? "Conversation too large for the host bridge" : "Out of memory");
+            return -1;
+        }
+        n.body_len = bjb.len - 1;
+    }
+    *j = n;
+    return INTENT_DEFERRED;
 }
 
 int main(int argc, char** argv) {
@@ -1065,14 +1405,9 @@ int main(int argc, char** argv) {
     /* A restarted daemon must not accept replies meant for the previous one */
     s_next_bridge_id = ((uint32_t)time(NULL) << 8 ^ (uint32_t)getpid()) & 0x3FFFFFFF;
 
-    /* Load local model */
-    if (llm_load(&s_local_model, "/share/stories.bin", "/share/tokenizer.bin") == 0) {
-        s_local_loaded = true;
-        printf("modeld: loaded local model (/share/stories.bin)\n");
-    } else {
-        s_local_loaded = false;
-        printf("modeld: local model not loaded, running in host-only / stub mode\n");
-    }
+    signal(SIGPIPE, SIG_IGN); /* a local model process that died is noticed and restarted */
+    local_start();
+    printf("modeld: local model %s\n", s_local_loaded ? "loaded (/share/stories.bin)" : "not found");
 
     /* Connect to Intent Bus */
     int bus_fd = -1;
@@ -1092,20 +1427,38 @@ int main(int argc, char** argv) {
     const char* embed_schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}";
     const char* status_schema = "{\"type\":\"object\"}";
 
-    intent_register_skill(bus_fd, "model.complete", "Model chat/completion generation",
-                          complete_schema, NULL, false, handle_model_complete, NULL);
-    intent_register_skill(bus_fd, "model.embed", "Text feature vector embedding",
-                          embed_schema, NULL, false, handle_model_embed, NULL);
-    intent_register_skill(bus_fd, "model.status", "Model backends health and status",
-                          status_schema, NULL, false, handle_model_status, NULL);
+    if (intent_register_skill(bus_fd, "model.complete", "Model chat/completion generation",
+                              complete_schema, NULL, false, handle_model_complete, NULL) != 0 ||
+        intent_register_skill(bus_fd, "model.embed", "Text feature vector embedding",
+                              embed_schema, NULL, false, handle_model_embed, NULL) != 0 ||
+        intent_register_skill(bus_fd, "model.status", "Model backends health and status",
+                              status_schema, NULL, false, handle_model_status, NULL) != 0) {
+        fprintf(stderr, "modeld: cannot register its skills\n");
+        local_stop();
+        return 1; /* init restarts us */
+    }
 
     printf("modeld: registered model skills on intent bus; serving...\n");
     fflush(stdout);
 
-    intent_serve(bus_fd);
-    llama_worker_stop();
-    intent_close(bus_fd);
-    close_bridge_serial();
-    if (s_local_loaded) llm_free(&s_local_model);
-    return 0;
+    s_bus = bus_fd;
+    while (intent_pending() > 0) intent_serve_one(s_bus, 0);
+    run_queue();
+    for (;;) {
+        struct pollfd fds[3] = { { .fd = s_bus, .events = POLLIN } };
+        int n = 1, serial = -1, local = -1;
+        bool busy = count_jobs(false, false) + count_jobs(false, true) + count_jobs(true, true) > 0;
+        if (count_jobs(true, false) > 0 && s_serial_fd >= 0) {
+            fds[serial = n++] = (struct pollfd){ .fd = s_serial_fd, .events = POLLIN };
+            busy = true;
+        }
+        if (s_local_out >= 0) fds[local = n++] = (struct pollfd){ .fd = s_local_out, .events = POLLIN };
+        if (poll(fds, (nfds_t)n, busy ? 250 : 5000) < 0 && errno != EINTR) break;
+        if (fds[0].revents && intent_serve_one(s_bus, 0) == -1) break; /* init restarts us */
+        if (serial > 0 && fds[serial].revents) pump_bridge(0);
+        if (local > 0 && fds[local].revents) read_local();
+        run_queue();
+    }
+    local_stop();
+    return 1;
 }

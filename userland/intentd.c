@@ -172,6 +172,7 @@ typedef struct {
     char args_hash_hex[17];
     uint64_t start_ms;
     uint64_t timeout_ms;
+    uint64_t asked_ms;       /* the time the caller gives the call itself, once approved */
     bool pending_approval;
     uint32_t approval_id;
     char pending_body[INTENT_MAX_MSG_LEN];
@@ -732,6 +733,7 @@ static void handle_msg_call(int cslot, const struct intent_header* hdr, const ch
 
         cs->pending_approval = true;
         cs->approval_id = as->id;
+        cs->asked_ms = cs->timeout_ms;
         cs->timeout_ms = INTENT_APPROVAL_TIMEOUT;
 
         /* Write BUS_APPROVAL to audit log */
@@ -890,7 +892,7 @@ static bool resolve_approval_internal(uint32_t app_id, bool approved) {
 
             cs->pending_approval = false;
             cs->start_ms = get_now_ms();
-            cs->timeout_ms = INTENT_DEFAULT_TIMEOUT;
+            cs->timeout_ms = cs->asked_ms;
             forward_call_to_provider(call_slot);
         } else {
             char detail[64];

@@ -234,6 +234,12 @@ struct approval_state {
     int intentd_fd;
 };
 static struct approval_state g_approval;
+/* Requests of several agents can overlap. The one on screen is never replaced: a click meant for
+ * it must not approve another. The others wait here. */
+#define APPROVAL_WAITING 8
+static struct approval_state g_approval_next[APPROVAL_WAITING];
+static int g_approval_waiting;
+static uint64_t g_approval_shown_ms;
 static int g_approval_srv_fd = -1;
 static int g_approval_cl_fd = -1;
 static void wm_resolve_approval(int status);
@@ -2426,8 +2432,19 @@ static void draw_custom_cursor(gfx_surface_t* s, int x, int y, int type) {
     }
 }
 
+static void approval_show_next(void) {
+    if (g_approval.active || g_approval_waiting == 0) return;
+    g_approval = g_approval_next[0];
+    g_approval_waiting--;
+    memmove(&g_approval_next[0], &g_approval_next[1], sizeof(g_approval_next[0]) * (size_t)g_approval_waiting);
+    g_approval_shown_ms = get_now_ms();
+    add_dirty_rect(0, 0, screen_w, screen_h);
+}
+
 static void wm_resolve_approval(int status) {
     if (!g_approval.active) return;
+    /* Nobody has read it yet: this click or key was meant for what was there before */
+    if (status != APPROVAL_STATUS_DENY && get_now_ms() - g_approval_shown_ms < 400) return;
     if (g_approval.intentd_fd >= 0) {
         struct approval_msg_header hdr;
         hdr.len = sizeof(hdr) + sizeof(struct approval_msg_resolve);
@@ -2447,6 +2464,7 @@ static void wm_resolve_approval(int status) {
 
 /* Compositing Engine */
 static void composite_screen(void) {
+    approval_show_next();
     static int s_last_ks_state = 0;
     int cur_ks = agent_killswitch_state();
     if (cur_ks != s_last_ks_state) {
@@ -2894,6 +2912,7 @@ int main(int argc, char** argv) {
                 peerinfo_t peer;
                 if (sock_peerinfo(cl_fd, &peer) == 0 && peer.agent_id == 0) {
                     if (g_approval_cl_fd >= 0) close(g_approval_cl_fd);
+                    g_approval.active = g_approval_waiting = 0; /* a new bus daemon knows none of these */
                     fcntl(cl_fd, F_SETFL, fcntl(cl_fd, F_GETFL, 0) | O_NONBLOCK);
                     g_approval_cl_fd = cl_fd;
                 } else {
@@ -2910,22 +2929,32 @@ int main(int argc, char** argv) {
                 if (a_hdr.type == APPROVAL_MSG_REQUEST) {
                     struct approval_msg_request req;
                     if (read(g_approval_cl_fd, &req, sizeof(req)) == (int)sizeof(req)) {
-                        g_approval.active = 1;
-                        g_approval.approval_id = req.approval_id;
-                        g_approval.agent_id = req.agent_id;
-                        strncpy(g_approval.agent_name, req.agent_name, sizeof(g_approval.agent_name) - 1);
-                        strncpy(g_approval.skill, req.skill, sizeof(g_approval.skill) - 1);
-                        strncpy(g_approval.args_summary, req.args_summary, sizeof(g_approval.args_summary) - 1);
-                        strncpy(g_approval.args_hash, req.args_hash, sizeof(g_approval.args_hash) - 1);
+                        struct approval_state ap;
+                        memset(&ap, 0, sizeof(ap));
+                        ap.active = 1;
+                        ap.approval_id = req.approval_id;
+                        ap.agent_id = req.agent_id;
+                        strncpy(ap.agent_name, req.agent_name, sizeof(ap.agent_name) - 1);
+                        strncpy(ap.skill, req.skill, sizeof(ap.skill) - 1);
+                        strncpy(ap.args_summary, req.args_summary, sizeof(ap.args_summary) - 1);
+                        strncpy(ap.args_hash, req.args_hash, sizeof(ap.args_hash) - 1);
                         uint32_t t_ms = req.timeout_ms > 0 ? req.timeout_ms : 30000;
-                        g_approval.expires_ms = get_now_ms() + t_ms;
-                        g_approval.focused_btn = 0;
-                        g_approval.intentd_fd = g_approval_cl_fd;
-                        add_dirty_rect(0, 0, screen_w, screen_h);
+                        ap.expires_ms = get_now_ms() + t_ms;
+                        ap.focused_btn = 0;
+                        ap.intentd_fd = g_approval_cl_fd;
+                        /* When all places are taken it stays pending at the bus, which denies it in time */
+                        if (g_approval_waiting < APPROVAL_WAITING) g_approval_next[g_approval_waiting++] = ap;
                     }
                 } else if (a_hdr.type == APPROVAL_MSG_CANCEL) {
                     struct approval_msg_cancel can;
                     if (read(g_approval_cl_fd, &can, sizeof(can)) == (int)sizeof(can)) {
+                        for (int i = 0; i < g_approval_waiting; i++)
+                            if (g_approval_next[i].approval_id == can.approval_id) {
+                                g_approval_waiting--;
+                                memmove(&g_approval_next[i], &g_approval_next[i + 1],
+                                        sizeof(g_approval_next[0]) * (size_t)(g_approval_waiting - i));
+                                break;
+                            }
                         if (g_approval.active && g_approval.approval_id == can.approval_id) {
                             g_approval.active = 0;
                             add_dirty_rect(0, 0, screen_w, screen_h);

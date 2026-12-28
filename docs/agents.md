@@ -91,6 +91,12 @@ When an existing agent invokes `agent_create()` to delegate tasks to a sub-agent
 
 Any attempt to widen privileges returns `-EACCES` and logs an audit security event.
 
+Budgets are narrowed too: a child gets no more of any limit than its parent has, and its tokens and network bytes also count against every agent above it. An agent may have 4 running children, at most 3 levels deep. Killing an agent kills its children.
+
+### 3.4 Guarded Paths
+
+No agent may access `/var/lib/undo` and `/var/lib/agentd` or change `/etc/myos`, whatever its prefixes are, and none may move or remove a folder above them. The match ignores case, as FAT does. See [the agentic layer](agentic.md).
+
 ---
 
 ## 4. Resource Budgets & Accounting

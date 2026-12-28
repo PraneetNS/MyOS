@@ -187,11 +187,96 @@ static int path_matches_prefix(const char* path, const char* prefix) {
     return 0;
 }
 
+/* Places that decide what agents may do or that can reverse what they did. No agent reaches
+ * them, however wide its prefixes are. FAT names ignore case, so this match does too. */
+static const struct { const char* path; int hide; } s_guarded[] = {
+    { "/var/lib/undo", 1 },   /* copies of files from before agents changed them */
+    { "/var/lib/agentd", 1 }, /* the user's approvals of standing agents */
+    { "/etc/myos", 0 },       /* trusted apps and desktop settings */
+};
+
+static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+/* above: also match folders that contain a guarded one, for calls that move or remove them */
+static int path_guarded(const char* path, int write, int above) {
+    for (size_t i = 0; i < sizeof(s_guarded) / sizeof(s_guarded[0]); i++) {
+        const char* g = s_guarded[i].path;
+        size_t n = 0;
+        if (!write && !s_guarded[i].hide) continue;
+        while (g[n] && lower(path[n]) == g[n]) n++;
+        if (!g[n] && (path[n] == '\0' || path[n] == '/')) return 1;
+        if (above && path[n] == '\0' && (g[n] == '/' || n <= 1)) return 1;
+    }
+    return 0;
+}
+
+/* Budgets of a team are shared: what a helper uses also counts against every agent above it.
+ * The parent links form no loops, because an ended agent's slot is only reused after its
+ * helpers have ended and links to it are cleared. The bound is a second safety. */
+static uint32_t chain_left(const agent_t* ag, int net) {
+    uint32_t left = 0x7FFFFFFF;
+    for (int i = 0; ag && i < AGENT_MAX_DEPTH; i++) {
+        uint32_t max = net ? ag->budget.max_net_bytes : ag->budget.max_tokens;
+        uint32_t used = net ? ag->usage.net_bytes_used : ag->usage.tokens_used;
+        if (max > 0) {
+            uint32_t l = used >= max ? 0 : max - used;
+            if (l < left) left = l;
+        }
+        ag = agent_get_by_id(ag->parent_agent_id);
+    }
+    return left;
+}
+
+/* Returns 1 when the agent or one above it is now over its budget */
+static int chain_charge(agent_t* ag, uint32_t n, int net, uint32_t* used_out, uint32_t* max_out) {
+    int exceeded = 0;
+    for (int i = 0; ag && i < AGENT_MAX_DEPTH; i++) {
+        uint32_t* used = net ? &ag->usage.net_bytes_used : &ag->usage.tokens_used;
+        uint32_t max = net ? ag->budget.max_net_bytes : ag->budget.max_tokens;
+        *used = *used + n < *used ? UINT32_MAX : *used + n;
+        if (max > 0 && *used > max && !exceeded) {
+            exceeded = 1;
+            *used_out = *used;
+            *max_out = max;
+        }
+        ag = agent_get_by_id(ag->parent_agent_id);
+    }
+    return exceeded;
+}
+
+/* A helper gets no more of any resource than its parent has. 0 means unlimited. */
+static int narrow_budget(agent_budget_t* b, const agent_t* parent) {
+    uint32_t tokens = chain_left(parent, 0), net = chain_left(parent, 1);
+    if (tokens == 0) return -EDQUOT;
+    if (net == 0) net = 1;
+    uint32_t* c = (uint32_t*)b;
+    const uint32_t* p = (const uint32_t*)&parent->budget;
+    for (size_t i = 0; i < sizeof(*b) / sizeof(uint32_t); i++)
+        if (p[i] > 0 && (c[i] == 0 || c[i] > p[i])) c[i] = p[i];
+    if (tokens < 0x7FFFFFFF && (b->max_tokens == 0 || b->max_tokens > tokens)) b->max_tokens = tokens;
+    if (net < 0x7FFFFFFF && (b->max_net_bytes == 0 || b->max_net_bytes > net)) b->max_net_bytes = net;
+    return 0;
+}
+
+/* Limits on how deep and how wide one agent's helpers may go */
+static const char* team_limit(const agent_t* parent) {
+    int depth = 1, helpers = 0;
+    for (const agent_t* a = parent; a && a->parent_agent_id > 0 && depth < AGENT_MAX_DEPTH; depth++)
+        a = agent_get_by_id(a->parent_agent_id);
+    if (depth >= AGENT_MAX_DEPTH) return "agent_create: helpers nested too deep";
+    for (int i = 0; i < MAX_AGENTS; i++)
+        if (s_agents[i].in_use && s_agents[i].state != AGENT_STATE_KILLED && s_agents[i].parent_agent_id == parent->id)
+            helpers++;
+    return helpers >= AGENT_MAX_HELPERS ? "agent_create: too many helpers" : NULL;
+}
+
 int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_budget_t* budget, int owner_pid, int parent_agent_id) {
     if (!name || !caps || !budget) return -EINVAL;
     if (caps->syscall_profile > AGENT_SC_PROFILE_MAX) return -EINVAL;
 
     kmutex_lock(&s_agent_lock);
+
+    agent_budget_t limits = *budget;
 
     /* Delegation check: if created by an agent, verify CAP_SPAWN and narrowing */
     if (parent_agent_id > 0) {
@@ -418,6 +503,16 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
                           agent_sc_profile_name(parent->caps.syscall_profile));
             return -EACCES;
         }
+
+        const char* limit = team_limit(parent);
+        int berr = limit ? 0 : narrow_budget(&limits, parent);
+        if (limit || berr < 0) {
+            kmutex_unlock(&s_agent_lock);
+            if (!limit) limit = "agent_create: no tokens left to share";
+            agent_audit_log(parent_agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, limit);
+            serial_printf("[agent %d] DENIED: %s\n", parent_agent_id, limit);
+            return berr < 0 ? berr : -EAGAIN;
+        }
     }
 
     int slot = -1;
@@ -450,6 +545,9 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
 
     agent_t* ag = &s_agents[slot];
     memset(ag, 0, sizeof(agent_t));
+    /* Ended helpers of the slot's last owner must not count as helpers of the new one */
+    for (int i = 0; i < MAX_AGENTS; i++)
+        if (s_agents[i].parent_agent_id == slot + 1) s_agents[i].parent_agent_id = 0;
     ag->id = slot + 1;
     kstrncpy(ag->name, name, AGENT_NAME_MAX - 1);
     ag->name[AGENT_NAME_MAX - 1] = '\0';
@@ -474,7 +572,7 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
             ag->caps.model_backends = MODEL_BACKEND_ALL;
         }
     }
-    ag->budget = *budget;
+    ag->budget = limits;
     if (ag->budget.max_threads == 0) ag->budget.max_threads = 16;
     ag->usage.cpu_ticks = 0;
     ag->usage.mem_pages = 0;
@@ -569,6 +667,12 @@ int agent_kill_kernel(int agent_id) {
             sig_send(proc, SIGKILL);
         }
     }
+
+    /* Its helpers end with it. No new one can appear: creating needs a running parent. The
+     * recursion is at most AGENT_MAX_DEPTH deep. */
+    for (int i = 0; i < MAX_AGENTS; i++)
+        if (s_agents[i].in_use && s_agents[i].state != AGENT_STATE_KILLED && s_agents[i].parent_agent_id == agent_id)
+            agent_kill_kernel(s_agents[i].id);
 
     tmpfs_reclaim_agent(agent_id);
     kmutex_lock(&s_agent_lock);
@@ -804,7 +908,10 @@ int agent_check_access(process_t* p, uint32_t cap_bit, const char* path, const c
         vfs_path_canonical(path, p->cwd, canon, sizeof(canon));
 
         int ok = 0;
-        if (cap_bit == CAP_FS_READ) {
+        int above = op_name && (kstrncmp(op_name, "rename", 6) == 0 || kstrncmp(op_name, "rmdir", 6) == 0);
+        if ((cap_bit == CAP_FS_READ || cap_bit == CAP_FS_WRITE) && path_guarded(canon, cap_bit == CAP_FS_WRITE, above)) {
+            ok = 0;
+        } else if (cap_bit == CAP_FS_READ) {
             for (uint32_t i = 0; i < ag->caps.num_fs_read && i < MAX_PATH_RULES; i++) {
                 if (path_matches_prefix(canon, ag->caps.fs_read[i].prefix)) {
                     ok = 1; break;
@@ -1047,10 +1154,8 @@ int agent_charge_tokens(int agent_id, uint32_t tokens) {
         return -ENOENT;
     }
 
-    ag->usage.tokens_used += tokens;
-    int exceeded = (ag->budget.max_tokens > 0 && ag->usage.tokens_used > ag->budget.max_tokens);
-    uint32_t used = ag->usage.tokens_used;
-    uint32_t max = ag->budget.max_tokens;
+    uint32_t used = 0, max = 0;
+    int exceeded = chain_charge(ag, tokens, 0, &used, &max);
     kmutex_unlock(&s_agent_lock);
 
     if (exceeded) {
@@ -1079,14 +1184,7 @@ int agent_tokens_left(int agent_id) {
         return -ENOENT;
     }
 
-    int left;
-    if (ag->budget.max_tokens == 0) {
-        left = 0x7FFFFFFF;
-    } else if (ag->usage.tokens_used >= ag->budget.max_tokens) {
-        left = 0;
-    } else {
-        left = (int)(ag->budget.max_tokens - ag->usage.tokens_used);
-    }
+    int left = (int)chain_left(ag, 0);
     kmutex_unlock(&s_agent_lock);
     return left;
 }
@@ -1106,10 +1204,8 @@ int agent_charge_net(int agent_id, uint32_t bytes) {
         return -ENOENT;
     }
 
-    ag->usage.net_bytes_used += bytes;
-    int exceeded = (ag->budget.max_net_bytes > 0 && ag->usage.net_bytes_used > ag->budget.max_net_bytes);
-    uint32_t used = ag->usage.net_bytes_used;
-    uint32_t max = ag->budget.max_net_bytes;
+    uint32_t used = 0, max = 0;
+    int exceeded = chain_charge(ag, bytes, 1, &used, &max);
     kmutex_unlock(&s_agent_lock);
 
     if (exceeded) {
@@ -1138,14 +1234,7 @@ int agent_net_left(int agent_id) {
         return -ENOENT;
     }
 
-    int left;
-    if (ag->budget.max_net_bytes == 0) {
-        left = 0x7FFFFFFF;
-    } else if (ag->usage.net_bytes_used >= ag->budget.max_net_bytes) {
-        left = 0;
-    } else {
-        left = (int)(ag->budget.max_net_bytes - ag->usage.net_bytes_used);
-    }
+    int left = (int)chain_left(ag, 1);
     kmutex_unlock(&s_agent_lock);
     return left;
 }

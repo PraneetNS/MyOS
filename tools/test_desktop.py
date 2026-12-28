@@ -226,6 +226,17 @@ def test_assistant(work, disk):
         d.settle(3)
         d.shot("a-answer")
 
+        # Take the note back with the button, then have it written again
+        d.act("assistant", "Undo changes")
+        d.until("undone", lambda: "line two" not in d.run("cat /home/out/note.txt"))
+        d.settle(0.5)
+        d.shot("a2-undone")
+        check('"Undo changes"' not in d.tree("assistant"), "the undo button is still there")
+        d.act("assistant", "Message", "set_text", "save a note")
+        d.act("assistant", "Send")
+        d.until("note saved again", lambda: "line two" in d.run("cat /home/out/note.txt"))
+        d.settle(3)
+
         # A delete needs the trusted dialog: first refuse, then allow with the mouse
         d.act("assistant", "Message", "set_text", "delete it")
         d.act("assistant", "Send")
@@ -260,6 +271,37 @@ def test_assistant(work, disk):
         d.until("paused", lambda: '"Resume"' in d.tree("agents"))
         d.act("agents", "Resume")
         d.until("resumed", lambda: '"Pause"' in d.tree("agents"))
+
+        # A standing agent: the app only asks, and the trusted dialog approves
+        d.run("mkdir /home/agents; echo 'goal=do nothing' > /home/agents/idle.agent; echo 'every=1h' >> /home/agents/idle.agent; "
+              "echo 'read=/home/data' >> /home/agents/idle.agent")
+        d.act("agents", "Standing")
+        d.until("standing agent listed", lambda: '"idle"' in d.tree("agents") and '"Approve"' in d.tree("agents"))
+        d.shot("c3-standing")
+        d.act("agents", "Approve")
+        d.until("approval", lambda: "standing.approve" in d.run("intentctl approvals"))
+        d.settle(0.8)
+        d.shot("c4-standing-approval")
+        check("needs approval" in d.run("agentd list"), "approved before the user agreed")
+        d.click((sw - 460) // 2 + 215, (sh - 240) // 2 + 197)
+        d.until("approved", lambda: "waiting" in d.run("agentd list") and '"Withdraw"' in d.tree("agents"))
+        d.shot("c5-approved")
+
+        # Two requests at once: a click answers the one on screen, never one that arrived later
+        d.run("echo one > /home/out/d1.txt; echo two > /home/out/d2.txt")
+        for n in (1, 2):
+            d.run(f"intentctl call fs.delete '{{\"path\":\"/home/out/d{n}.txt\"}}' &")
+            d.settle(1)
+        d.until("both wait", lambda: d.run("intentctl approvals").count("fs.delete") >= 2)
+        d.shot("c6-two-approvals")
+        d.click((sw - 460) // 2 + 215, (sh - 240) // 2 + 197)
+        d.until("the first is deleted", lambda: "d1.txt" not in d.run("ls /home/out"))
+        check("d2.txt" in d.run("ls /home/out"), "one click approved two requests")
+        d.settle(0.8)
+        d.shot("c7-second-approval")
+        d.key("esc")
+        d.until("the second is refused", lambda: "fs.delete" not in d.run("intentctl approvals"))
+        check("d2.txt" in d.run("ls /home/out"), "a refused delete went through")
 
         # Closing the window ends its agent
         d.run(f"wmctl close {d.window('assistant')[0]}")
