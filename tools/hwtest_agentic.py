@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -166,8 +167,9 @@ class Model:
         env = dict(os.environ, ANTHROPIC_API_KEY="test-key", ANTHROPIC_BASE_URL=f"http://127.0.0.1:{self.srv.server_port}")
         env.pop("ANTHROPIC_MODEL", None)
         env.pop("ANTHROPIC_EFFORT", None)
+        self.log = tempfile.TemporaryFile("w+")
         self.bridge = subprocess.Popen([sys.executable, os.path.join(HERE, "hostbridge.py"), "--port", str(self.port),
-                                        "--backend", "anthropic"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, env=env)
+                                        "--backend", "anthropic"], stdout=self.log, stderr=subprocess.STDOUT, env=env)
         self.qemu = ["-serial", f"tcp:127.0.0.1:{self.port}"]
 
     def __enter__(self):
@@ -177,6 +179,9 @@ class Model:
     def __exit__(self, *exc):
         self.bridge.kill()
         self.srv.shutdown()
+        if exc[0]:
+            self.log.seek(0)
+            print("--- bridge log ---\n" + "".join(self.log.readlines()[-20:]))
 
     def asked(self, word):
         """Requests of conversations that start with a goal containing the word"""
@@ -446,7 +451,8 @@ class Traffic:
 
     def __init__(self):
         self.now, self.most, self.order, self.lock = 0, 0, [], threading.Lock()
-        self.gate = threading.Event()  # answers wait while this is not set
+        self.gate = threading.Event()  # answers wait while this is not set, unless one() lets them go
+        self.turns = threading.Semaphore(0)
         self.gate.set()
 
     def script(self, step, last, body):
@@ -455,11 +461,21 @@ class Traffic:
             self.now += 1
             self.most = max(self.most, self.now)
             self.order.append(tag)
-        self.gate.wait(45)
-        time.sleep(0.2)
+        end = time.monotonic() + 45
+        while not self.gate.is_set() and not self.turns.acquire(timeout=0.05) and time.monotonic() < end:
+            pass
         with self.lock:
             self.now -= 1
         return f"ANSWER-{tag}", []
+
+
+    def one(self):
+        """Let one answer go and wait for the request that takes its place, if any"""
+        before = len(self.order)
+        self.turns.release()
+        end = time.monotonic() + 2 * SLOW
+        while len(self.order) == before and time.monotonic() < end:
+            time.sleep(0.05)
 
 
 def test_queue(g, model, traffic):
@@ -469,7 +485,12 @@ def test_queue(g, model, traffic):
         return g.run(f"{who}/bin/intentctl.elf call model.complete '{text}'" + ("" if wait else " &"))
 
     def status():
-        return json.loads(re.search(r'\{"backends.*\}', g.call(0, "model.status")).group(0))
+        for _ in range(5):
+            try:
+                return json.loads(re.search(r'\{"backends.*\}', g.call(0, "model.status")).group(0))
+            except (AttributeError, ValueError):
+                pass  # a kernel message was printed in the middle of it
+        raise AssertionError("model.status gives no answer")
 
     a, b, c, d = (g.agent(n, "--bus-call model.") for n in "abcd")
     person = g.agent("person", "--bus-call model.", "--principal assistant")
@@ -481,21 +502,23 @@ def test_queue(g, model, traffic):
     ask_model(b, "b0", wait=False)
     ask_model(c, "c0", wait=False)
     ask_model(d, "d0", wait=False)
-    g.until("a third one goes out", lambda: "b0" in traffic.order)
-    st = status()
-    check(st["in_flight"] == 3 and st["queue_depth"] == 4 and st["waiting"]["normal"] == 4, f"status: {st}")
+    g.until("a third one goes out", lambda: len(traffic.order) == 3)
+    check(sorted(t[0] for t in traffic.order)[:2] == ["a", "a"], f"agent a has more than its share: {traffic.order}")
+    st = g.until("the others wait", lambda: (lambda s: s if s["queue_depth"] == 4 else None)(status()))
+    check(st["in_flight"] == 3 and st["waiting"]["normal"] == 4, f"status: {st}")
     t0 = time.monotonic()
     ask_model(person, "person", wait=False)
     g.until("the person is served at once", lambda: "person" in traffic.order, timeout=9)
     check(time.monotonic() - t0 < 10 * SLOW, "a person had to wait for other agents")
     check(traffic.now <= 4, "too many at the bridge")
     check("too many" in ask_model(a, "a4").lower(), "one agent may fill the queue")
+    while len(traffic.order) < 8 and time.monotonic() - t0 < 60 * SLOW:
+        traffic.one() # one at a time, so that the order here is the order in which modeld sent them
     traffic.gate.set()
-    g.until("all are served", lambda: len(traffic.order) == 8, timeout=40)
     order = traffic.order
     # The four of agent a may have reached modeld in any order; the last two of them must wait for the others
     third = [i for i, tag in enumerate(order) if tag[0] == "a"][2]
-    check(max(order.index("c0"), order.index("d0")) < third, f"not in turn: {order}")
+    check(max(order.index(t) for t in ("b0", "c0", "d0")) < third, f"not in turn: {order}")
     check(traffic.most == 4, f"{traffic.most} at the same time")
     g.until("the queue is empty", lambda: status()["in_flight"] == 0)
 
@@ -513,7 +536,7 @@ def test_queue(g, model, traffic):
     g.until("the third is dropped", lambda: status()["queue_depth"] == 0)
     traffic.gate.set()
     g.until("the bridge is idle", lambda: status()["in_flight"] == 0)
-    check("g2" not in traffic.order, "a request of an ended agent went out")
+    check(sum(t[0] == "g" for t in traffic.order) == 2, "a request of an ended agent went out")
 
     # A model that is stuck does not stop the daemon
     pids = [l.split()[0] for l in g.run("ps").splitlines() if "modeld.elf" in l]
