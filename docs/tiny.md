@@ -103,6 +103,8 @@ sockets fail with `EAFNOSUPPORT`. Limits are in `src/config.h`: 16 processes, 32
 - A system call that cannot get memory returns an error.
 - A process that touches memory that cannot be provided is ended. In the small build it is the largest
   process instead, but never process 1.
+  The normal build still ends the process that asked. With 10 and 12 MB it now keeps running with some of its
+  daemons ended, but with 8 MB that process can be init, and then the system halts.
 - If that happens inside a system call, the kernel may hold locks. It then maps a scratch page, finishes the
   call, and ends the process on the way out. The last 8 frames are kept back for this. A read of many
   megabytes on a file system other than FAT could still use them up. That case was not tested.
