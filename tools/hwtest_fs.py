@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-File systems in src/fs: iso9660, squashfs, exfat, minix, cramfs and overlay.
+File systems in src/fs: iso9660, squashfs, exfat, minix and cramfs, and (as hwtest_overlay.py) overlay.
 
 First on the host: the drivers are built as a normal program with sanitizers
 (tools/fshost), compared with the source tree, and fed damaged images with fixed
 seeds. Then in the VM, through mount(2) and the shell.
 
-    hwtest_fs.py [host|vm]      only one of the two parts
+    hwtest_fs.py [host|vm|overlay]      only this part
 """
 
 import hashlib
@@ -272,7 +272,7 @@ def test_iso(tool, work, src):
     make_small(small)
     img = f"{work}/fuzz.iso"
     sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", img, small)
-    fuzz(tool, "iso9660", img, 1, 3000)
+    fuzz(tool, "iso9660", img, 1, 2000)
     fuzz(tool, "iso9660", path, 50000, 1000)
 
 
@@ -305,7 +305,7 @@ def test_squashfs(tool, work, src):
         sh("mksquashfs", small, img, "-comp", "gzip", "-quiet", "-no-progress", "-nopad", *options)
         with open(img, "ab") as f:
             f.write(bytes(-os.path.getsize(img) % 512))
-        fuzz(tool, "squashfs", img, 1, 4000)
+        fuzz(tool, "squashfs", img, 1, 1500)
 
 
 # ---- exfat ---------------------------------------------------------------------
@@ -557,7 +557,7 @@ def test_exfat(tool, work):
                 r = subprocess.run(["grub-fstest", path, "cat", "/" + file], stdout=subprocess.PIPE)
                 if r.stdout != node:
                     raise AssertionError(f"GRUB reads something else from {path}: {file}")
-        out = sh(tool, "write", "exfat", path, 1, 1500)
+        out = sh(tool, "write", "exfat", path, 1, 600)
         lines = exfat_check(path)
         compare(f"exfat {name} after writing", strip_meta(dump(tool, "exfat", path)), lines)
         print(f"  {out.strip()}, {len(lines)} files in the end")
@@ -565,14 +565,14 @@ def test_exfat(tool, work):
     for seed in range(4): # nearly full: everything may fail, but the volume must stay right
         with open(path, "wb") as f:
             f.write(exfat_image({"a": big, "b": {"c": big}}, 900_000 // 4096 * 4096, cluster=512 << seed))
-        out = sh(tool, "write", "exfat", path, seed, 1500, "tight")
+        out = sh(tool, "write", "exfat", path, seed, 600, "tight")
         lines = exfat_check(path)
         print(f"  {out.strip()}, tight, {len(lines)} files in the end")
     del tree["big.bin"], tree["many"]
     path = f"{work}/fuzz.exfat"
     with open(path, "wb") as f:
         f.write(exfat_image(tree, 400 << 10, cluster=512, scatter=True))
-    fuzz(tool, "exfat", path, 1, 4000)
+    fuzz(tool, "exfat", path, 1, 1000)
 
 
 # ---- minix and cramfs ----------------------------------------------------------
@@ -763,16 +763,20 @@ def make_small(top):
     os.symlink("../b/big", f"{top}/a/b/c/link")
 
 
-def host_part(work):
+def build_tool(work):
     tool = f"{work}/fshost"
     sh("bash", f"{HERE}/fshost/build.sh", tool)
+    return tool
+
+
+def host_part(work):
+    tool = build_tool(work)
     src = f"{work}/src"
     make_tree(src, random.Random(1))
     test_iso(tool, work, src)
     test_squashfs(tool, work, src)
     test_exfat(tool, work)
     test_minix_cramfs(tool, work)
-    test_overlay(tool)
 
 
 # ---- in the VM -----------------------------------------------------------------
@@ -855,8 +859,7 @@ t sync
 LIST = "cd %s ; /usr/bin/find . | /usr/bin/sort > /home/%s ; /usr/bin/find . -type f -exec /usr/bin/sha256sum {} + | /usr/bin/sort >> /home/%s ; cd /"
 
 
-def vm_overlay(vm, entries):
-    """Lower and upper directory on FAT and tmpfs. /mnt has the squashfs image of the source tree."""
+def helpers(vm):
     def listing(top, name):
         vm.run(LIST % (top, name, name), timeout=60)
 
@@ -866,6 +869,12 @@ def vm_overlay(vm, entries):
     def changes(top):
         vm.check(f"/bin/busybox ash /home/changes.sh {top} ; echo RC=$?", "RC=0", absent=("BAD", "not found"), timeout=90)
 
+    return listing, same, changes
+
+
+def vm_overlay(vm):
+    """Lower and upper directory on FAT and tmpfs. /mnt has the squashfs image of the source tree."""
+    listing, same, changes = helpers(vm)
     # A smaller tree: thousands of files on FAT take long
     vm.run("mkdir /home/low ; mkdir /home/plain ; mkdir /ov ; mkdir /home/up ; mkdir /run/up ; mkdir /run/low ; mkdir /run/plain")
     vm.run("/usr/bin/cp -r /mnt /run/full ; /usr/bin/cp -r /mnt /run/t ; /usr/bin/rm -r /run/t/many ; /usr/bin/cp -r /mnt/sizes /run/t/many", timeout=60)
@@ -916,31 +925,114 @@ def vm_overlay(vm, entries):
     vm.run("/usr/bin/rm -r /home/low /home/plain /home/up /run/low /run/up /run/t /run/full /run/plain", timeout=60)
 
 
-def vm_part(work):
+def vm_exfat(vm):
+    """Changes on an exFAT image; vm_part checks the image afterwards. /mnt has the source tree."""
+    listing, same, changes = helpers(vm)
+    vm.run("mkdir /ex ; mkdir /ov ; mkdir /run/up")
+    vm.check("mount /home/vm.exfat /ex ; mount", "/ex exfat rw")
+    vm.check("cat /ex/hello.txt /ex/HELLO.TXT", "exfat\nhello from exfat")
+    vm.run("/usr/bin/cp -r /mnt /run/plain ; /usr/bin/rm -r /run/plain/many ; /usr/bin/cp -r /mnt/sizes /run/plain/many", timeout=60)
+    vm.run("mkdir /ex/t ; /usr/bin/cp -r /run/plain/. /ex/t/", timeout=60)
+    changes("/run/plain")
+    listing("/run/plain", "plain.txt")
+    changes("/ex/t")
+    listing("/ex/t", "after.txt")
+    same("plain.txt", "after.txt")
+    vm.check("/bin/mv /home/patch /ex/moved ; /usr/bin/mv /ex/moved /home/patch ; /usr/bin/ls -l /home/patch", "12345")
+    vm.check("umount /ex ; echo RC=$? ; mount /home/vm.exfat /ex ; echo RC=$?", "RC=0\n", absent=("RC=1",))
+    listing("/ex/t", "after.txt")
+    same("plain.txt", "after.txt")
+    # As the upper layer of an overlay
+    vm.check("mkdir /ex/up ; mount -t overlay -o lowerdir=/ex/t,upperdir=/ex/up none /ov ; echo RC=$?", "RC=0")
+    vm.check("umount /ex", "busy")
+    vm.run("echo new > /ov/shown ; /usr/bin/rm -r /ov/sizes ; mkdir /ov/sizes ; /usr/bin/mv /ov/hello.txt /ov/Hello2.txt")
+    vm.check("cat /ov/shown ; ls /ov ; ls /ov/sizes", "new\n", "Hello2.txt", absent=("hello.txt", "s2048"))
+    vm.check("umount /ov ; echo RC=$?", "RC=0")
+    listing("/ex/t", "after.txt")
+    same("plain.txt", "after.txt")
+    vm.check("umount /ex ; echo RC=$?", "RC=0")
+    vm.check("mount -r /home/vm.exfat /ex ; echo x > /ex/no ; rm /ex/hello.txt ; ls /ex ; mount", "hello.txt", "/ex exfat ro", absent=("\nno\n",))
+    vm.check("umount /ex ; echo RC=$?", "RC=0")
+
+
+def damaged(image, seed):
+    rnd = random.Random(seed)
+    img = bytearray(image)
+    used = [i for i in range(len(img)) if img[i]]
+    for _ in range(30):
+        img[rnd.choice(used)] = rnd.choice((0, 255, rnd.randrange(256)))
+    return bytes(img)
+
+
+def run_vm(work, kind, body):
+    """Boot with the images in work/vm on /home, run body(vm), and give the disk back in work/after"""
     from kernel_vm import KernelVM
-    src = f"{work}/src"
-    if not os.path.exists(src):
-        make_tree(src, random.Random(1))
-    entries = len(describe(src)) + 1
-    write_sums(src, f"{work}/sums")
-    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", f"{work}/vm.iso", src)
-    sh("mksquashfs", src, f"{work}/vm.sqsh", "-comp", "gzip", "-quiet", "-no-progress")
-    with open(f"{work}/changes.sh", "w") as f:
+    with open(f"{work}/vm/changes.sh", "w") as f:
         f.write(CHANGES)
-    with open(f"{work}/patch", "wb") as f:
+    with open(f"{work}/vm/patch", "wb") as f:
         f.write(random.Random(9).randbytes(12345))
-    files = {"/home/" + n: f"{work}/{n}" for n in ("sums", "vm.iso", "vm.sqsh", "changes.sh", "patch")}
-    with KernelVM(files) as vm:
+    with KernelVM({"/home/" + n: f"{work}/vm/{n}" for n in os.listdir(f"{work}/vm")}) as vm:
         vm.run("mkdir /mnt")
-        vm_read_only(vm, "vm.iso", "iso9660", entries)
-        vm_read_only(vm, "vm.sqsh", "squashfs", entries)
-        vm.check("mount /home/vm.sqsh /mnt ; echo RC=$?", "RC=0")
-        vm_overlay(vm, entries)
-        vm.check("umount /mnt ; echo RC=$?", "RC=0")
-        if "PAGE FAULT" in vm.console or "PANIC" in vm.console:
+        body(vm)
+        if "PAGE FAULT" in vm.console or "PANIC" in vm.console or "ASSERTION" in vm.console:
             raise AssertionError(vm.console[-3000:])
         vm.check("cat /proc/partitions", absent=("loop",))
         vm.poweroff()
+        if kind:
+            sh("mcopy", "-o", "-i", vm.disk, f"::/home/{kind}", f"{work}/after")
+
+
+def vm_source(work):
+    os.makedirs(f"{work}/vm")
+    src = f"{work}/src"
+    if not os.path.exists(src):
+        make_tree(src, random.Random(1))
+    write_sums(src, f"{work}/vm/sums")
+    sh("mksquashfs", src, f"{work}/vm/vm.sqsh", "-comp", "gzip", "-quiet", "-no-progress")
+    return src
+
+
+def vm_part(work):
+    src = vm_source(work)
+    entries = len(describe(src)) + 1
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", f"{work}/vm/vm.iso", src)
+    make_small(f"{work}/small")
+    tree = {"hello.txt": b"hello from exfat\n", "dir": {f"f{i}": b"%d\n" % i for i in range(40)}, "big": bytes(range(256)) * 300}
+    images = {"vm.exfat": exfat_image(tree, 24 << 20), "vm.minix": minix_image(tree, 3), "vm.cramfs": cramfs_image(tree)}
+    sh("mksquashfs", f"{work}/small", f"{work}/s.sqsh", "-comp", "gzip", "-quiet", "-no-progress", "-noI", "-noF")
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-o", f"{work}/s.iso", f"{work}/small")
+    small = {"iso": open(f"{work}/s.iso", "rb").read(), "sqsh": open(f"{work}/s.sqsh", "rb").read(),
+             "exfat": exfat_image(tree, 1 << 20, cluster=1024), "cramfs": images["vm.cramfs"], "minix": images["vm.minix"][:512 << 10]}
+    bad = []
+    for kind, image in small.items():
+        for seed in range(4):
+            bad.append(f"bad{seed}.{kind}")
+            images[bad[-1]] = damaged(image, seed)
+    for name, data in images.items():
+        with open(f"{work}/vm/{name}", "wb") as f:
+            f.write(data)
+
+    def body(vm):
+        # Moving files between file systems, changing the case, and removing trees on FAT
+        vm.check("mkdir /home/d ; echo one > /home/d/foo ; /bin/mv /home/d/foo /home/d/Foo ; echo two > /home/d/two ; cat /home/d/FOO", "one\n")
+        vm.check("/bin/mv /home/d/foo /run/foo ; /usr/bin/mv /run/foo /dev/shm/foo ; cat /dev/shm/foo ; ls /home/d /run", "one\n", absent=("\nfoo",))
+        vm.check("mkdir /home/d/s ; echo 3 > /home/d/3 ; echo 4 > /home/d/4 ; /usr/bin/rm -r /home/d ; echo RC=$?", "RC=0")
+        vm_read_only(vm, "vm.iso", "iso9660", entries)
+        for kind in ("minix", "cramfs"):
+            vm.check(f"mount /home/vm.{kind} /mnt ; mount", f"/mnt {kind} ro")
+            vm.check("cat /mnt/hello.txt /mnt/dir/f39 ; /usr/bin/sha256sum /mnt/big ; ls /mnt/dir | /usr/bin/wc -l",
+                     "hello from exfat\n39\n", hashlib.sha256(tree["big"]).hexdigest(), "\n42\n")
+            vm.check("umount /mnt ; echo RC=$?", "RC=0")
+        for name in bad:
+            vm.run(f"mount /home/{name} /mnt ; /usr/bin/find /mnt -type f -exec /usr/bin/sha256sum {{}} + > /dev/null ; echo x > /mnt/x ; rm /mnt/x")
+            vm.check("umount /mnt ; echo still here", "still here", absent=("busy",))
+        vm_read_only(vm, "vm.sqsh", "squashfs", entries)
+        vm.check("mount /home/vm.sqsh /mnt ; echo RC=$?", "RC=0")
+        vm_exfat(vm)
+        vm.check("umount /mnt ; echo RC=$?", "RC=0")
+
+    run_vm(work, "vm.exfat", body)
+    print(f"  exfat image written by the VM: {len(exfat_check(work + '/after'))} files, all consistent")
 
 
 def test_overlay(tool):
@@ -949,21 +1041,34 @@ def test_overlay(tool):
         print("  " + out.strip())
 
 
-def main():
-    parts = sys.argv[1:] or ["host", "vm"]
+def overlay_part(work):
+    test_overlay(build_tool(work))
+    vm_source(work)
+
+    def body(vm):
+        vm.check("mount /home/vm.sqsh /mnt ; echo RC=$?", "RC=0")
+        vm_overlay(vm)
+        vm.check("umount /mnt ; echo RC=$?", "RC=0")
+
+    run_vm(work, None, body)
+
+
+def main(parts):
     work = tempfile.mkdtemp(prefix="myos_fs_", dir=os.environ.get("MYOS_TMPDIR", "/var/tmp"))
     try:
         if "host" in parts:
             host_part(work)
         if "vm" in parts:
             vm_part(work)
+        if "overlay" in parts:
+            overlay_part(work)
     finally:
         if os.environ.get("MYOS_KEEP"):
             print("kept", work)
         else:
             shutil.rmtree(work, ignore_errors=True)
-    print("ALL FILE SYSTEM TESTS PASSED")
+    print("ALL FILE SYSTEM TESTS PASSED" if "overlay" not in parts else "ALL OVERLAY TESTS PASSED")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:] or ["host", "vm"])

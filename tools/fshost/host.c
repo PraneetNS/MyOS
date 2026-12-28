@@ -274,6 +274,12 @@ static void fuzz(filesystem_t* fs, block_device_t* dev, int seed, int count) {
         alarm(20); /* a hang ends the program */
         if (mount_walk(fs, dev, "", 0) == 0) mounted++;
         check_idle("fuzz", 0);
+        if (fs->can_write) {
+            dev->read_only = 0;
+            write_damaged(fs, dev);
+            dev->read_only = 1;
+            check_idle("fuzz with writes", 0);
+        }
     }
     free(good);
     printf("fuzzed %d, mounted %d\n", count, mounted);

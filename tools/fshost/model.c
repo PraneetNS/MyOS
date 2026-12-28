@@ -548,6 +548,17 @@ static void make_noise(void) {
     for (uint32_t i = 0; i < sizeof(s_noise); i++) s_noise[i] = (uint8_t)rnd(256);
 }
 
+/* Write to a damaged image: anything may fail, but nothing may crash, hang or leak */
+void write_damaged(filesystem_t* fs, block_device_t* dev) {
+    vnode_t* root;
+    void* state;
+    if (!s_noise[0] && !s_noise[1]) make_noise();
+    if (fs->mount(dev, "", 0, &state, &root) != 0) return;
+    for (int i = 0; i < 60; i++) step(root, 0, 1);
+    for (int h = 0; h < HANDLES; h++) close_handle(h);
+    if (fs->unmount(state, root) != 0) fail("unmount", fs->name);
+}
+
 extern filesystem_t* const get_overlay;
 
 void overlay_test(int ops) {

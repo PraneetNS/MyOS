@@ -17,6 +17,7 @@ int vnodes_in_use(void);
 long allocations(void);
 void check_idle(const char* where, long allocs);
 void write_test(filesystem_t* fs, block_device_t* dev, int ops, int tight);
+void write_damaged(filesystem_t* fs, block_device_t* dev);
 void overlay_test(int ops);
 
 int printf(const char*, ...);
