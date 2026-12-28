@@ -7,6 +7,7 @@
 #include "kmutex.h"
 #include "console.h"
 #include "serial.h"
+#include "io.h"
 #include <string.h>
 
 #define ROTL(a,b) (((a) << (b)) | ((a) >> (32 - (b))))
@@ -21,6 +22,7 @@ static uint8_t  s_entropy_pool[32];
 static uint32_t s_bytes_since_reseed = 0;
 static kmutex_t s_random_lock;
 static int s_has_rdrand = -1;
+static void (*s_source)(void) = 0; /* a hardware generator */
 
 static inline uint64_t rdtsc(void) {
     uint32_t lo, hi;
@@ -62,16 +64,29 @@ static void chacha_block(uint32_t out[16], const uint32_t in[16]) {
 
 void random_add_entropy(const void* data, size_t len) {
     if (!data || len == 0) return;
+    /* The caller decides the length, so only the mixing of its digest happens without interrupts */
+    uint8_t digest[32];
     sha256_ctx_t ctx;
     sha256_init(&ctx);
-    sha256_update(&ctx, s_entropy_pool, sizeof(s_entropy_pool));
     sha256_update(&ctx, (const uint8_t*)data, len);
+    sha256_final(&ctx, digest);
+
+    uint64_t irq_f = irq_save();
+    sha256_init(&ctx);
+    sha256_update(&ctx, s_entropy_pool, sizeof(s_entropy_pool));
+    sha256_update(&ctx, digest, sizeof(digest));
     uint64_t tsc = rdtsc();
     sha256_update(&ctx, (const uint8_t*)&tsc, sizeof(tsc));
     sha256_final(&ctx, s_entropy_pool);
+    irq_restore(irq_f);
+}
+
+void random_set_source(void (*fn)(void)) {
+    s_source = fn;
 }
 
 static void random_reseed_internal(void) {
+    if (s_source) s_source();
     uint32_t hw_rand[4] = {0};
     for (int i = 0; i < 4; i++) {
         if (!get_rdrand_u32(&hw_rand[i])) {
@@ -106,7 +121,7 @@ static void random_reseed_internal(void) {
 
 void random_init(void) {
     kmutex_init(&s_random_lock, "random");
-    memset(s_entropy_pool, 0, sizeof(s_entropy_pool));
+    /* The pool starts at zero, and drivers may already have added to it */
 
     /* Collect initial entropy */
     uint64_t initial_entropy[8];
