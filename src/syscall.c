@@ -4470,7 +4470,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EPROTONOSUPPORT;
                 break;
             }
-            if (domain == AF_INET && type != SOCK_STREAM && type != SOCK_DGRAM) {
+            if (domain == AF_INET && type != SOCK_STREAM && type != SOCK_DGRAM &&
+                !(type == SOCK_RAW && protocol == 1 /* IPPROTO_ICMP */)) {
                 regs->eax = (uint32_t) -EPROTONOSUPPORT;
                 break;
             }

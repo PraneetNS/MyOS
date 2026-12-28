@@ -114,8 +114,18 @@ static void print_number(void (*put_func)(char), uint64_t n, int base, int is_si
     }
 }
 
-static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
+/* For "%-16s": counts what a conversion prints, to fill up behind it. All callers have interrupts off. */
+static void (*s_counted_put)(char);
+static int s_counted;
+
+static void put_counted(char c) {
+    s_counted++;
+    s_counted_put(c);
+}
+
+static void kvprintf(void (*out)(char), const char* fmt, va_list args) {
     for (size_t i = 0; fmt[i] != '\0'; i++) {
+        void (*put_func)(char) = out;
         if (fmt[i] != '%') {
             put_func(fmt[i]);
             continue;
@@ -126,6 +136,8 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
 
         char pad = ' ';
         int width = 0;
+        int left = fmt[i] == '-';
+        if (left) i++;
         if (fmt[i] == '0') {
             pad = '0';
             i++;
@@ -135,6 +147,14 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
             i++;
         }
         if (fmt[i] == '\0') break;
+        int fill = left ? width : 0;
+        if (left) {
+            width = 0;
+            pad = ' ';
+            s_counted = 0;
+            s_counted_put = out;
+            put_func = put_counted;
+        }
 
         int is_long = 0;
         if (fmt[i] == 'l') {
@@ -159,6 +179,9 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
             case 's': {
                 const char* str = va_arg(args, const char*);
                 if (!str) str = "(null)";
+                int len = 0;
+                while (len < width && str[len]) len++;
+                for (; len < width; len++) put_func(' ');
                 while (*str) put_func(*str++);
                 break;
             }
@@ -208,6 +231,7 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
                 break;
             }
         }
+        for (; fill > s_counted; fill--) out(' ');
     }
 }
 

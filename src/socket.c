@@ -1,4 +1,5 @@
 #include "socket.h"
+#include "net/icmp.h"
 #include "kheap.h"
 #include "process.h"
 #include "scheduler.h"
@@ -95,6 +96,8 @@ socket_t* socket_alloc(int domain, int type, int protocol) {
             s->ops = &tcp_socket_ops;
         } else if (type == SOCK_DGRAM) {
             s->ops = &udp_socket_ops;
+        } else if (type == SOCK_RAW && protocol == IPPROTO_ICMP) {
+            s->ops = &icmp_socket_ops;
         }
     }
 
