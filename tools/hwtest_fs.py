@@ -1015,7 +1015,8 @@ def vm_part(work):
     def body(vm):
         # Moving files between file systems, changing the case, and removing trees on FAT
         vm.check("mkdir /home/d ; echo one > /home/d/foo ; /bin/mv /home/d/foo /home/d/Foo ; echo two > /home/d/two ; cat /home/d/FOO", "one\n")
-        vm.check("/bin/mv /home/d/foo /run/foo ; /usr/bin/mv /run/foo /dev/shm/foo ; cat /dev/shm/foo ; ls /home/d /run", "one\n", absent=("\nfoo",))
+        vm.check("/bin/mv /home/d/foo /run/foo ; /usr/bin/mv /run/foo /dev/shm/foo ; cat /dev/shm/foo ; /usr/bin/test -e /run/foo ; echo RC=$?", "one\n", "RC=1")
+        vm.check("/usr/bin/test -e /home/d/foo ; echo RC=$?", "RC=1")
         vm.check("mkdir /home/d/s ; echo 3 > /home/d/3 ; echo 4 > /home/d/4 ; /usr/bin/rm -r /home/d ; echo RC=$?", "RC=0")
         vm_read_only(vm, "vm.iso", "iso9660", entries)
         for kind in ("minix", "cramfs"):
