@@ -743,13 +743,15 @@ static int last_status;
 /* Is c, outside quotes, a word of its own? */
 static int is_operator(char c) { return c == ';' || c == '|' || c == '<' || c == '>'; }
 
-/* Splits the line. Operators get a leading \1, so that a quoted ";" stays a word. Returns the count or -1. */
-static int split(char** argv) {
+/* Splits the text at *from up to the next ";" and moves *from behind it. Operators get a leading \1, so that a
+   quoted "|" stays a word. Returns the number of words or -1. */
+static int split(const char** from, char** argv) {
     int n = 0;
     char *to = words, *end = words + sizeof(words) - 8;
-    for (const char* p = line; ; ) {
+    for (const char* p = *from; ; ) {
         while (*p == ' ' || *p == '\t') p++;
-        if (!*p || *p == '\n' || *p == '#') return n;
+        if (!*p || *p == '\n' || *p == '#') { *from = ""; return n; }
+        if (*p == ';') { *from = p + 1; return n; }
         if (n == MAX_WORDS || to >= end) return -1;
         argv[n++] = to;
         if (is_operator(*p)) {
@@ -851,17 +853,12 @@ static int cmd_sh(int argc, char** argv) {
         if (n == -4) continue;
         if (n <= 0) return 0;
         line[n] = 0;
-        int count = split(args);
-        if (count < 0) { fail("line", -7); continue; }
-        for (int at = 0; at < count; ) {
-            int end = at;
-            while (end < count && !is_op(args[end], ';')) end++;
-            if (end > at) {
-                args[end] = 0;
-                run_pipeline(end - at, args + at);
-                flush();
-            }
-            at = end + 1;
+        for (const char* at = line; *at; ) {
+            int count = split(&at, args);
+            if (count < 0) { last_status = fail("line", -7); break; }
+            args[count] = 0;
+            if (count) run_pipeline(count, args);
+            flush();
         }
     }
 }
