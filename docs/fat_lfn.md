@@ -204,7 +204,7 @@ typedef struct {
   - Parsed reverse-ordered sequence entries in `fat16_readdir` and populated canonical long names.
   - Case-insensitive lookup supporting both long filenames and 8.3 numeric tail aliases.
 - **Step 3: LFN Write Support [COMPLETED]**:
-  - Implemented `fat16_generate_83_alias` with lossy conversion, stripping forbidden chars, and collision resolution (`~1` to `~999999`).
+  - Implemented `fat16_generate_83_alias` with lossy conversion, stripping forbidden chars, and collision resolution (`~1` to `~99`, then two letters and a hash of the name).
   - Implemented `fat16_alloc_dir_slots` to find contiguous spans of free or deleted (`0xE5`) directory entries in both fixed root and cluster-chained subdirectories.
   - Implemented reverse-sequence LFN slot writer with valid checksums and `0xFFFF` padding.
 - **Step 4: Rename, Unlink, Rmdir [COMPLETED]**:

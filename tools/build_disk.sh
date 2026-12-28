@@ -67,6 +67,8 @@ mmd -i "$IMAGE" "::/var/index" || true
 mmd -i "$IMAGE" "::/var/log" || true
 mmd -i "$IMAGE" "::/var/lib" || true
 mmd -i "$IMAGE" "::/var/lib/mpkg" || true
+mmd -i "$IMAGE" "::/var/lib/undo" || true
+mmd -i "$IMAGE" "::/var/lib/agentd" || true
 mmd -i "$IMAGE" "::/var/models" || true
 mmd -i "$IMAGE" "::/home/agents" || true
 mmd -i "$IMAGE" "::/etc/models.d" || true

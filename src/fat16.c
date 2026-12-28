@@ -712,25 +712,24 @@ static __attribute__((unused)) int fat16_generate_short_alias(fat_node_t* dir, c
         }
     }
 
-    /* NAME~1 to NAME~9, then two letters and a hash of the whole name, as other systems do: with
+    /* NAME~1 to NAME~99, then two letters and a hash of the whole name, as other systems do: with
      * many similar names, counting on would search the directory again and again */
     uint32_t hash = 2166136261U;
     for (int i = 0; name[i]; i++) hash = (hash ^ (uint8_t)name[i]) * 16777619U;
-    char base[8];
-    int base_len = cb_len < 6 ? cb_len : 6;
-    for (int k = 0; k < base_len; k++) base[k] = clean_base[k];
     for (int round = 0; round < 1000; round++) {
-        if (round > 0) {
-            uint32_t h = (hash ^ (hash >> 16)) + (uint32_t)round - 1;
-            base_len = cb_len < 2 ? cb_len : 2;
-            for (int k = 0; k < 4; k++) base[base_len++] = "0123456789ABCDEF"[(h >> (12 - 4 * k)) & 15];
-        }
-        for (int num = 1; num <= 9; num++) {
+        char base[8];
+        int base_len = 0;
+        for (; base_len < cb_len && base_len < (round ? 2 : 6); base_len++) base[base_len] = clean_base[base_len];
+        uint32_t h = (hash ^ (hash >> 16)) + (uint32_t)round;
+        for (int k = 0; round && k < 4; k++) base[base_len++] = "0123456789ABCDEF"[(h >> (12 - 4 * k)) & 15];
+        for (int num = 1; num <= (round ? 9 : 99); num++) {
             char candidate[11];
             for (int k = 0; k < 11; k++) candidate[k] = ' ';
-            for (int k = 0; k < base_len; k++) candidate[k] = base[k];
-            candidate[base_len] = '~';
-            candidate[base_len + 1] = (char)('0' + num);
+            int at = num > 9 && base_len > 5 ? 5 : base_len;
+            for (int k = 0; k < at; k++) candidate[k] = base[k];
+            candidate[at++] = '~';
+            if (num > 9) candidate[at++] = (char)('0' + num / 10);
+            candidate[at] = (char)('0' + num % 10);
             for (int k = 0; k < ce_len; k++) candidate[8 + k] = clean_ext[k];
             if (!find_entry_in_dir(dir, candidate, 0, 0, 0)) {
                 for (int k = 0; k < 11; k++) out_83[k] = candidate[k];
