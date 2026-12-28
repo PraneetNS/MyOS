@@ -352,7 +352,8 @@ def test_standing(g, model):
             app = g.until("the request", lambda: re.search(r"^\s*\D{0,8}(\d+)\b.*standing\.approve", g.run("intentctl approvals"), re.M))
             g.run(f"intentctl approve {app.group(1)}")
     time.sleep(1)
-    check(g.vm.console.count("Only the user can do this") >= 4, "an agent may control standing agents")
+    refused = len(set(re.findall(r"ENTRY seq=(\d+) .*denied standing agent control by agent", g.run("cat /proc/agents/log"))))
+    check(refused == 4, f"an agent may control standing agents ({refused} of 4 refused)")
     check(state("tidy") == "needs approval", "an agent approved a standing agent")
 
     # Approved: it runs when a file arrives, once, although it writes into that folder itself
