@@ -22,7 +22,8 @@
  * not held while file contents are read or written for the caller.
  *
  * Limits: a directory that (also) exists below cannot be renamed (EXDEV, as on Linux; mv then
- * copies). A name longer than 251 bytes cannot be deleted if it exists below. Changing the
+ * copies). Writing to one of several hard links in the lower layer separates it from the others.
+ * A name longer than 251 bytes cannot be deleted if it exists below. Changing the
  * layers behind the back of a mounted overlay is not supported, but does no harm to them.
  * FAT compares names without case: over a FAT lower layer names are mapped to the ones on the
  * disk; with a FAT upper layer over a case-sensitive one, "a" and "A" are the same file.
@@ -908,10 +909,10 @@ static int rename_locked(ovl_node_t* od, const char* old_name, ovl_node_t* nd, c
         if (strcmp(s->name, new_name) == 0 || !s->upper) goto out;
     }
     if (s->is_dir) {
-        if (s->lower) { rc = -EXDEV; goto out; }
         for (ovl_node_t* p = nd; p; p = p->parent)
             if (p == s) { rc = -EINVAL; goto out; }
         if (t && !t->is_dir) { rc = -ENOTDIR; goto out; }
+        if (s->lower) { rc = -EXDEV; goto out; }
     } else if (t && t->is_dir) {
         rc = -EISDIR;
         goto out;

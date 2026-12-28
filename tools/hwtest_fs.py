@@ -357,9 +357,11 @@ def vm_read_only(vm, image, kind, entries):
 
 # Changes of all kinds, made in a plain copy and in the overlay: both must end up the same
 CHANGES = r"""
+export PATH=/usr/bin
 cd $1 || exit 1
 t() { "$@" || echo "BAD: $*"; }
 f() { "$@" 2> /dev/null && echo "BAD: should fail: $*"; }
+t rm -f sizes/hard  # a copy-up separates hard links, as on Linux
 echo appended >> hello.txt
 echo replaced > private
 t cp random.bin copy.bin
@@ -404,7 +406,7 @@ t test "$(cat <&5)" = "$(cat private)"
 t sync
 """
 
-LIST = "cd %s ; /usr/bin/find . | /usr/bin/sort > /home/%s ; /usr/bin/find . -type f | /usr/bin/sort | /usr/bin/xargs /usr/bin/sha256sum >> /home/%s ; cd /"
+LIST = "cd %s ; /usr/bin/find . | /usr/bin/sort > /home/%s ; /usr/bin/find . -type f -exec /usr/bin/sha256sum {} + | /usr/bin/sort >> /home/%s ; cd /"
 
 
 def vm_overlay(vm, entries):
@@ -413,29 +415,29 @@ def vm_overlay(vm, entries):
         vm.run(LIST % (top, name, name), timeout=60)
 
     def same(a, b):
-        vm.check(f"/usr/bin/cmp /home/{a} /home/{b} ; echo RC=$? ; /usr/bin/wc -l /home/{a}", "RC=0", absent=("\n0 /",))
+        vm.check(f"/usr/bin/diff /home/{a} /home/{b} ; echo RC=$? ; /usr/bin/wc -l /home/{a}", "RC=0", absent=("\n0 /",))
 
     def changes(top):
-        vm.check(f"/usr/bin/sh /home/changes.sh {top} ; echo RC=$?", "RC=0", absent=("BAD", "not found"), timeout=90)
+        vm.check(f"/bin/busybox ash /home/changes.sh {top} ; echo RC=$?", "RC=0", absent=("BAD", "not found"), timeout=90)
 
     # A smaller tree: thousands of files on FAT take long
-    vm.run("mkdir /home/low ; mkdir /home/plain ; mkdir /ov ; mkdir /home/up ; mkdir /run/up ; mkdir /run/low")
-    vm.run("/usr/bin/rm -rf /run/t ; /usr/bin/cp -r /mnt /run/t ; cd /run/t/many ; /usr/bin/rm -f file-number-0[1-9]* file-number-1* ; cd /", timeout=60)
-    for d in ("/home/low", "/home/plain", "/run/low"):
+    vm.run("mkdir /home/low ; mkdir /home/plain ; mkdir /ov ; mkdir /home/up ; mkdir /run/up ; mkdir /run/low ; mkdir /run/plain")
+    vm.run("/usr/bin/cp -r /mnt /run/full ; /usr/bin/cp -r /mnt /run/t ; /usr/bin/rm -r /run/t/many ; /usr/bin/cp -r /mnt/sizes /run/t/many", timeout=60)
+    for d in ("/home/low", "/home/plain", "/run/low", "/run/plain"):
         vm.run(f"/usr/bin/cp -r /run/t/. {d}/", timeout=60)
-    listing("/home/low", "low.txt")
-    changes("/home/plain")
-    listing("/home/plain", "plain.txt")
-    for low, up in (("/home/low", "/run/up"), ("/home/low", "/home/up"), ("/run/low", "/home/up"), ("/mnt", "/run/up")):
+    # The model is a plain copy on the same kind of file system as the lower directory
+    for low, up, plain in (("/home/low", "/run/up", "/home/plain"), ("/home/low", "/home/up", 0),
+                           ("/run/low", "/home/up", "/run/plain"), ("/mnt", "/run/up", "/run/full")):
         print(f"  overlay: {up} on {low}")
         options = f"-t overlay -o lowerdir={low},upperdir={up}"
+        listing(low, "low.txt")
+        if plain:
+            changes(plain)
+            listing(plain, "plain.txt")
         vm.check(f"mount {options} none /ov ; mount", "/ov overlay rw")
-        if low != "/mnt": # that one has more files
-            listing("/ov", "before.txt")
-            same("low.txt", "before.txt")
+        listing("/ov", "after.txt")
+        same("low.txt", "after.txt")
         changes("/ov")
-        if low == "/mnt":
-            vm.run("cd /ov ; /usr/bin/ls | /usr/bin/wc -l ; cd /")
         listing("/ov", "after.txt")
         same("plain.txt", "after.txt")
         vm.check("cd /ov/many ; umount /ov ; cd /", "busy")
@@ -446,9 +448,8 @@ def vm_overlay(vm, entries):
         listing("/ov", "after.txt")
         same("plain.txt", "after.txt")
         vm.run("umount /ov")
-        if low != "/mnt":
-            listing(low, "after.txt")
-            same("low.txt", "after.txt")
+        listing(low, "after.txt")
+        same("low.txt", "after.txt")
         vm.check(f"/usr/bin/rm -r {up} ; mkdir {up} ; ls {up}", absent=("hello",))
     vm.check("cd /mnt ; /usr/bin/sha256sum -c -s /home/sums ; echo RC=$? ; cd /", "RC=0", timeout=60)
 
@@ -466,7 +467,7 @@ def vm_overlay(vm, entries):
     vm.run("agentctl create w --fs-read / --fs-write /ov --exec /")
     vm.check("agentctl run 1 /bin/cp.elf /ov/hello.txt /ov/by-agent ; cat /ov/by-agent /run/up/by-agent", "image\nhello from the image")
     vm.check("umount /ov ; echo RC=$?", "RC=0")
-    vm.run("/usr/bin/rm -r /home/low /home/plain /home/up /run/low /run/up /run/t", timeout=60)
+    vm.run("/usr/bin/rm -r /home/low /home/plain /home/up /run/low /run/up /run/t /run/full /run/plain", timeout=60)
 
 
 def vm_part(work):
