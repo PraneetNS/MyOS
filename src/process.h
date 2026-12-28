@@ -2,27 +2,28 @@
 #define PROCESS_H
 
 #include <stdint.h>
+#include "config.h"
 #include "vmm.h"
 #include "fs.h"
 #include "idt.h" /* struct registers -- forked children resume from a saved snapshot of it */
 
-#define MAX_PROCESSES 128
-#define PROC_KERNEL_STACK_SIZE 65536
-#define FPU_STATE_CAPACITY 832
+#define MAX_PROCESSES CONFIG_PROCESSES
+#define PROC_KERNEL_STACK_SIZE CONFIG_KSTACK_SIZE
+#define FPU_STATE_CAPACITY CONFIG_FPU_STATE
 #define FPU_STATE_ALIGNMENT 64
-#define MAX_FDS 128              /* 128 fds per process; 0=stdin, 1=stdout, 2=stderr reserved */
+#define MAX_FDS CONFIG_FDS       /* per process; 0=stdin, 1=stdout, 2=stderr reserved */
 
 /* Canonical 64-bit Address Layout:
    ELF text starts at 0x0000000000400000 (4MB)
    Heap Base: 0x0000000010000000 (256MB)
    Heap Max:  0x0000000080000000 (2GB max heap)
-   User Stack Top: 0x00007FFFFFFFE000 (below top of lower canonical half)
+   User Stack Top: 0x00007FFFFFFFE000 (below top of lower canonical half), see config.h
    User Stack Max Growth: 16MB
 */
 #define HEAP_BASE 0x0000000010000000ULL
 #define HEAP_MAX  (HEAP_BASE + 2ULL * 1024ULL * 1024ULL * 1024ULL)
 
-#define USER_STACK_TOP        0x00007FFFFFFFE000ULL
+#define USER_STACK_TOP        CONFIG_USER_STACK_TOP
 #define USER_STACK_MAX_GROWTH (16ULL * 1024ULL * 1024ULL) /* 16MB max stack */
 #define USER_STACK_BOTTOM     (USER_STACK_TOP - USER_STACK_MAX_GROWTH)
 #define MSR_FS_BASE 0xC0000100
@@ -90,7 +91,7 @@ typedef struct thread_group {
     address_space_t as;                 /* Shared address space */
     open_file_t* fds[MAX_FDS];          /* Shared VFS open files table */
     uint8_t fd_flags[MAX_FDS];          /* Shared descriptor flags */
-    char cwd[1024];                     /* Shared working directory */
+    char cwd[CONFIG_CWD_MAX];           /* Shared working directory */
     struct sigaction sig_actions[NSIG]; /* Shared signal actions */
     sigset_t sig_pending_group;         /* Signals pending on entire group */
 
@@ -112,6 +113,7 @@ typedef struct thread_group {
     char name[32];
     char exe_path[256];
     void* ctty;
+    int was_threaded;                  /* Had several threads since the last exec: vma_list copies may be stale */
     int in_use;
 } thread_group_t;
 
@@ -186,7 +188,7 @@ typedef struct process {
     /* FPU / SSE state area (512 bytes + 64 bytes alignment pad) */
     uint8_t fpu_buffer[FPU_STATE_CAPACITY + FPU_STATE_ALIGNMENT - 1];
 
-#define MAX_POLL_CHANNELS 128
+#define MAX_POLL_CHANNELS CONFIG_POLL_CHANNELS
     void* poll_channels[MAX_POLL_CHANNELS];
     int   num_poll_channels;
     open_file_t* active_wait_of; /* open_file held across blocking epoll_wait (cleaned on force-exit) */

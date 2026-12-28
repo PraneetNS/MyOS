@@ -1,4 +1,5 @@
 #include "pmm.h"
+#include "config.h"
 #include "multiboot2.h"
 #include "vga.h"
 #include "serial.h"
@@ -10,7 +11,7 @@
    16GB / 4096 = 4,194,304 frames.
    Bitmap size: 4,194,304 / 8 = 524,288 bytes (512 KB).
 */
-#define MAX_SUPPORTED_RAM_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
+#define MAX_SUPPORTED_RAM_BYTES CONFIG_MAX_RAM
 #define MAX_FRAMES (MAX_SUPPORTED_RAM_BYTES / FRAME_SIZE)
 
 static uint8_t frame_bitmap[MAX_FRAMES / 8];
@@ -21,7 +22,25 @@ static uint64_t highest_frame = 0;
 static uint64_t free_frames = 0;
 static uint64_t total_usable_frames = 0;
 
-extern char kernel_end; /* from linker.ld */
+/*
+ * The last frames are kept for the kernel: page_fault_out_of_memory() needs page tables
+ * to end a process cleanly when nothing else is left. See pmm_set_emergency().
+ */
+#define PMM_RESERVE 8
+static int s_emergency = 0;
+
+/* A count that reached this value is never changed again */
+#define REFCOUNT_PINNED UINT16_MAX
+
+extern char kernel_start_phys, kernel_end; /* from linker.ld */
+
+static int frames_available(uint64_t count) {
+    return free_frames >= count + (s_emergency ? 0 : PMM_RESERVE);
+}
+
+void pmm_set_emergency(int on) {
+    s_emergency = on;
+}
 
 static inline void bitmap_set(uint64_t frame)   { frame_bitmap[frame / 8] |=  (1 << (frame % 8)); }
 static inline void bitmap_clear(uint64_t frame) { frame_bitmap[frame / 8] &= ~(1 << (frame % 8)); }
@@ -118,7 +137,7 @@ void pmm_init(uint64_t mb_info_addr) {
     /* Place frame_refcount dynamically in early physical RAM above the kernel image */
     uint64_t kernel_end_phys = KERN_V2P(&kernel_end);
     uint64_t safe_phys = (kernel_end_phys + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
-    if (mb_info_addr) {
+    if (mb_info_addr >= CONFIG_LOW_RESERVED) {
         uint64_t mb_phys_end = mb_info_addr + total_size;
         if (mb_phys_end > safe_phys) safe_phys = (mb_phys_end + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
     }
@@ -139,11 +158,12 @@ void pmm_init(uint64_t mb_info_addr) {
         frame_owner[i] = 0;
     }
 
-    /* 1. Reserve low 1MB (BIOS/real-mode/VGA memory) */
-    mark_region_used_bytes(0, 0x100000);
+    /* 1. Reserve low memory (BIOS/real-mode/VGA memory). Frame 0 is never handed out: 0 means "none". */
+    mark_region_used_bytes(0, CONFIG_LOW_RESERVED);
 
     /* 2. Reserve kernel image and both frame metadata arrays */
-    mark_region_used_bytes(0x100000, (safe_phys + refcount_bytes + max_tracked_frames) - 0x100000);
+    uint64_t kernel_start = (uint64_t)&kernel_start_phys;
+    mark_region_used_bytes(kernel_start, (safe_phys + refcount_bytes + max_tracked_frames) - kernel_start);
 
     /* 3. Reserve Multiboot2 info structure */
     if (mb_info_addr && total_size > 0) {
@@ -173,6 +193,10 @@ void pmm_init(uint64_t mb_info_addr) {
 
 uint64_t pmm_alloc_frame(void) {
     uint64_t flags = irq_save();
+    if (!frames_available(1)) {
+        irq_restore(flags);
+        return 0;
+    }
     for (uint64_t frame = 0; frame <= highest_frame; frame++) {
         if (!bitmap_test(frame)) {
             bitmap_set(frame);
@@ -211,6 +235,10 @@ int pmm_frame_agent_id(uint64_t phys_addr) {
 /* Allocate a frame strictly below 4GB (0x100000000) for legacy 32-bit DMA (virtio-net, ATA) */
 uint64_t pmm_alloc_frame_low(void) {
     uint64_t flags = irq_save();
+    if (!frames_available(1)) {
+        irq_restore(flags);
+        return 0;
+    }
     uint64_t limit_frame = (4ULL * 1024ULL * 1024ULL * 1024ULL) / FRAME_SIZE;
     if (limit_frame > highest_frame) limit_frame = highest_frame;
 
@@ -231,7 +259,7 @@ uint64_t pmm_alloc_contiguous_frames(size_t count) {
     if (count == 0) return 0;
     if (count == 1) return pmm_alloc_frame();
     uint64_t flags = irq_save();
-    if (free_frames < count) {
+    if (!frames_available(count)) {
         irq_restore(flags);
         return 0;
     }
@@ -271,16 +299,21 @@ void pmm_free_contiguous_frames(uint64_t phys_addr, size_t count) {
 void pmm_ref(uint64_t phys_addr) {
     uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
-    if (frame < MAX_FRAMES && frame_refcount) {
+    if (frame < MAX_FRAMES && frame_refcount && frame_refcount[frame] != REFCOUNT_PINNED) {
         frame_refcount[frame]++;
     }
     irq_restore(flags);
 }
 
+void pmm_pin(uint64_t phys_addr) {
+    if (frame_refcount && phys_addr / FRAME_SIZE <= highest_frame)
+        frame_refcount[phys_addr / FRAME_SIZE] = REFCOUNT_PINNED;
+}
+
 void pmm_unref(uint64_t phys_addr) {
     uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
-    if (frame >= MAX_FRAMES || !frame_refcount) {
+    if (frame >= MAX_FRAMES || !frame_refcount || frame_refcount[frame] == REFCOUNT_PINNED) {
         irq_restore(flags);
         return;
     }

@@ -31,9 +31,39 @@ static volatile int test_smep_active = 0;
 static volatile int test_smep_fault_occurred = 0;
 static volatile uint64_t test_smep_resume_rip = 0;
 
-static void page_fault_out_of_memory(struct registers* regs, int in_uaccess) {
+/*
+ * What a process gets when the kernel touches its memory during a system call and no
+ * frame can be allocated. The process may hold kernel mutexes and buffers at that point,
+ * so it cannot end there. The access goes to one of two shared pages instead (all zero
+ * for reads, a write-only sink for writes), and a pending SIGKILL ends the process when
+ * the system call returns. It never sees the contents.
+ */
+static uint64_t s_zero_frame, s_sink_frame;
+
+static int map_scratch_page(process_t* proc, uint64_t page_va, int is_write) {
+    if (!s_sink_frame) return -1;
+    uint64_t flags = irq_save();
+    vmm_unmap_user_page(&proc->as, page_va);
+    address_space_t as = proc->as;
+    as.agent_id = 0; /* the tables come from the reserve, not from the agent's budget */
+    pmm_set_emergency(1);
+    int rc = vmm_map_page(&as, page_va, is_write ? s_sink_frame : s_zero_frame,
+                          PAGE_PRESENT | PAGE_USER | PAGE_NX | (is_write ? PAGE_WRITE : PTE_COW));
+    pmm_set_emergency(0);
+    invlpg_page(page_va);
+    irq_restore(flags);
+    return rc;
+}
+
+static void page_fault_out_of_memory(struct registers* regs, int in_uaccess, uint64_t page_va) {
     if (in_uaccess) {
         regs->rip = (uint64_t)copy_user_fault;
+        return;
+    }
+    process_t* proc = scheduler_current();
+    kprintf("Out of memory: ending %s (pid %d)\n", proc->name, proc->pid);
+    if ((regs->cs & 3) == 0 && map_scratch_page(proc, page_va, (regs->err_code & 2) != 0) == 0) {
+        sig_send(proc, SIGKILL);
         return;
     }
     scheduler_exit_current(139);
@@ -108,7 +138,7 @@ static void page_fault_handler(struct registers* regs) {
                             if (!new_frame) {
                                 irq_restore(cow_flags);
                                 serial_printf("[pf] OOM during COW write fault for PID %d\n", proc->pid);
-                                page_fault_out_of_memory(regs, in_uaccess);
+                                page_fault_out_of_memory(regs, in_uaccess, faulting_addr & ~0xFFFULL);
                                 return;
                             }
                             const uint8_t* src_ptr = (const uint8_t*) P2V(old_frame);
@@ -188,7 +218,7 @@ static void page_fault_handler(struct registers* regs) {
                                 signal_handle_pending(regs);
                                 return;
                             }
-                            page_fault_out_of_memory(regs, in_uaccess);
+                            page_fault_out_of_memory(regs, in_uaccess, page_va);
                             return;
                         }
 
@@ -200,6 +230,13 @@ static void page_fault_handler(struct registers* regs) {
                 uint64_t pf_start = rdtsc_cycles();
                 uint64_t pf_bh_before = 0, pf_bm_before = 0;
                 bcache_get_stats(&pf_bh_before, &pf_bm_before);
+
+#if CONFIG_SHARE_FILE_PAGES
+                if (vma_share_file_page(proc, vma, page_va) == 0) {
+                    invlpg_page(page_va);
+                    return;
+                }
+#endif
 
                 int stack = (vma->flags & VMA_FLAG_STACK) != 0;
                 int owner = proc->agent_id;
@@ -213,7 +250,7 @@ static void page_fault_handler(struct registers* regs) {
                                                                        : "memory: demand page");
                 if (!frame_phys) {
                     serial_printf("[pf] OOM: cannot allocate frame for PID %d\n", proc->pid);
-                    page_fault_out_of_memory(regs, in_uaccess);
+                    page_fault_out_of_memory(regs, in_uaccess, page_va);
                     return;
                 }
 
@@ -247,7 +284,7 @@ static void page_fault_handler(struct registers* regs) {
                 if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
                     irq_restore(mf);
                     pmm_unref(frame_phys);
-                    page_fault_out_of_memory(regs, in_uaccess);
+                    page_fault_out_of_memory(regs, in_uaccess, page_va);
                     return;
                 }
 
@@ -448,6 +485,14 @@ void paging_init(void) {
     cpu_enable_smep_smap();
 
     register_interrupt_handler(14, &page_fault_handler);
+
+    s_zero_frame = pmm_alloc_frame();
+    s_sink_frame = s_zero_frame ? pmm_alloc_frame() : 0;
+    if (s_sink_frame) {
+        memset(P2V(s_zero_frame), 0, FRAME_SIZE);
+        pmm_pin(s_zero_frame);
+        pmm_pin(s_sink_frame);
+    }
 
     terminal_writestring("[ok] Paging initialized (x86-64 long mode 4-level paging active, NX/SMEP/SMAP ready)\n");
 }

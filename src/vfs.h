@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "errno.h"
+#include "config.h"
 
 typedef enum {
     VNODE_FILE = 1,
@@ -133,7 +134,7 @@ struct timezone {
 #endif
 
 #ifndef PATH_MAX
-#define PATH_MAX 1024
+#define PATH_MAX CONFIG_PATH_MAX
 #endif
 
 struct dirent {

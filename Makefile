@@ -52,7 +52,13 @@ DEPS = $(OBJS:.o=.d)
 KERNEL_BIN = isodir/boot/myos.bin
 ISO        = myos.iso
 
+TINY_IMG   = myos-tiny.img
+TINY_ISO   = myos-tiny.iso
+ifeq ($(TINY),1)
+all: $(TINY_IMG) $(TINY_ISO)
+else
 all: $(ISO)
+endif
 
 -include $(DEPS)
 
@@ -81,6 +87,51 @@ $(ISO): $(KERNEL_BIN) isodir/boot/grub/grub.cfg
 isodir/boot/grub/grub.cfg: boot/grub.cfg
 	mkdir -p isodir/boot/grub
 	cp boot/grub.cfg isodir/boot/grub/grub.cfg
+
+# --- Small build, see docs/tiny.md: make TINY=1. It has its own objects, in build/tiny. ---
+TINY_DIR = build/tiny
+TINY_LEFT_OUT = src/font.o src/fb.o src/mouse.o src/input.o src/keyboard.o src/fs.o src/shell.o src/stress.o src/net/%
+TINY_OBJS = $(addprefix $(TINY_DIR)/,$(filter-out $(TINY_LEFT_OUT) src/drivers/% src/fs/%,$(OBJS)) src/fs/romfs.o src/tiny.o)
+TINY_CFLAGS = $(filter-out -O2 -DMYOS_TESTING=1,$(CFLAGS)) -Os -ffunction-sections -fdata-sections -DMYOS_TINY=1 -DKHEAP_DEBUG=0
+
+-include $(TINY_OBJS:.o=.d)
+
+$(TINY_DIR)/boot/%.o: boot/%.s
+	@mkdir -p $(@D)
+	$(AS) $(ASFLAGS) --defsym TINY=1 $< -o $@
+
+$(TINY_DIR)/src/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(TINY_CFLAGS) -c $< -o $@
+
+# Two links of the same objects: in low memory for the boot sector, at 1 MB for GRUB
+$(TINY_DIR)/myos-tiny.elf: $(TINY_OBJS) boot/linker.ld
+	$(LD) $(LDFLAGS) --gc-sections --defsym TINY_LMA=0x10000 -Map $(TINY_DIR)/myos-tiny.map -o $@ $(TINY_OBJS)
+
+$(TINY_DIR)/iso/boot/myos.bin: $(TINY_OBJS) boot/linker.ld
+	@mkdir -p $(@D)
+	$(LD) $(LDFLAGS) --gc-sections -o $@ $(TINY_OBJS)
+
+$(TINY_DIR)/tinybox.elf: userland/tiny/tinybox.c userland/tiny/sys.h userland/tiny/tiny.ld libmyos/include/agent.h
+	$(CC) -Os -std=gnu11 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -mno-sse -mno-mmx \
+	  -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -nostdlib -static -Ilibmyos/include \
+	  -Wl,-T,userland/tiny/tiny.ld,--gc-sections,-z,max-page-size=4096,--build-id=none -s -o $@ $<
+
+TINY_FILES = $(wildcard userland/tiny/files/*)
+$(TINY_IMG): boot/tiny_boot.s $(TINY_DIR)/myos-tiny.elf $(TINY_DIR)/tinybox.elf tools/build_tiny.py $(TINY_FILES)
+	python3 tools/build_tiny.py --tools $(PREFIX)/bin/x86_64-elf- --boot $< --elf $(TINY_DIR)/myos-tiny.elf \
+	  --work $(TINY_DIR) --out $@ /bin/ /sbin/ /dev/ /dev/shm/ /proc/ /tmp/ /run/ /mnt/ /etc/ /home/ /home/out/ \
+	  /sbin/init=$(TINY_DIR)/tinybox.elf /bin/tinybox=$(TINY_DIR)/tinybox.elf \
+	  $(foreach f,$(TINY_FILES),/home/$(notdir $(f))=$(f))
+
+# For machines where GRUB has to start it. The root disk is the same image.
+$(TINY_ISO): $(TINY_DIR)/iso/boot/myos.bin
+	@mkdir -p $(TINY_DIR)/iso/boot/grub
+	printf 'set timeout=0\nmultiboot2 /boot/myos.bin mode=text\nboot\n' > $(TINY_DIR)/iso/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(TINY_DIR)/iso 2>/dev/null
+
+run-tiny: $(TINY_IMG)
+	qemu-system-x86_64 -m 2 -vga none -net none -drive if=none,id=d0,file=$(TINY_IMG),format=raw -device virtio-blk-pci,drive=d0 -cpu max -serial stdio -display none -no-reboot
 
 # The same system, booting straight into the desktop
 myos-desktop.iso: $(ISO)
@@ -118,7 +169,7 @@ clean:
 	rm -f boot/*.o src/*.o src/*/*.o boot/*.d src/*.d src/*/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
 	rm -rf isodir dist
 
-.PHONY: all run run-desktop test clean release
+.PHONY: all run run-tiny run-desktop test clean release
 
 demo: demo-redteam
 

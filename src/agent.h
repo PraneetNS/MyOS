@@ -3,8 +3,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "config.h"
 
-#define MAX_AGENTS 32
+#define MAX_AGENTS CONFIG_AGENTS
 #define MAX_PATH_RULES 8
 #define MAX_PATH_PREFIX_LEN 64
 #define AGENT_NAME_MAX 32
@@ -164,7 +165,7 @@ typedef struct __attribute__((packed)) {
     uint8_t hash[32];
 } audit_entry_t;
 
-#define AUDIT_RING_SIZE_BYTES 65536
+#define AUDIT_RING_SIZE_BYTES CONFIG_AUDIT_RING
 #define MAX_AUDIT_ENTRIES (AUDIT_RING_SIZE_BYTES / sizeof(audit_entry_t))
 
 /* Kernel definitions */

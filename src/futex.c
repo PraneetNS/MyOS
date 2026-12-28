@@ -14,7 +14,7 @@
 #include <errno.h>
 
 #define FUTEX_HASH_SIZE 64
-#define MAX_FUTEX_WAITERS 256
+#define MAX_FUTEX_WAITERS CONFIG_FUTEX_WAITERS
 
 typedef struct futex_waiter {
     struct process* task;

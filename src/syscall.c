@@ -194,7 +194,7 @@ int validate_user_string_max(const char* s, int max_len) {
 }
 
 int validate_user_string(const char* s) {
-    return validate_user_string_max(s, 1024);
+    return validate_user_string_max(s, PATH_MAX);
 }
 
 
@@ -1052,9 +1052,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
-            #define EXEC_MAX_ARGS   1024
-            #define EXEC_MAX_ENVS   128
-            #define EXEC_POOL_SIZE  98304
+            #define EXEC_MAX_ARGS   CONFIG_EXEC_ARGS
+            #define EXEC_MAX_ENVS   CONFIG_EXEC_ENVS
+            #define EXEC_POOL_SIZE  CONFIG_EXEC_POOL
             typedef struct {
                 char kname[PATH_MAX];
                 char bin_path[PATH_MAX];
@@ -1233,8 +1233,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
-            /* Read only ELF headers/phdrs/PT_INTERP (16KB window; segments are demand-paged!) */
-            uint32_t hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+            /* Read only ELF headers/phdrs/PT_INTERP (segments are demand-paged!) */
+            uint32_t hdr_read_sz = (vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : vn->size;
             uint32_t alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
             uint8_t* buf = (uint8_t*) kmalloc(alloc_size);
             if (!buf) {
@@ -1310,7 +1310,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     argc++;
                     ep->kargv[argc] = 0;
                 }
-                hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+                hdr_read_sz = (vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : vn->size;
                 alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
                 buf = (uint8_t*) kmalloc(alloc_size);
                 if (!buf) {
@@ -1395,7 +1395,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOEXEC;
                     break;
                 }
-                uint32_t ihdr_sz = (interp_vn->size > 16384U) ? 16384U : interp_vn->size;
+                uint32_t ihdr_sz = (interp_vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : interp_vn->size;
                 uint32_t ialloc = ((ihdr_sz + 511U) / 512U) * 512U;
                 interp_buf = (uint8_t*) kmalloc(ialloc);
                 if (!interp_buf) {
@@ -1457,10 +1457,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             me->aslr_brk_offset   = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_pie_offset   = ((uint64_t)(random_u32() & 0x3FFFFULL)) << 12;
             uint64_t t_aslr = rdtsc_cycles() - t1;
-            me->fs_base = 0;
-            me->gs_base = 0;
-            me->clear_child_tid = 0;
-
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
             uint64_t t2 = rdtsc_cycles();
@@ -1488,6 +1484,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (interp_vn) vnode_unref(interp_vn);
             vnode_unref(vn);
             kfree(buf);
+
+            /* The new image is complete: from here on nothing can fail */
+            me->fs_base = 0;
+            me->gs_base = 0;
+            me->clear_child_tid = 0;
 
             me->exec_lookup_cycles = t_lookup_cycles;
             me->exec_read_cycles   = t_read_cycles;
@@ -1541,12 +1542,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 me->tid = me->pid;
             }
 
-            if (me->vma_list) {
-                vma_free_list(me->vma_list);
-            }
-            me->vma_list = new_vmas;
-
+            /* Change both together: other processes may look for pages to share */
+            uint64_t swap_flags = irq_save();
+            vma_t* old_vmas = me->vma_list;
             address_space_t old_as = me->as;
+            me->vma_list = new_vmas;
             me->as = new_as;
             me->entry_point = entry;
             me->user_stack_top = stack_top;
@@ -1557,7 +1557,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 me->group->vma_list = new_vmas;
                 me->group->heap_end = me->heap_end;
                 me->group->heap_mapped_up_to = me->heap_mapped_up_to;
+                me->group->was_threaded = 0;
             }
+            irq_restore(swap_flags);
+            vma_free_list(old_vmas);
 
             const char* ex_src = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
             int exi = 0;
@@ -2519,13 +2522,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             if (resolved_canon[0]) {
                 int ci = 0;
-                while (resolved_canon[ci] && ci < 1023) {
+                while (resolved_canon[ci] && ci < PATH_MAX - 1) {
                     me->cwd[ci] = resolved_canon[ci];
                     ci++;
                 }
                 me->cwd[ci] = '\0';
             } else {
-                vfs_path_canonical(path, me->cwd, me->cwd, 1024);
+                vfs_path_canonical(path, me->cwd, me->cwd, CONFIG_CWD_MAX);
             }
             regs->eax = 0;
             break;
@@ -2545,7 +2548,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (of->path[0]) {
                 int ci = 0;
-                while (of->path[ci] && ci < 1023) {
+                while (of->path[ci] && ci < PATH_MAX - 1) {
                     me->cwd[ci] = of->path[ci];
                     ci++;
                 }
@@ -4462,7 +4465,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int flags = type & ~0xF;
             type = type & 0xF;
 
-            if (domain != AF_UNIX && domain != AF_INET) {
+            if (domain != AF_UNIX && (domain != AF_INET || !CONFIG_NET)) {
                 regs->eax = (uint32_t) -EAFNOSUPPORT;
                 break;
             }

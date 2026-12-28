@@ -2,11 +2,12 @@
 #define BCACHE_H
 
 #include <stdint.h>
+#include "config.h"
 
 #define BCACHE_BLOCK_SIZE       512U
-#define BCACHE_DEFAULT_KB       2048U   /* 2 MB default (4096 blocks) */
-#define BCACHE_MIN_KB           1024U   /* 1 MB min */
-#define BCACHE_MAX_KB           4096U   /* 4 MB max */
+#define BCACHE_DEFAULT_KB       ((uint32_t)CONFIG_BCACHE_DEFAULT_KB)
+#define BCACHE_MIN_KB           ((uint32_t)CONFIG_BCACHE_MIN_KB)
+#define BCACHE_MAX_KB           ((uint32_t)CONFIG_BCACHE_MAX_KB)
 
 void bcache_configure_kb(uint32_t kb);
 void bcache_init(void);

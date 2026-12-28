@@ -7,10 +7,11 @@
 #include "serial.h"
 #include <string.h>
 
-#define BCACHE_HASH_BUCKETS  2048U
+#define BCACHE_HASH_BUCKETS  CONFIG_BCACHE_BUCKETS
 #define BCACHE_HASH_MASK     (BCACHE_HASH_BUCKETS - 1U)
 #define BCACHE_MAX_BLOCKS    ((BCACHE_MAX_KB * 1024U) / BCACHE_BLOCK_SIZE)
 #define BCACHE_MAX_PAGES     (BCACHE_MAX_BLOCKS / 8U)
+#define BCACHE_EVICT_SECTORS (BLKDEV_MAX_SECTORS < 32U ? BLKDEV_MAX_SECTORS : 32U)
 
 typedef struct {
     uint32_t lba;
@@ -147,6 +148,9 @@ void bcache_init(void) {
     if (!s_configured_kb && pmm_total_count() < 24576ULL) {
         target_kb = BCACHE_MIN_KB;
     }
+#if CONFIG_BCACHE_RAM_SHARE
+    if (!s_configured_kb) target_kb = (uint32_t)(pmm_total_count() * 4U / CONFIG_BCACHE_RAM_SHARE);
+#endif
     if (target_kb < BCACHE_MIN_KB) target_kb = BCACHE_MIN_KB;
     if (target_kb > BCACHE_MAX_KB) target_kb = BCACHE_MAX_KB;
 
@@ -164,7 +168,7 @@ void bcache_init(void) {
 
     s_meta = (bcache_meta_t*) kmalloc(sizeof(bcache_meta_t) * s_num_blocks);
     s_io_buf = (uint8_t*) kmalloc(BLKDEV_MAX_SECTORS * BCACHE_BLOCK_SIZE);
-    s_evict_buf = (uint8_t*) kmalloc(32U * BCACHE_BLOCK_SIZE);
+    s_evict_buf = (uint8_t*) kmalloc(BCACHE_EVICT_SECTORS * BCACHE_BLOCK_SIZE);
     s_dirty_slots = (uint32_t*) kmalloc(sizeof(uint32_t) * s_num_blocks);
 
     for (uint32_t i = 0; i < BCACHE_HASH_BUCKETS; i++) {
@@ -204,9 +208,9 @@ static int32_t pick_victim(void) {
     if (s_meta[victim].dirty) {
         /* Opportunistically coalesce adjacent dirty blocks starting at victim->lba */
         uint32_t base_lba = s_meta[victim].lba;
-        int32_t flush_slots[32];
+        int32_t flush_slots[BCACHE_EVICT_SECTORS];
         uint32_t run = 0;
-        while (run < 32U) {
+        while (run < BCACHE_EVICT_SECTORS) {
             int32_t sl = (run == 0) ? victim : find_slot(base_lba + run);
             if (sl < 0 || !s_meta[sl].dirty) break;
             memcpy(s_evict_buf + run * BCACHE_BLOCK_SIZE, slot_data(sl), BCACHE_BLOCK_SIZE);

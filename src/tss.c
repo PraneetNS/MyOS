@@ -1,13 +1,14 @@
 #include "tss.h"
 #include "gdt.h"
+#include "config.h"
 #include <stddef.h>
 
 struct tss_entry64 tss;
 
-/* IST stacks (8KB each for hardware safety) */
-static uint8_t df_stack[8192];
-static uint8_t nmi_stack[8192];
-static uint8_t mc_stack[8192];
+/* IST stacks */
+static uint8_t df_stack[CONFIG_FAULT_STACK] __attribute__((aligned(16)));
+static uint8_t nmi_stack[CONFIG_FAULT_STACK] __attribute__((aligned(16)));
+static uint8_t mc_stack[CONFIG_FAULT_STACK] __attribute__((aligned(16)));
 
 void tss_install(int gdt_slot, uint64_t rsp0) {
     uint8_t* p = (uint8_t*) &tss;

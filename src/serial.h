@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "config.h"
 
 #define COM1_PORT 0x3F8
 #define COM2_PORT 0x2F8
@@ -11,7 +12,11 @@ void serial_init(void);
 void serial_putc(char c);
 void serial_puts(const char* s);
 void serial_printf(const char* fmt, ...);
-void kprintf(const char* fmt, ...);
+#if !CONFIG_VERBOSE
+/* Diagnostics are left out together with their texts, but still compiled */
+#define serial_printf(...) do { if (0) (serial_printf)(__VA_ARGS__); } while (0)
+#endif
+void kprintf(const char* fmt, ...); /* serial port and screen, in every build */
 int ksnprintf(char* buf, size_t size, const char* fmt, ...);
 
 int serial_received(void);

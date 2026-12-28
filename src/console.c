@@ -170,8 +170,13 @@ static struct console_ops vga_text_ops = {
 /*                     FRAMEBUFFER TEXT BACKEND (128x48)                     */
 /* ========================================================================= */
 
+#if CONFIG_DISPLAY
 #define FB_COLS 128
 #define FB_ROWS 48
+#else /* never used: fb_is_present() is always 0 */
+#define FB_COLS 1
+#define FB_ROWS 2
+#endif
 #define FB_GLYPH_WIDTH 8
 #define FB_GLYPH_HEIGHT 16
 

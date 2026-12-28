@@ -52,7 +52,7 @@ typedef struct {
 #define ET_DYN       3
 
 #define PAGE_SIZE 4096ULL
-#define ELF_MAX_PHNUM 128
+#define ELF_MAX_PHNUM CONFIG_ELF_PHNUM
 #define ELF_MAX_SEG_MEMSZ (512ULL * 1024ULL * 1024ULL)
 #define ELF_USER_VA_LIMIT 0x00007FFFF0000000ULL
 
@@ -246,6 +246,9 @@ static int map_elf_segments(const Elf64_Ehdr* eh, const uint8_t* image,
         vma_t* vma = vma_create(seg_start, seg_end, prot, VMA_FLAG_FILE, vn, file_off, file_sz);
         if (!vma) return -ENOMEM;
         vma_set_file_path(vma, file_path);
+#if CONFIG_SHARE_FILE_PAGES
+        vma_identify_file(vma);
+#endif
         if (vma_insert(vmas_head, vma) != 0) {
             if (vma->file) vnode_unref(vma->file);
             kfree(vma);
