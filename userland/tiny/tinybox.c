@@ -213,14 +213,37 @@ static int cmd_poweroff(int argc, char** argv) {
 static int cmd_true(int argc, char** argv) { (void)argc; (void)argv; return 0; }
 static int cmd_false(int argc, char** argv) { (void)argc; (void)argv; return 1; }
 
-/* Use memory until it is gone: shows that only one process ends */
+__attribute__((noreturn)) static void run_and_quit(int argc, char** argv);
+static int exit_code(int status);
+
+/* eat KB [COMMAND]: use memory, and run a command with what is left. For tests of low memory. */
 static int cmd_eat(int argc, char** argv) {
     long kb = argc > 1 ? number(argv[1]) : 65536;
     char* at = (char*)sys(__NR_brk, 0, 0, 0, 0);
     char* end = at + kb * 1024;
     if ((char*)sys(__NR_brk, P(end), 0, 0, 0) != end) return fail("eat", -12);
     for (; at < end; at += 4096) *at = 1;
-    puts_("got it\n");
+    if (argc < 3) { puts_("got it\n"); return 0; }
+    int status = 0;
+    long pid = fork();
+    if (pid < 0) return fail("fork", pid);
+    if (pid == 0) run_and_quit(argc - 2, argv + 2);
+    wait4(pid, &status);
+    return exit_code(status);
+}
+
+/* load FILE: read it with one call into memory that is not there yet, so that the kernel has to allocate it */
+static int cmd_load(int argc, char** argv) {
+    long fd = argc > 1 ? open(argv[1], O_RDONLY) : -22;
+    if (fd < 0) return fail(argc > 1 ? argv[1] : "load FILE", fd);
+    long size = sys(__NR_lseek, fd, 0, 2, 0), at = sys(__NR_brk, 0, 0, 0, 0);
+    sys(__NR_lseek, fd, 0, 0, 0);
+    if (sys(__NR_brk, at + size, 0, 0, 0) != at + size) return fail(argv[1], -12);
+    long n = read(fd, at, size);
+    if (n < 0) return fail(argv[1], n);
+    puts_("loaded ");
+    putn(n, 0);
+    puts_("\n");
     return 0;
 }
 
@@ -236,7 +259,7 @@ static const struct command {
 } commands[] = {
     { "ask", cmd_ask }, { "cat", cmd_cat }, { "confine", cmd_confine }, { "cp", cmd_cp }, { "eat", cmd_eat },
     { "echo", cmd_echo }, { "false", cmd_false }, { "free", cmd_free }, { "help", cmd_help }, { "kill", cmd_kill },
-    { "ls", cmd_ls }, { "mkdir", cmd_mkdir }, { "mount", cmd_mount }, { "poweroff", cmd_poweroff }, { "ps", cmd_ps },
+    { "load", cmd_load }, { "ls", cmd_ls }, { "mkdir", cmd_mkdir }, { "mount", cmd_mount }, { "poweroff", cmd_poweroff }, { "ps", cmd_ps },
     { "rm", cmd_rm }, { "rmdir", cmd_rmdir }, { "sh", cmd_sh }, { "spawn", cmd_spawn }, { "sync", cmd_sync },
     { "true", cmd_true }, { "umount", cmd_umount }, { "uname", cmd_uname }, { "uptime", cmd_uptime },
 };
@@ -260,6 +283,7 @@ static int cmd_help(int argc, char** argv) {
 __attribute__((noreturn)) static void run_and_quit(int argc, char** argv) {
     static char* env[] = { "PATH=/bin:/usr/bin", "HOME=/", 0 };
     const struct command* c = find_command(argv[0]);
+    sys(__NR_prctl, 15, P(argv[0]), 0, 0); /* the name for ps */
     if (c) quit(c->run(argc, argv));
     long e = execve(argv[0], argv, env);
     fail(argv[0], e);
@@ -832,7 +856,7 @@ static void init(void) {
     flush();
     for (;;) {
         long shell = fork(), pid;
-        if (shell == 0) quit(cmd_sh(0, 0));
+        if (shell == 0) sys(__NR_prctl, 15, P("sh"), 0, 0), quit(cmd_sh(0, 0));
         do pid = wait4(-1, 0); while (pid >= 0 && pid != shell);
         if (shell < 0) sys(__NR_poll, 0, 0, 500, 0); /* no memory for a shell right now */
     }

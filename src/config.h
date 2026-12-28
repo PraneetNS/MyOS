@@ -27,6 +27,7 @@
 #define CONFIG_KHEAP_INITIAL     1          /* steps taken at boot */
 #define CONFIG_KHEAP_TRIM        1          /* give free chunks back to the frame allocator */
 #define CONFIG_SHARE_FILE_PAGES  1          /* processes share read-only pages of one file */
+#define CONFIG_OOM_LARGEST       1          /* out of memory: end the largest process, not the one that asked */
 
 /* Processes */
 #define CONFIG_PROCESSES         16
@@ -84,6 +85,7 @@
 #define CONFIG_KHEAP_INITIAL     ((pmm_total_count() >= 32768U) ? 8U : 4U)
 #define CONFIG_KHEAP_TRIM        0
 #define CONFIG_SHARE_FILE_PAGES  0
+#define CONFIG_OOM_LARGEST       0
 
 #define CONFIG_PROCESSES         128
 #define CONFIG_STATIC_GROUPS     1

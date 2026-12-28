@@ -38,6 +38,10 @@ static int frames_available(uint64_t count) {
     return free_frames >= count + (s_emergency ? 0 : PMM_RESERVE);
 }
 
+int pmm_can_allocate(uint64_t count) {
+    return frames_available(count);
+}
+
 void pmm_set_emergency(int on) {
     s_emergency = on;
 }

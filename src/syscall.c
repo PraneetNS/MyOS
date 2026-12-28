@@ -1473,7 +1473,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 kfree(buf);
                 vmm_destroy_address_space(&new_as);
                 kfree(ep);
-                regs->eax = (uint32_t) -ENOEXEC;
+                regs->eax = (uint32_t) (pmm_can_allocate(4) ? -ENOEXEC : -ENOMEM);
                 break;
             }
             uint64_t t_elf = rdtsc_cycles() - t2;

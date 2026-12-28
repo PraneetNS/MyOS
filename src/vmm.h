@@ -34,6 +34,9 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, struct vma*
    Returns 0 if the page is not mapped. */
 uint64_t vmm_virt_to_phys(address_space_t* as, uint64_t vaddr);
 
+/* Mapped user pages, counting shared ones by share */
+uint64_t vmm_resident_pages(address_space_t* as);
+
 void vmm_switch(address_space_t* as);
 void vmm_switch_to_kernel(void);
 
