@@ -35,7 +35,7 @@ struct idt_ptr64 {
 } __attribute__((packed));
 
 #define IDT_ENTRIES 256
-#define MAX_IRQ_HANDLERS 4
+#define MAX_IRQ_HANDLERS 8
 static struct idt_entry64 idt[IDT_ENTRIES];
 static struct idt_ptr64   idt_pointer;
 
@@ -97,6 +97,9 @@ void register_interrupt_handler(uint8_t n, isr_handler_t handler) {
             interrupt_handler_counts[n] = cnt + 1;
             return;
         }
+        /* Never take the line from a driver that works, which may be the disk's */
+        kprintf("[irq] line %u has too many handlers, one was not installed\n", n - 32);
+        return;
     }
     interrupt_handlers[n][0] = handler;
     interrupt_handler_counts[n] = 1;
