@@ -866,6 +866,59 @@ static const struct fs_ops net_killswitch_ops = {
     .stat = procfs_file_stat
 };
 
+/* "eth0 52:54:00:12:34:56 10.0.2.15 255.255.255.0 10.0.2.2 10.0.2.3": card, address, mask, gateway, DNS server */
+static int net_address_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    (void) vn;
+    netdev_t* d = netdev_get_default();
+    if (d->flags & NETDEV_FLAG_LOOPBACK) return 0; /* no card */
+    char text[128];
+    const uint32_t a[4] = { d->ip, d->netmask, d->gateway, d->dns };
+    int len = ksnprintf(text, sizeof(text), "%s %02x:%02x:%02x:%02x:%02x:%02x", d->name,
+                        d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5]);
+    for (int i = 0; i < 4; i++) {
+        const uint8_t* b = (const uint8_t*) &a[i];
+        len += ksnprintf(text + len, sizeof(text) - (size_t) len, " %u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    }
+    len += ksnprintf(text + len, sizeof(text) - (size_t) len, "\n");
+    return procfs_read_helper(text, len, offset, buf, count);
+}
+
+/* Takes address, mask, gateway and DNS server in one write; 0.0.0.0 means that there is none of the last two */
+static int net_address_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+    (void) vn; (void) offset;
+    process_t* me = scheduler_current();
+    if (me && me->agent_id != 0) {
+        agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "write /proc/sys/net/address denied for agent");
+        return -EPERM;
+    }
+    char text[80];
+    if (count == 0 || count >= sizeof(text)) return -EINVAL;
+    memcpy(text, buf, count);
+    text[count] = '\0';
+    uint32_t a[4] = {0};
+    const char* p = text;
+    for (int i = 0; i < 16; i++) {
+        uint32_t v = 0;
+        int digits = 0;
+        for (; *p >= '0' && *p <= '9' && digits < 3; p++, digits++) v = v * 10 + (uint32_t) (*p - '0');
+        if (digits == 0 || v > 255) return -EINVAL;
+        ((uint8_t*) a)[i] = (uint8_t) v;
+        if (i < 15 && *p++ != (i % 4 == 3 ? ' ' : '.')) return -EINVAL;
+    }
+    if (*p == '\n') p++;
+    if (*p) return -EINVAL;
+    int rc = netdev_configure(a[0], a[1], a[2], a[3]);
+    return rc < 0 ? rc : (int) count;
+}
+
+static const struct fs_ops net_address_ops = {
+    .read = net_address_read,
+    .write = net_address_write,
+    .stat = procfs_file_stat
+};
+
+static vnode_t proc_sys_net_address_vnode = { .type = VNODE_FILE, .ops = &net_address_ops, .refcount = 1000 };
+
 static vnode_t proc_sys_dir_vnode;
 static vnode_t proc_sys_net_dir_vnode;
 static vnode_t proc_sys_net_killswitch_vnode;
@@ -880,6 +933,11 @@ static int proc_sys_net_dir_lookup(vnode_t* dir, const char* name, vnode_t** out
     if (streq(name, "..")) {
         *out = &proc_sys_dir_vnode;
         vnode_ref(&proc_sys_dir_vnode);
+        return 0;
+    }
+    if (streq(name, "address")) {
+        *out = &proc_sys_net_address_vnode;
+        vnode_ref(&proc_sys_net_address_vnode);
         return 0;
     }
     if (streq(name, "killswitch")) {
@@ -905,6 +963,11 @@ static int proc_sys_net_dir_readdir(vnode_t* dir, uint32_t index, struct dirent*
     if (index == 2) {
         entry->d_ino = 310; entry->d_type = 1; entry->d_size = 0;
         int p = 0; append_str(entry->d_name, &p, sizeof(entry->d_name), "killswitch");
+        return 1;
+    }
+    if (index == 3) {
+        entry->d_ino = 311; entry->d_type = 1; entry->d_size = 0;
+        int p = 0; append_str(entry->d_name, &p, sizeof(entry->d_name), "address");
         return 1;
     }
     return 0;

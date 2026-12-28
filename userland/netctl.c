@@ -11,13 +11,41 @@
 #include <sys/wait.h>
 #include <intent.h>
 #include <json.h>
+#include "include/netconf.h"
 
 static void print_usage(const char* prog) {
     printf("Usage:\n");
     printf("  %s status\n", prog);
     printf("  %s dhcp\n", prog);
-    printf("  %s static <ip> <netmask> <gateway>\n", prog);
+    printf("  %s static <ip> <netmask> <gateway> [<dns>]\n", prog);
+    printf("  %s up            (the saved static address, or DHCP)\n", prog);
     printf("  %s killswitch [on|off]\n", prog);
+}
+
+static int set_static(const char* ip, const char* mask, const char* gateway, const char* dns) {
+    if (netconf_set(ip, mask, gateway, dns) != 0) {
+        fprintf(stderr, "netctl: cannot set the address: %s\n", strerror(errno));
+        return 1;
+    }
+    printf("Address %s, mask %s, gateway %s, DNS %s\n", ip, mask, gateway, dns);
+    return 0;
+}
+
+static int up(void) {
+    char line[64], method[16] = "dhcp", ip[16] = "", mask[16] = "", gateway[16] = "0.0.0.0", dns[16] = "0.0.0.0";
+    FILE* f = fopen("/etc/network.conf", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        sscanf(line, "method=%15s", method);
+        sscanf(line, "ip=%15s", ip);
+        sscanf(line, "netmask=%15s", mask);
+        sscanf(line, "gateway=%15s", gateway);
+        sscanf(line, "dns=%15s", dns);
+    }
+    if (f) fclose(f);
+    if (strcmp(method, "static") == 0) return set_static(ip, mask, gateway, dns);
+    execl("/bin/dhcp", "dhcp", NULL);
+    perror("dhcp");
+    return 1;
 }
 
 int main(int argc, char** argv) {
@@ -84,9 +112,17 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
-        printf("Setting static config on eth0: IP=%s Mask=%s GW=%s\n", argv[2], argv[3], argv[4]);
+        struct netconf now;
+        const char* dns = argc >= 6 ? argv[5] : netconf_get(&now) == 0 ? now.dns : "0.0.0.0";
+        if (set_static(argv[2], argv[3], argv[4], dns) != 0) return 1;
+        if (netconf_save("static", argv[2], argv[3], argv[4], dns) != 0) {
+            perror("netctl: cannot save the address");
+            return 1;
+        }
         return 0;
     }
+
+    if (strcmp(argv[1], "up") == 0) return up();
 
     print_usage(argv[0]);
     return 1;

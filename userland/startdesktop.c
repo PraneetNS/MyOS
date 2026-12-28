@@ -13,10 +13,10 @@ static void on_stop(int sig) {
     s_stop = 1;
 }
 
-static pid_t start(const char* path) {
+static pid_t start(const char* path, const char* arg) {
     pid_t pid = fork();
     if (pid == 0) {
-        execl(path, path, (char*)NULL);
+        execl(path, path, arg, (char*)NULL);
         perror(path);
         _exit(127);
     }
@@ -27,12 +27,13 @@ int main(void) {
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
     unlink("/run/display.sock"); /* left over when a window manager was killed */
-    pid_t wm = start("/bin/wm.elf"), shell = -1;
+    pid_t wm = start("/bin/wm.elf", NULL), shell = -1;
+    start("/bin/netctl", "up"); /* ends by itself */
     struct stat st;
     for (int i = 0; i < 100 && stat("/run/display.sock", &st) != 0; i++) usleep(50000);
 
     while (wm > 0 && !s_stop) {
-        if (shell <= 0) shell = start("/bin/desktop.elf");
+        if (shell <= 0) shell = start("/bin/desktop.elf", NULL);
         int status;
         pid_t done = waitpid(-1, &status, WNOHANG);
         if (done == wm) wm = -1;

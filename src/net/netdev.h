@@ -39,6 +39,8 @@ int netdev_register(netdev_t* dev);
 void netdev_rx(netdev_t* dev, const void* frame, uint32_t len);
 /* Reports the cable state. When the default device loses its link, another one takes over its address. */
 void netdev_set_link(netdev_t* dev, int up);
+/* Gives the default device a new address; -EINVAL if it makes no sense, -ENODEV without a card */
+int netdev_configure(uint32_t ip, uint32_t netmask, uint32_t gateway, uint32_t dns);
 netdev_t* netdev_get_by_name(const char* name);
 netdev_t* netdev_get_default(void);
 netdev_t* netdev_get_loopback(void);

@@ -1,5 +1,6 @@
 #include "netdev.h"
 #include "arp.h"
+#include "errno.h"
 #include "io.h"
 #include "serial.h"
 #include <string.h>
@@ -81,6 +82,22 @@ static void set_default(netdev_t* dev) {
     }
     s_default = dev;
     kprintf("[net] %s is the default network device\n", dev->name);
+}
+
+int netdev_configure(uint32_t ip, uint32_t netmask, uint32_t gateway, uint32_t dns) {
+    uint32_t host = __builtin_bswap32(ip), mask = __builtin_bswap32(netmask), inverse = ~mask;
+    if (!s_default) return -ENODEV;
+    if ((host >> 24) == 0 || (host >> 24) == 127 || (host >> 24) >= 224) return -EINVAL;
+    if (mask == 0 || (inverse & (inverse + 1)) != 0) return -EINVAL; /* ones, then zeros */
+    if (inverse > 1 && ((host & inverse) == 0 || (host & inverse) == inverse)) return -EINVAL; /* the network, broadcast */
+    uint64_t f = irq_save();
+    s_default->ip = ip;
+    s_default->netmask = netmask;
+    s_default->gateway = gateway;
+    s_default->dns = dns;
+    arp_init(); /* the neighbours of the old network */
+    irq_restore(f);
+    return 0;
 }
 
 int netdev_register(netdev_t* dev) {

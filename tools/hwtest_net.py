@@ -93,8 +93,7 @@ def test_card(card, port, tmp):
     mac = "52:54:00:ab:cd:%02x" % (CARDS.index(card) + 1)
     raw_mac = bytes.fromhex(mac.replace(":", ""))
     udp = free_udp_port()
-    # The client falls back to 10.0.2.15 without an answer, so the server gives out something else
-    extra = ["-netdev", f"user,id=n0,dhcpstart=10.0.2.40,hostfwd=udp:127.0.0.1:{udp}-10.0.2.15:9",
+    extra = ["-netdev", f"user,id=n0,dhcpstart=10.0.2.40,hostfwd=udp:127.0.0.1:{udp}-10.0.2.40:9",
              "-device", f"{card},netdev=n0,mac={mac}", "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}"]
     with KernelVM(extra=extra) as vm:
         need("eth0 is the default network device" in vm.console, card + ": not the default device")
@@ -173,11 +172,85 @@ def test_two_cards(tmp):
         vm.poweroff()
 
 
+def test_other_network(tmp):
+    """Nothing here is what QEMU uses by default, so only a lease that is really applied can work"""
+    user = "user,id=n0,net=192.168.77.0/24,host=192.168.77.1,dns=192.168.77.3,dhcpstart=192.168.77.50"
+    pcap = os.path.join(tmp, "other.pcap")
+    with KernelVM(extra=["-netdev", user, "-device", "e1000,netdev=n0,mac=52:54:00:77:00:01",
+                         "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}"]) as vm:
+        vm.check("ping -c 1 192.168.77.1", "0 received")
+        vm.check("dhcp", "IP=192.168.77.50 Mask=255.255.255.0 GW=192.168.77.1 DNS=192.168.77.3")
+        ask = next(f for f in frames(pcap) if f[12:14] == b"\x08\x00" and f[23] == 17 and f[36:38] == b"\0\x43")
+        need(ask[:6] == b"\xff" * 6 and ask[26:34] == b"\0" * 4 + b"\xff" * 4, "DISCOVER must go from 0.0.0.0 to everybody")
+        need(ask[70:76].hex() == "525400770001", "wrong MAC address in DISCOVER")
+        vm.check("ifconfig", "52:54:00:77:00:01", "192.168.77.50")
+        vm.check("cat /etc/resolv.conf", "nameserver 192.168.77.3")
+        vm.check("ping -c 1 192.168.77.1", "1 received")
+
+        vm.check("netctl static 192.168.77.60 255.255.255.0 192.168.77.1; echo rc=$?", "rc=0")
+        vm.check("ping -c 1 192.168.77.1", "1 received")
+        vm.check("ifconfig eth0 192.168.77.61; echo rc=$?", "rc=0")
+        vm.check("cat /proc/sys/net/address", " 192.168.77.61 255.255.255.0 192.168.77.1 192.168.77.3")
+        vm.check("netctl up", "Address 192.168.77.60")
+        vm.check("cat /proc/sys/net/address", " 192.168.77.60 255.255.255.0 192.168.77.1 192.168.77.3")
+        for bad in ("127.0.0.1 255.0.0.0", "192.168.77.9 255.0.255.0", "192.168.77.255 255.255.255.0",
+                    "300.1.1.1 255.0.0.0", "1.2.3 255.0.0.0", "224.0.0.1 255.0.0.0"):
+            vm.check(f"netctl static {bad} 192.168.77.1; echo rc=$?", "rc=1")
+        vm.check("cat /proc/sys/net/address", " 192.168.77.60 255.255.255.0 192.168.77.1 192.168.77.3")
+        healthy(vm)
+        vm.poweroff()
+
+
+def test_wire(tmp):
+    """Raw frames: no DHCP server at all, and packets for 127.0.0.1 from outside"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        guest = free_udp_port()
+        net = (f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={guest},"
+               f"remote.type=inet,remote.host=127.0.0.1,remote.port={s.getsockname()[1]}")
+        with KernelVM(extra=["-netdev", net, "-device", "e1000,netdev=n0,mac=52:54:00:77:00:02"]) as vm:
+            out = vm.check("dhcp; echo rc=$?", "no DHCP server answered", "rc=1", absent=("Lease acquired",), timeout=40)
+            need("10.0.2.15" in out, out)
+            mac, peer = bytes.fromhex("525400770002"), bytes.fromhex("525400770099")
+            here, there = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 9])
+
+            def checksum(b):
+                n = sum(struct.unpack(f">{len(b) // 2}H", b))
+                n = (n & 0xFFFF) + (n >> 16)
+                return struct.pack(">H", ~((n & 0xFFFF) + (n >> 16)) & 0xFFFF)
+
+            def echo(dst):
+                icmp = b"\x08\0\0\0" + b"\x12\x34\0\x01" + b"abcdefgh"
+                icmp = icmp[:2] + checksum(icmp) + icmp[4:]
+                ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(icmp), 1, 0, 64, 1, 0) + there + dst
+                return mac + peer + b"\x08\0" + ip[:10] + checksum(ip) + ip[12:] + icmp
+
+            def replies(dst):
+                s.settimeout(0.5)
+                n = 0
+                try:
+                    s.sendto(echo(dst), ("127.0.0.1", guest))
+                    while True:
+                        f = s.recv(4096)
+                        n += f[12:14] == b"\x08\0" and f[23] == 1 and f[34] == 0
+                except socket.timeout:
+                    return n
+
+            arp = struct.pack(">HHBBH", 1, 0x800, 6, 4, 2) + peer + there + mac + here
+            s.sendto(mac + peer + b"\x08\x06" + arp, ("127.0.0.1", guest)) # the guest must know where to answer
+            need(replies(here) == 1, "no answer to a normal ping")
+            need(replies(bytes([127, 0, 0, 1])) == 0, "answered a packet for 127.0.0.1 from the network")
+            need(replies(here) == 1, "no answer to a normal ping afterwards")
+            healthy(vm)
+            vm.poweroff()
+
+
 def test_no_card(tmp):
     with KernelVM(extra=["-nic", "none"]) as vm: # without this QEMU adds an e1000
         need(not re.search(r"\[(e1000|rtl8139|pcnet)\]", vm.console), "a driver found a card that is not there")
         vm.check("cat /proc/net/dev", "lo:", absent=("eth0",))
         vm.check("ping -c 1 127.0.0.1", "1 received")
+        vm.check("dhcp; echo rc=$?", "no network card", "rc=1")
         vm.check("ping -c 1 10.0.2.2", "0 received")
         healthy(vm)
         vm.poweroff()
@@ -190,9 +263,10 @@ def main():
     only = sys.argv[1:]
     with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp, ThreadPoolExecutor(2) as pool:
         jobs = {c: pool.submit(test_card, c, port, tmp) for c in CARDS if not only or c in only}
-        if not only:
-            jobs["two cards"] = pool.submit(test_two_cards, tmp)
-            jobs["no card"] = pool.submit(test_no_card, tmp)
+        for name, test in (("two cards", test_two_cards), ("other network", test_other_network), ("wire", test_wire),
+                           ("no card", test_no_card)):
+            if not only or name in only:
+                jobs[name] = pool.submit(test, tmp)
         failed = 0
         for name, job in jobs.items():
             try:
