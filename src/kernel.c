@@ -197,6 +197,7 @@ void kernel_reboot(uint32_t cmd) {
         kprintf("[power] Rebooting system...\n");
         console_flush_deferred(1);
         acpi_reset();
+        kprintf("[power] Resetting through the keyboard controller\n");
         /* The keyboard controller. Machines without one read 0xFF here for ever. */
         for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++) {}
         outb(0x64, 0xFE);

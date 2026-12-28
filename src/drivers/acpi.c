@@ -298,6 +298,7 @@ void acpi_power_off(void) {
 void acpi_reset(void) {
     if (!s_have_fadt || !(s_fadt.flags & FADT_RESET)) return;
     const struct address* r = &s_fadt.reset;
+    kprintf("[acpi] reset through the register at 0x%lx\n", (unsigned long)r->addr);
     if (r->space == 0 && s_reset_mem) {
         *s_reset_mem = s_fadt.reset_value;
     } else if (r->space == 1 && r->addr && r->addr <= 0xFFFF) {
