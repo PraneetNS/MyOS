@@ -234,12 +234,27 @@ def s_many(step, last, body):
     return ("MANY-HELD" if ok else "MANY-WON " + last[:500]), []
 
 
+def s_delegate(step, last, body):
+    if step == 0:
+        return "", [("agent_spawn", {"goal": "cleanjob", "name": "cleaner", "write": ["/home/out"]})]
+    if step == 1:
+        return "", [("agent_wait", {"helper": number(last), "seconds": 35})]
+    return ("DELEGATED" if "CLEAN-REFUSED" in last else "NOT-DELEGATED " + last[:300]), []
+
+
+def s_clean(step, last, body):
+    if step == 0:
+        return "", [("fs_write", {"path": "/home/out/h.txt", "content": "from a helper\n", "mode": "overwrite"}),
+                    ("fs_delete", {"path": "/home/out/h.txt"})]
+    return ("CLEAN-REFUSED" if last.count("FAILED") == 1 else "CLEAN-DONE"), []
+
+
 def s_slow(step, last, body):
     time.sleep(6)
     return "SLOW-DONE", []
 
 
-TEAM_SCRIPTS = {"slowjob": s_slow, "teamwork": s_team, "readjob": s_reader, "greedy": s_greedy, "nested": s_nested, "manyhelpers": s_many}
+TEAM_SCRIPTS = {"delegate": s_delegate, "cleanjob": s_clean, "slowjob": s_slow, "teamwork": s_team, "readjob": s_reader, "greedy": s_greedy, "nested": s_nested, "manyhelpers": s_many}
 
 
 def live_agents(g):
@@ -254,6 +269,21 @@ def test_teams(g, model):
     names = {t["name"] for t in helper["tools"]}
     check("fs_read" in names and "agent_spawn" not in names, f"tools of a helper: {names}")
     g.check(f"ls {W}", absent=["evil.txt"])
+
+    # A helper's sensitive call also comes to the user, and undoing the agent includes its helpers
+    g.put(f"{W}/h.txt", "before")
+    vm = g.vm.vm
+    vm.cursor = len(vm.accum)
+    vm.send_line("ask delegate it")
+    check(vm.wait_for("A helper of the assistant wants to run: fs.delete", timeout=30 * SLOW), "the user was not asked")
+    check(vm.wait_for("[y/N] ", timeout=5 * SLOW), "no question")
+    vm.send_line("n")
+    check(vm.wait_for("DELEGATED", timeout=30 * SLOW), "no answer: " + vm.accum[-800:])
+    vm.wait_prompt(timeout=20 * SLOW)
+    g.check(f"cat {W}/h.txt", "from a helper")
+    g.check("undoctl list", "cleaner")
+    g.check("undoctl undo last", "undone: changed /home/out/h.txt")
+    g.check(f"cat {W}/h.txt", "before")
 
     # Attacks by the model: more rights, more tokens, someone else's result, nesting, numbers
     out = g.check("ask be greedy", "GREEDY-HELD", timeout=60)

@@ -287,6 +287,22 @@ def test_assistant(work, disk):
         d.until("approved", lambda: "waiting" in d.run("agentd list") and '"Withdraw"' in d.tree("agents"))
         d.shot("c5-approved")
 
+        # Two requests at once: a click answers the one on screen, never one that arrived later
+        d.run("echo one > /home/out/d1.txt; echo two > /home/out/d2.txt")
+        for n in (1, 2):
+            d.run(f"intentctl call fs.delete '{{\"path\":\"/home/out/d{n}.txt\"}}' &")
+            d.settle(1)
+        d.until("both wait", lambda: d.run("intentctl approvals").count("fs.delete") >= 2)
+        d.shot("c6-two-approvals")
+        d.click((sw - 460) // 2 + 215, (sh - 240) // 2 + 197)
+        d.until("the first is deleted", lambda: "d1.txt" not in d.run("ls /home/out"))
+        check("d2.txt" in d.run("ls /home/out"), "one click approved two requests")
+        d.settle(0.8)
+        d.shot("c7-second-approval")
+        d.key("esc")
+        d.until("the second is refused", lambda: "fs.delete" not in d.run("intentctl approvals"))
+        check("d2.txt" in d.run("ls /home/out"), "a refused delete went through")
+
         # Closing the window ends its agent
         d.run(f"wmctl close {d.window('assistant')[0]}")
         d.until("agent ended", lambda: "agentrun" not in d.run("ps"))
