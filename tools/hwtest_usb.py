@@ -201,7 +201,7 @@ def main():
             for round_ in range(3):
                 qmp.hmp(f"drive_add 0 if=none,id=r{round_},file={rom},format=raw,readonly=on")
                 qmp.hmp(f"device_add usb-storage,bus=xhci.0,port=4,drive=r{round_},id=rom")
-                wait(vm, "] sdb: ", round_ + 1)
+                wait(vm, "[block] sdb: ", round_ + 1)
                 vm.check("mount /dev/sdb /mnt ; cat /mnt/hello.txt", "hello from usb")
                 qmp.hmp("device_del rom")
                 wait(vm, "[usb] device 46f4:0001 removed", round_ + 1)

@@ -42,7 +42,7 @@ def main():
             for n in range(4):
                 qmp.hmp(f"drive_add 0 if=none,id=u{n},file={image},format=raw")
                 qmp.hmp(f"device_add usb-storage,bus=xhci.0,port=1,drive=u{n},id=stick")
-                wait(vm, "] sda: ", n + 1)
+                wait(vm, "[block] sda: ", n + 1)
                 vm.check("mount /dev/sda /mnt ; echo RC=$?", "RC=0")
                 if n == 0:
                     vm.check("cp /home/keep.bin /mnt/keep.bin ; sync ; echo RC=$?", "RC=0")

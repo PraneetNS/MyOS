@@ -148,6 +148,11 @@ def monitor(path, command):
         time.sleep(0.2)
 
 
+def route_cards(vm):
+    """The devices in the routing table, without kernel messages that arrive in between"""
+    return set(re.findall(r"^[0-9.]+ +[0-9.]+ +0x\d+ .* (\w+) *$", vm.run("cat /proc/net/route"), re.M))
+
+
 def test_two_cards(tmp):
     """Names, one address, and the second card takes over when the first loses its cable"""
     sock = os.path.join(tmp, "mon")
@@ -156,18 +161,18 @@ def test_two_cards(tmp):
         extra += ["-netdev", f"user,id=n{i}", "-device", f"{card},id=c{i},netdev=n{i}"]
     with KernelVM(extra=extra) as vm:
         need(re.search(r"\[e1000\] eth0:", vm.console) and re.search(r"\[rtl8139\] eth1:", vm.console), "names")
-        vm.check("cat /proc/net/route", "eth0", absent=("eth1",))
+        need(route_cards(vm) == {"lo", "eth0"}, "eth0 must have the address")
         vm.check("ping -c 1 10.0.2.2", "1 received")
         need(counters(vm, "eth0")["tx"] and not counters(vm, "eth1")["tx"], "eth0 must be used")
         monitor(sock, "set_link c0 off")
         vm.run("true")
         need("eth0: link down" in vm.console and "eth1 is the default" in vm.console, "no message about the link")
-        vm.check("cat /proc/net/route", "eth1", absent=("eth0",))
+        need(route_cards(vm) == {"lo", "eth1"}, "eth1 must have the address")
         vm.check("ping -c 1 10.0.2.2", "1 received")
         need(counters(vm, "eth1")["tx"], "eth1 must be used")
         monitor(sock, "set_link c0 on") # coming back does not interrupt what works
         vm.run("true")
-        vm.check("cat /proc/net/route", "eth1", absent=("eth0",))
+        need(route_cards(vm) == {"lo", "eth1"}, "eth1 must have the address")
         vm.check("ping -c 1 10.0.2.2", "1 received")
         healthy(vm)
         vm.poweroff()

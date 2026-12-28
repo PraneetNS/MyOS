@@ -470,11 +470,13 @@ int bcache_sync(void) {
         idx += run;
     }
 
+    kmutex_end_long_op(&bcache_mutex);
+    kmutex_unlock(&bcache_mutex);
+
+    /* Everything is handed over; now the disk makes it permanent, which can take seconds. Without
+     * the lock, because otherwise nobody could read a file meanwhile. */
     if (blkdev_flush() != 0) {
         err = -1;
     }
-
-    kmutex_end_long_op(&bcache_mutex);
-    kmutex_unlock(&bcache_mutex);
     return err;
 }

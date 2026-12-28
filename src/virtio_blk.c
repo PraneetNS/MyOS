@@ -104,6 +104,16 @@ static kmutex_t s_vblk_lock;
 static int s_vblk_wait_chan = 0;
 static volatile int s_req_done = 0;
 
+/* A flush can take seconds on a slow disk. It has its own two descriptors at the end of the queue
+ * and its own lock, so that reads and writes go on meanwhile. Queues that are too short do without. */
+#define FLUSH_HEAD ((uint16_t)(s_qsize - 2))
+#define FLUSH_HDR_OFF    96U /* behind the header (0) and status (64) of the other requests */
+#define FLUSH_STATUS_OFF 112U
+static int s_own_flush = 0;
+static kmutex_t s_flush_lock;
+static int s_flush_wait_chan = 0;
+static volatile int s_flush_done = 0;
+
 static uint64_t s_stat_reqs = 0;
 static uint64_t s_stat_irqs = 0;
 static uint64_t s_stat_sectors_rd = 0;
@@ -127,14 +137,30 @@ static void virtio_blk_irq(struct registers* regs) {
     asm volatile ("lfence" ::: "memory");
     int completed = 0;
     while (s_last_used != s_used->idx) {
+        uint32_t head = s_used->ring[s_last_used % s_qsize].id;
         s_last_used++;
         completed = 1;
+        if (s_own_flush && head == FLUSH_HEAD) {
+            s_flush_done = 1;
+            scheduler_wake_channel(&s_flush_wait_chan);
+        } else {
+            s_req_done = 1;
+            scheduler_wake_channel(&s_vblk_wait_chan);
+        }
     }
-    if (completed) {
-        s_req_done = 1;
-        scheduler_wake_channel(&s_vblk_wait_chan);
-        scheduler_request_preempt();
-    }
+    if (completed) scheduler_request_preempt();
+}
+
+/* Hand the chain that starts at descriptor head to the device */
+static void vblk_kick(uint16_t head) {
+    uint64_t flags = irq_save(); /* a flush and another request can come at the same time */
+    s_avail->ring[s_avail->idx % s_qsize] = head;
+    asm volatile ("sfence" ::: "memory");
+    s_avail->idx++;
+    asm volatile ("mfence" ::: "memory");
+    outw(s_io_base + VIRTIO_REG_QUEUE_NOT, 0);
+    s_stat_reqs++;
+    irq_restore(flags);
 }
 
 static int virtio_blk_submit(uint32_t type, uint64_t lba, uint32_t count, void* buf) {
@@ -200,13 +226,7 @@ static int virtio_blk_submit(uint32_t type, uint64_t lba, uint32_t count, void* 
 
     /* Arm completion flag BEFORE notifying host */
     s_req_done = 0;
-    s_avail->ring[s_avail->idx % s_qsize] = 0;
-    asm volatile ("sfence" ::: "memory");
-    s_avail->idx++;
-    asm volatile ("mfence" ::: "memory");
-
-    /* Notify queue 0 */
-    outw(s_io_base + VIRTIO_REG_QUEUE_NOT, 0);
+    vblk_kick(0);
 
     /* Interrupt-driven wait: sleep on wait queue (no busy polling!) */
     if (sched_up) {
@@ -221,7 +241,6 @@ static int virtio_blk_submit(uint32_t type, uint64_t lba, uint32_t count, void* 
 
     asm volatile ("lfence" ::: "memory");
     uint8_t status = *s_status_virt;
-    s_stat_reqs++;
 
     int ret = 0;
     if (status != VIRTIO_BLK_S_OK) {
@@ -248,6 +267,28 @@ static int virtio_blk_write(uint64_t lba, uint32_t count, const void* buf) {
 }
 
 static int virtio_blk_flush(void) {
+    if (s_own_flush && s_has_flush && scheduler_is_started()) {
+        uint8_t* page = (uint8_t*) s_hdr_virt;
+        struct virtio_blk_req_hdr* hdr = (struct virtio_blk_req_hdr*)(page + FLUSH_HDR_OFF);
+        kmutex_lock(&s_flush_lock);
+        hdr->type = VIRTIO_BLK_T_FLUSH;
+        hdr->reserved = 0;
+        hdr->sector = 0;
+        page[FLUSH_STATUS_OFF] = 0xFF;
+        s_desc[FLUSH_HEAD] = (struct vblk_vring_desc){ .addr = s_hdr_phys + FLUSH_HDR_OFF, .len = sizeof(*hdr),
+                                                       .flags = VRING_DESC_F_NEXT, .next = (uint16_t)(FLUSH_HEAD + 1) };
+        s_desc[FLUSH_HEAD + 1] = (struct vblk_vring_desc){ .addr = s_hdr_phys + FLUSH_STATUS_OFF, .len = 1,
+                                                           .flags = VRING_DESC_F_WRITE, .next = 0 };
+        s_flush_done = 0;
+        vblk_kick(FLUSH_HEAD);
+        kmutex_begin_long_op(&s_flush_lock);
+        scheduler_wait_until(&s_flush_done, &s_flush_wait_chan);
+        kmutex_end_long_op(&s_flush_lock);
+        asm volatile ("lfence" ::: "memory");
+        int ok = ((volatile uint8_t*) page)[FLUSH_STATUS_OFF] == VIRTIO_BLK_S_OK;
+        kmutex_unlock(&s_flush_lock);
+        return ok ? 0 : -EIO;
+    }
     return virtio_blk_submit(VIRTIO_BLK_T_FLUSH, 0, 0, NULL);
 }
 
@@ -300,7 +341,8 @@ int virtio_blk_init(blkdev_ops_t* out_ops) {
     }
 
     /* Ensure chained request fits in queue (hdr + data pages + status) */
-    uint32_t max_data_pages = (s_qsize > 2) ? (uint32_t)(s_qsize - 2) : 1;
+    s_own_flush = s_qsize >= 8;
+    uint32_t max_data_pages = (uint32_t)(s_qsize - (s_own_flush ? 4 : 2));
     if (max_data_pages > VBLK_DMA_PAGES) max_data_pages = VBLK_DMA_PAGES;
     s_max_sectors = max_data_pages * 8U;
 
@@ -342,6 +384,7 @@ int virtio_blk_init(blkdev_ops_t* out_ops) {
     memset(s_dma_virt, 0, VBLK_DMA_PAGES * FRAME_SIZE);
 
     kmutex_init(&s_vblk_lock, "virtio_blk");
+    kmutex_init(&s_flush_lock, "virtio_flush");
     register_interrupt_handler(32 + s_irq_line, &virtio_blk_irq);
 
     /* Mark DRIVER_OK */

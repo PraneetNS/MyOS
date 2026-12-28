@@ -14,6 +14,12 @@ from vm_expect import VMSession, build_qemu_cmd, kvm_available  # noqa: E402
 SLOW = 1 if kvm_available() else 5
 
 
+def readable(text):
+    """Without the statistics that the kernel prints about each program start"""
+    noise = ("PROFILE", "METRICS", "BREAKDOWN", "====", " cycles", "Binary size", "[elf]", "process exited", "sending signal 17")
+    return "\n".join(line for line in text.split("\n") if line.strip() and not any(n in line for n in noise))
+
+
 class KernelVM:
     """
     with KernelVM(files={"/home/x.img": "/host/x.img"}, extra=["-device", ...]) as vm:
@@ -63,10 +69,10 @@ class KernelVM:
         out = self.run(cmd, timeout)
         for w in want:
             if w not in out:
-                raise AssertionError(f"`{cmd}`: missing {w!r} in:\n{out[-1500:]}")
+                raise AssertionError(f"`{cmd}`: missing {w!r} in:\n{readable(out)[-2500:]}")
         for w in absent:
             if w in out:
-                raise AssertionError(f"`{cmd}`: unexpected {w!r} in:\n{out[-1500:]}")
+                raise AssertionError(f"`{cmd}`: unexpected {w!r} in:\n{readable(out)[-2500:]}")
         return out
 
     def poweroff(self):
