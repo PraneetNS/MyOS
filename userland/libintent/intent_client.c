@@ -555,7 +555,7 @@ static int list_skills(int fd, const char* query, char* out_json, size_t cap) {
     if (send_frame(fd, INTENT_MSG_LIST, cid, query, strlen(query)) < 0) return -1;
 
     struct intent_header rh;
-    int rc = recv_frame(fd, &rh, out_json, cap, INTENT_DEFAULT_TIMEOUT);
+    int rc = recv_reply(fd, cid, &rh, out_json, cap, INTENT_DEFAULT_TIMEOUT);
     if (rc < 0 || rh.type != INTENT_MSG_LIST_ACK) return -1;
     return 0;
 }
