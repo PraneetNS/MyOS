@@ -48,6 +48,7 @@
 #include "udp.h"
 #include "tcp.h"
 #include "virtio_net.h"
+#include "drivers/acpi.h"
 
 int kernel_has_serial_shell = 0;
 int g_kernel_shutting_down = 0;
@@ -184,6 +185,9 @@ void kernel_reboot(uint32_t cmd) {
     if (cmd == LINUX_REBOOT_CMD_POWER_OFF) {
         kprintf("[power] Powering off system...\n");
         console_flush_deferred(1);
+        acpi_power_off();
+        kprintf("[power] ACPI did not power off, trying the ports of known emulators\n");
+        console_flush_deferred(1);
         outw(0x604, 0x2000);
         outw(0xB004, 0x2000);
         outw(0x4004, 0x3400);
@@ -191,10 +195,10 @@ void kernel_reboot(uint32_t cmd) {
         for (;;) { asm volatile ("cli; hlt"); }
     } else if (cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2) {
         kprintf("[power] Rebooting system...\n");
-        uint8_t good = 0x02;
-        while (good & 0x02) {
-            good = inb(0x64);
-        }
+        console_flush_deferred(1);
+        acpi_reset();
+        /* The keyboard controller. Machines without one read 0xFF here for ever. */
+        for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++) {}
         outb(0x64, 0xFE);
         struct { uint16_t limit; uint32_t base; } __attribute__((packed)) null_idt = { 0, 0 };
         asm volatile ("lidt %0; int $3" : : "m"(null_idt));
@@ -237,6 +241,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     serial1_init();
     terminal_initialize();
     save_cmdline(mb_info_addr);
+    acpi_save_boot_info(mb_info_addr);
     kprintf("MyOS kernel booted successfully.\n");
 
     gdt_install();
