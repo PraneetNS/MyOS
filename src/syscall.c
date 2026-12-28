@@ -451,7 +451,7 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         if (flags & O_TRUNC) {
             if (vn->ops && vn->ops->truncate) {
                 int terr = vn->ops->truncate(vn, 0);
-                if (terr == -EROFS || terr == -EPERM || terr == -EIO) { /* never pretend that it is empty now */
+                if (terr < 0) { /* read-only or full: the file keeps its contents */
                     vnode_unref(vn);
                     return terr;
                 }
@@ -2330,13 +2330,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOSYS;
                 break;
             }
-            if (old_parent->ops != new_parent->ops) { /* a driver cannot use the nodes of another one */
-                vnode_unref(old_parent);
-                vnode_unref(new_parent);
-                regs->eax = (uint32_t) -EXDEV;
-                break;
-            }
-            ret = old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
+            /* A driver can only make sense of its own directories */
+            ret = old_parent->ops != new_parent->ops ? -EXDEV
+                : old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
             vnode_unref(old_parent);
             vnode_unref(new_parent);
             regs->eax = (uint32_t) ret;
@@ -5186,6 +5182,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (tmpfs_is_tmpfs_vnode(old_vn) && tmpfs_is_tmpfs_vnode(new_dir)) {
                 lret = tmpfs_link_vnode(old_vn, new_dir, new_name);
+            } else if (old_vn->ops != new_dir->ops) {
+                lret = -EXDEV;
             } else if (new_dir->ops && new_dir->ops->link) {
                 lret = new_dir->ops->link(new_dir, new_name, old_vn);
             } else {

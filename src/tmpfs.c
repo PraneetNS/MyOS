@@ -634,6 +634,7 @@ static int tmpfs_op_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_
     tmpfs_node_t* old_dnode = (tmpfs_node_t*) old_dir->fs_data;
     tmpfs_node_t* new_dnode = (tmpfs_node_t*) new_dir->fs_data;
     tmpfs_fs_t* fs = old_dnode->fs;
+    if (new_dnode->fs != fs) return -EXDEV;
 
     kmutex_lock(&fs->lock);
 
