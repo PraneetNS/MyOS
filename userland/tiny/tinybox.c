@@ -247,6 +247,24 @@ static int cmd_load(int argc, char** argv) {
     return 0;
 }
 
+/* selftest: a child that makes a shared code page writable must get its own copy */
+static int cmd_selftest(int argc, char** argv) {
+    static const char target[] __attribute__((aligned(8))) = "original";
+    volatile char* at = (volatile char*)target;
+    int status = 1;
+    (void)argc; (void)argv;
+    if (at[0] != 'o') return 1; /* now the page is mapped here */
+    long pid = fork();
+    if (pid == 0) {
+        if (sys(__NR_mprotect, P(target) & ~4095L, 4096, 3, 0) != 0) quit(2);
+        at[0] = 'X';
+        quit(at[0] == 'X' ? 0 : 3);
+    }
+    if (pid < 0 || wait4(pid, &status) != pid || exit_code(status) != 0) { puts_("selftest: could not run\n"); return 1; }
+    puts_(at[0] == 'o' ? "selftest: ok\n" : "selftest: FAILED, a child changed our code page\n");
+    return at[0] != 'o';
+}
+
 static int cmd_spawn(int argc, char** argv);
 static int cmd_confine(int argc, char** argv);
 static int cmd_ask(int argc, char** argv);
@@ -260,7 +278,7 @@ static const struct command {
     { "ask", cmd_ask }, { "cat", cmd_cat }, { "confine", cmd_confine }, { "cp", cmd_cp }, { "eat", cmd_eat },
     { "echo", cmd_echo }, { "false", cmd_false }, { "free", cmd_free }, { "help", cmd_help }, { "kill", cmd_kill },
     { "load", cmd_load }, { "ls", cmd_ls }, { "mkdir", cmd_mkdir }, { "mount", cmd_mount }, { "poweroff", cmd_poweroff }, { "ps", cmd_ps },
-    { "rm", cmd_rm }, { "rmdir", cmd_rmdir }, { "sh", cmd_sh }, { "spawn", cmd_spawn }, { "sync", cmd_sync },
+    { "rm", cmd_rm }, { "rmdir", cmd_rmdir }, { "selftest", cmd_selftest }, { "sh", cmd_sh }, { "spawn", cmd_spawn }, { "sync", cmd_sync },
     { "true", cmd_true }, { "umount", cmd_umount }, { "uname", cmd_uname }, { "uptime", cmd_uptime },
 };
 #define COMMANDS (sizeof(commands) / sizeof(commands[0]))
@@ -670,7 +688,8 @@ static int agent_loop(const char* goal, int from, int to) {
         }
         adds(&h, "]");
     }
-    return fail("too many steps", -7);
+    puts_("stopped after 12 steps\n");
+    return 1;
 }
 
 /* ask GOAL...: a model on the host works on it, in an agent that may read /home and write /home/out/agent */
