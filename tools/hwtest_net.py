@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -176,7 +177,12 @@ def test_other_network(tmp):
     """Nothing here is what QEMU uses by default, so only a lease that is really applied can work"""
     user = "user,id=n0,net=192.168.77.0/24,host=192.168.77.1,dns=192.168.77.3,dhcpstart=192.168.77.50"
     pcap = os.path.join(tmp, "other.pcap")
-    with KernelVM(extra=["-netdev", user, "-device", "e1000,netdev=n0,mac=52:54:00:77:00:01",
+    address = os.path.join(tmp, "address")
+    with open(address, "w") as f:
+        f.write("192.168.77.62 255.255.255.0 192.168.77.1 192.168.77.3\n")
+    tinybox = os.path.join(HERE, "..", "build", "tiny", "tinybox.elf") # it can run commands as an agent
+    subprocess.run(["make", "-C", os.path.join(HERE, ".."), "TINY=1", "build/tiny/tinybox.elf"], check=True, stdout=subprocess.DEVNULL)
+    with KernelVM({"/home/address": address, "/bin/tinybox": tinybox}, extra=["-netdev", user, "-device", "e1000,netdev=n0,mac=52:54:00:77:00:01",
                          "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}"]) as vm:
         vm.check("ping -c 1 192.168.77.1", "0 received")
         vm.check("dhcp", "IP=192.168.77.50 Mask=255.255.255.0 GW=192.168.77.1 DNS=192.168.77.3")
@@ -197,6 +203,11 @@ def test_other_network(tmp):
                     "300.1.1.1 255.0.0.0", "1.2.3 255.0.0.0", "224.0.0.1 255.0.0.0"):
             vm.check(f"netctl static {bad} 192.168.77.1; echo rc=$?", "rc=1")
         vm.check("cat /proc/sys/net/address", " 192.168.77.60 255.255.255.0 192.168.77.1 192.168.77.3")
+        # An agent with every right to files still cannot move the machine to another network
+        vm.check("/bin/tinybox confine -r / -w / cp /home/address /proc/sys/net/address; echo rc=$?", absent=("rc=0",))
+        vm.check("cat /proc/sys/net/address", " 192.168.77.60 ")
+        vm.check("tail -n 5 /proc/agents/log", "write /proc/sys/net/address denied for agent")
+        vm.check("/bin/tinybox cp /home/address /proc/sys/net/address; cat /proc/sys/net/address", " 192.168.77.62 ")
         healthy(vm)
         vm.poweroff()
 
