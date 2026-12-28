@@ -493,7 +493,9 @@ def test_queue(g, model, traffic):
     traffic.gate.set()
     g.until("all are served", lambda: len(traffic.order) == 8, timeout=40)
     order = traffic.order
-    check(max(order.index("c0"), order.index("d0")) < min(order.index("a2"), order.index("a3")), f"not in turn: {order}")
+    # The four of agent a may have reached modeld in any order; the last two of them must wait for the others
+    third = [i for i, tag in enumerate(order) if tag[0] == "a"][2]
+    check(max(order.index("c0"), order.index("d0")) < third, f"not in turn: {order}")
     check(traffic.most == 4, f"{traffic.most} at the same time")
     g.until("the queue is empty", lambda: status()["in_flight"] == 0)
 
