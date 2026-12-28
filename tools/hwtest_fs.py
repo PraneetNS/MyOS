@@ -326,6 +326,7 @@ def host_part(work):
     make_tree(src, random.Random(1))
     test_iso(tool, work, src)
     test_squashfs(tool, work, src)
+    test_overlay(tool)
 
 
 # ---- in the VM -----------------------------------------------------------------
@@ -354,6 +355,120 @@ def vm_read_only(vm, image, kind, entries):
     vm.check("umount /mnt ; echo RC=$?", "RC=0")
 
 
+# Changes of all kinds, made in a plain copy and in the overlay: both must end up the same
+CHANGES = r"""
+cd $1 || exit 1
+t() { "$@" || echo "BAD: $*"; }
+f() { "$@" 2> /dev/null && echo "BAD: should fail: $*"; }
+echo appended >> hello.txt
+echo replaced > private
+t cp random.bin copy.bin
+t rm random.bin
+t dd if=/home/patch of=mixed.bin bs=1000 seek=300 conv=notrunc 2> /dev/null
+t dd if=/home/patch of=new-sparse bs=1000 seek=50 2> /dev/null
+t truncate -s 1000 text.log
+t truncate -s 5000 sizes/s2049
+: > zeros.bin
+t rm sizes/s0
+echo again > sizes/s0
+t mv sizes/s1 sizes/s1-moved
+t mv sizes/s511 level0/level1/
+t mv sizes/s4096 sizes/s2048
+t mkdir -p new/a/b
+echo deep > new/a/b/c
+t mv new/a new/z
+t mv new other
+t mv many renamed-many
+t rm -r renamed-many
+t mkdir many
+echo only > many/one
+t rm -r level0/level1/level2
+t mkdir level0/level1/level2
+t rmdir empty
+f rmdir sizes
+f rmdir empty
+f rm nothing
+f mkdir sizes
+f mv sizes sizes/below
+t ln -s hello.txt newlink
+t rm link
+t mv .hidden shown
+t chmod 755 hello.txt
+( echo one ; rm UPPER.TXT ; echo two ) > while-removing
+t test ! -e UPPER.TXT
+f cat link
+t test "$(cat newlink)" = "$(cat hello.txt)"
+exec 5< private
+echo later >> private
+t test "$(cat <&5)" = "$(cat private)"
+t sync
+"""
+
+LIST = "cd %s ; /usr/bin/find . | /usr/bin/sort > /home/%s ; /usr/bin/find . -type f | /usr/bin/sort | /usr/bin/xargs /usr/bin/sha256sum >> /home/%s ; cd /"
+
+
+def vm_overlay(vm, entries):
+    """Lower and upper directory on FAT and tmpfs. /mnt has the squashfs image of the source tree."""
+    def listing(top, name):
+        vm.run(LIST % (top, name, name), timeout=60)
+
+    def same(a, b):
+        vm.check(f"/usr/bin/cmp /home/{a} /home/{b} ; echo RC=$? ; /usr/bin/wc -l /home/{a}", "RC=0", absent=("\n0 /",))
+
+    def changes(top):
+        vm.check(f"/usr/bin/sh /home/changes.sh {top} ; echo RC=$?", "RC=0", absent=("BAD", "not found"), timeout=90)
+
+    # A smaller tree: thousands of files on FAT take long
+    vm.run("mkdir /home/low ; mkdir /home/plain ; mkdir /ov ; mkdir /home/up ; mkdir /run/up ; mkdir /run/low")
+    vm.run("/usr/bin/rm -rf /run/t ; /usr/bin/cp -r /mnt /run/t ; cd /run/t/many ; /usr/bin/rm -f file-number-0[1-9]* file-number-1* ; cd /", timeout=60)
+    for d in ("/home/low", "/home/plain", "/run/low"):
+        vm.run(f"/usr/bin/cp -r /run/t/. {d}/", timeout=60)
+    listing("/home/low", "low.txt")
+    changes("/home/plain")
+    listing("/home/plain", "plain.txt")
+    for low, up in (("/home/low", "/run/up"), ("/home/low", "/home/up"), ("/run/low", "/home/up"), ("/mnt", "/run/up")):
+        print(f"  overlay: {up} on {low}")
+        options = f"-t overlay -o lowerdir={low},upperdir={up}"
+        vm.check(f"mount {options} none /ov ; mount", "/ov overlay rw")
+        if low != "/mnt": # that one has more files
+            listing("/ov", "before.txt")
+            same("low.txt", "before.txt")
+        changes("/ov")
+        if low == "/mnt":
+            vm.run("cd /ov ; /usr/bin/ls | /usr/bin/wc -l ; cd /")
+        listing("/ov", "after.txt")
+        same("plain.txt", "after.txt")
+        vm.check("cd /ov/many ; umount /ov ; cd /", "busy")
+        vm.check("umount /ov ; echo RC=$? ; ls /ov", "RC=0", absent=("hello",))
+        # The upper directory alone gives the same view again
+        vm.check(f"ls {up}", ".wh.link", "hello.txt")
+        vm.check(f"mount {options} none /ov ; echo RC=$?", "RC=0")
+        listing("/ov", "after.txt")
+        same("plain.txt", "after.txt")
+        vm.run("umount /ov")
+        if low != "/mnt":
+            listing(low, "after.txt")
+            same("low.txt", "after.txt")
+        vm.check(f"/usr/bin/rm -r {up} ; mkdir {up} ; ls {up}", absent=("hello",))
+    vm.check("cd /mnt ; /usr/bin/sha256sum -c -s /home/sums ; echo RC=$? ; cd /", "RC=0", timeout=60)
+
+    # Read-only, wrong options, and layers that must not go away
+    vm.check("mount -t overlay -o lowerdir=/home/low none /ov ; mount", "/ov overlay")
+    vm.run("echo x > /ov/new ; rm /ov/hello.txt ; echo y > /ov/hello.txt")
+    vm.check("cat /ov/hello.txt ; ls /ov", "hello from the image", absent=("new\n",))
+    vm.run("umount /ov")
+    for bad in ("upperdir=/run/up", "lowerdir=/home/low,upperdir=/home/low/sizes", "lowerdir=/home/low,upperdir=/home/low",
+                "lowerdir=/nothing,upperdir=/run/up", "lowerdir=/home/low/hello.txt,upperdir=/run/up"):
+        vm.check(f"mount -t overlay -o {bad} none /ov ; echo RC=$?", "RC=1")
+    vm.check("mount -t overlay -o lowerdir=/mnt,upperdir=/run/up none /ov ; umount /mnt", "busy")
+    # Programs run from it, agents write to it but not to the lower directory
+    vm.check("/ov/run.sh", "ok")
+    vm.run("agentctl create w --fs-read / --fs-write /ov --exec /")
+    vm.check("agentctl run 1 /bin/cp.elf /ov/hello.txt /ov/by-agent ; cat /ov/by-agent /run/up/by-agent", "image\nhello from the image")
+    vm.check("umount /ov ; echo RC=$?", "RC=0")
+    vm.run("/usr/bin/rm -r /home/low /home/plain /home/up /run/low /run/up /run/t", timeout=60)
+
+
 def vm_part(work):
     from kernel_vm import KernelVM
     src = f"{work}/src"
@@ -363,15 +478,28 @@ def vm_part(work):
     write_sums(src, f"{work}/sums")
     sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", f"{work}/vm.iso", src)
     sh("mksquashfs", src, f"{work}/vm.sqsh", "-comp", "gzip", "-quiet", "-no-progress")
-    files = {"/home/" + n: f"{work}/{n}" for n in ("sums", "vm.iso", "vm.sqsh")}
+    with open(f"{work}/changes.sh", "w") as f:
+        f.write(CHANGES)
+    with open(f"{work}/patch", "wb") as f:
+        f.write(random.Random(9).randbytes(12345))
+    files = {"/home/" + n: f"{work}/{n}" for n in ("sums", "vm.iso", "vm.sqsh", "changes.sh", "patch")}
     with KernelVM(files) as vm:
         vm.run("mkdir /mnt")
         vm_read_only(vm, "vm.iso", "iso9660", entries)
         vm_read_only(vm, "vm.sqsh", "squashfs", entries)
+        vm.check("mount /home/vm.sqsh /mnt ; echo RC=$?", "RC=0")
+        vm_overlay(vm, entries)
+        vm.check("umount /mnt ; echo RC=$?", "RC=0")
         if "PAGE FAULT" in vm.console or "PANIC" in vm.console:
             raise AssertionError(vm.console[-3000:])
         vm.check("cat /proc/partitions", absent=("loop",))
         vm.poweroff()
+
+
+def test_overlay(tool):
+    for seed in range(1, 25):
+        out = sh(tool, "overlay", seed, 1500)
+        print("  " + out.strip())
 
 
 def main():
