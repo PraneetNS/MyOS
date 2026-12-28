@@ -26,7 +26,9 @@ def need(ok, why):
 
 
 class FakeClaude:
-    def __init__(self):
+    def __init__(self, scripts=None):
+        """scripts adds to the built-in ones: {word in the question: fn(step, last result, body)}"""
+        self.scripts = scripts or {}
         self.requests = []
         self.problems = []
         self.issued = {}  # tool_use id -> (messages before the turn, content)
@@ -82,6 +84,9 @@ class FakeClaude:
                    if isinstance(m["content"], list) and m["role"] == "user"]
         step = len(results)
         last = results[-1] if results else ""
+        for word, fn in self.scripts.items():
+            if word in q:
+                return fn(step, last, body)
         if "summarize the progress" in q:
             return "SUMMARY-OF-WORK", []
         if "note" in q:

@@ -20,6 +20,7 @@
 #include <agent.h>
 #include <intent.h>
 #include <json.h>
+#include "include/team.h"
 
 #define MAX_DIRS 6
 #define MAX_LINE 2048
@@ -79,6 +80,12 @@ static bool read_stdin_line(char* buf, size_t cap) {
     return true;
 }
 
+/* Our agent or one of its helpers */
+static bool is_ours(int agent) {
+    static agent_info_t self, top;
+    return agent == s_agent_id || (team_of(agent, &self, &top) && top.id == s_agent_id);
+}
+
 /* Show each pending sensitive call of our agent and pass on the decision. */
 static void check_approvals(void) {
     static char buf[INTENT_MAX_MSG_LEN];
@@ -92,10 +99,10 @@ static void check_approvals(void) {
         json_obj_get_int(it, "id", &id);
         json_obj_get_int(it, "caller_agent", &caller);
         json_obj_get_bool(it, "args_cut", &cut);
-        if (caller != s_agent_id) continue;
+        if (!is_ours(caller)) continue;
         const char* skill = json_obj_get_str(it, "skill");
         const char* args = json_obj_get_str(it, "args");
-        printf("\nThe assistant wants to run: %s %s%s\nAllow it? [y/N] ",
+        printf("\n%s wants to run: %s %s%s\nAllow it? [y/N] ", caller == s_agent_id ? "The assistant" : "A helper of the assistant",
                skill ? skill : "?", args ? args : "", cut ? "... (cut)" : "");
         fflush(stdout);
         char line[64];
@@ -148,7 +155,7 @@ static pid_t start_agent(char** extra, int num_extra) {
         "agentrun", "assistant", "--session", in_s, out_s,
         "--fs-read", "/home", "--fs-read", "/proc", "--fs-read", "/share", "--fs-read", "/tmp",
         "--fs-write", "/home/out",
-        "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.", "--bus-call", "app.",
+        "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.", "--bus-call", "app.", "--helpers",
     };
     int n = 0;
     while (argv[n]) n++;

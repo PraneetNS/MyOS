@@ -268,8 +268,7 @@ static void make_helper(int caller, const json_val_t* args, const char* name, ma
     for (int i = 0; i < (helpers ? 4 : 3); i++)
         if (has_prefix(&me.caps, skills[i])) snprintf(c.bus_call[c.num_bus_call++].prefix, MAX_PATH_PREFIX_LEN, "%s", skills[i]);
     /* The memory of "a/b" is separate from that of "a" */
-    if (strlen(me.principal) + strlen(name) + 2 <= sizeof(c.principal))
-        snprintf(c.principal, sizeof(c.principal), "%.30s/%s", me.principal, name);
+    if (snprintf(c.principal, sizeof(c.principal), "%s/%s", me.principal, name) >= (int)sizeof(c.principal)) c.principal[0] = '\0';
     c.model_backends = me.caps.model_backends;
     c.syscall_profile = me.caps.syscall_profile;
     int left = agent_tokens_left(caller);
@@ -801,6 +800,7 @@ static int daemon_main(void) {
         if (intent_register_skill(s_bus, skills[i].name, skills[i].desc, skills[i].schema, NULL, skills[i].sensitive,
                                   skills[i].fn, skills[i].arg) != 0) return 1; /* init restarts us */
 
+    while (intent_pending() > 0) intent_serve_one(s_bus, 0);
     uint64_t scanned = 0;
     for (;;) {
         struct pollfd fds[MAX_RUNS + 1] = { { .fd = s_bus, .events = POLLIN } };

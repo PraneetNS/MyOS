@@ -1427,17 +1427,22 @@ int main(int argc, char** argv) {
     const char* embed_schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}";
     const char* status_schema = "{\"type\":\"object\"}";
 
-    intent_register_skill(bus_fd, "model.complete", "Model chat/completion generation",
-                          complete_schema, NULL, false, handle_model_complete, NULL);
-    intent_register_skill(bus_fd, "model.embed", "Text feature vector embedding",
-                          embed_schema, NULL, false, handle_model_embed, NULL);
-    intent_register_skill(bus_fd, "model.status", "Model backends health and status",
-                          status_schema, NULL, false, handle_model_status, NULL);
+    if (intent_register_skill(bus_fd, "model.complete", "Model chat/completion generation",
+                              complete_schema, NULL, false, handle_model_complete, NULL) != 0 ||
+        intent_register_skill(bus_fd, "model.embed", "Text feature vector embedding",
+                              embed_schema, NULL, false, handle_model_embed, NULL) != 0 ||
+        intent_register_skill(bus_fd, "model.status", "Model backends health and status",
+                              status_schema, NULL, false, handle_model_status, NULL) != 0) {
+        fprintf(stderr, "modeld: cannot register its skills\n");
+        local_stop();
+        return 1; /* init restarts us */
+    }
 
     printf("modeld: registered model skills on intent bus; serving...\n");
     fflush(stdout);
 
     s_bus = bus_fd;
+    while (intent_pending() > 0) intent_serve_one(s_bus, 0);
     for (;;) {
         struct pollfd fds[3] = { { .fd = s_bus, .events = POLLIN } };
         int n = 1, serial = -1, local = -1;
