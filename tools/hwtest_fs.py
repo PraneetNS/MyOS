@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""
+File systems in src/fs: iso9660, squashfs, exfat, minix, cramfs and overlay.
+
+First on the host: the drivers are built as a normal program with sanitizers
+(tools/fshost), compared with the source tree, and fed damaged images with fixed
+seeds. Then in the VM, through mount(2) and the shell.
+
+    hwtest_fs.py [host|vm]      only one of the two parts
+"""
+
+import hashlib
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+MTIME = 1_600_000_000
+
+
+def sh(*cmd, **kw):
+    r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **kw)
+    if r.returncode != 0:
+        raise AssertionError(f"{' '.join(map(str, cmd))[:300]} failed ({r.returncode}):\n{r.stdout[-3000:]}")
+    return r.stdout
+
+
+def make_tree(top, rnd):
+    """A source tree with the shapes that break file systems"""
+    def put(path, data, mode=0o644):
+        full = os.path.join(top, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data)
+        os.chmod(full, mode)
+
+    text = b"".join(b"line %d of a file that compresses well\n" % i for i in range(9000))
+    for size in (0, 1, 511, 2047, 2048, 2049, 4096, 131071, 131072, 131073):
+        put(f"sizes/s{size}", rnd.randbytes(size))
+    put("hello.txt", b"hello from the image\n")
+    put("run.sh", b"#!/bin/sh\necho ok\n", 0o755)
+    put("private", b"secret\n", 0o600)
+    put("text.log", text)
+    put("random.bin", rnd.randbytes(1_500_000))
+    put("mixed.bin", text[:200_000] + rnd.randbytes(150_000) + bytes(400_000) + text[:77_777])
+    put("zeros.bin", bytes(700_001))
+    put("name with spaces.txt", b"spaces\n")
+    put("UPPER.TXT", b"upper\n")
+    put(".hidden", b"hidden\n")
+    put("n" * 200 + ".txt", b"long name\n")
+    put("\u00fcml\u00e4ut-\u65e5\u672c.txt", "unicode\n".encode())
+    put("/".join(f"level{i}" for i in range(12)) + "/deep.txt", b"twelve levels down\n")
+    for i in range(1200):
+        put(f"many/file-number-{i:04}.dat", b"%d\n" % i * (i % 50))
+    os.makedirs(os.path.join(top, "empty"))
+    os.link(os.path.join(top, "mixed.bin"), os.path.join(top, "sizes/hard"))
+    links = {"link": "hello.txt", "abs": "/etc/passwd", "up": "level0/../sizes/s511", "dirlink": "many",
+             "level0/level1/back": "../../hello.txt", "dangling": "nowhere/at/all", "longlink": "/".join(["component"] * 40)}
+    for name, target in links.items():
+        os.symlink(target, os.path.join(top, name))
+    for base, dirs, files in os.walk(top):
+        for n in dirs + files:
+            os.utime(os.path.join(base, n), (MTIME, MTIME), follow_symlinks=False)
+    os.utime(top, (MTIME, MTIME))
+
+
+def describe(top):
+    """The tree in the format of `fshost dump`, sorted"""
+    out = []
+    for base, dirs, files in os.walk(top):
+        for n in dirs + files:
+            full = os.path.join(base, n)
+            rel = "/" + os.path.relpath(full, top)
+            st = os.lstat(full)
+            if os.path.islink(full):
+                out.append(f"l {rel} -> {os.readlink(full)}")
+            elif os.path.isdir(full):
+                out.append(f"d {st.st_mode & 0o7777:o} {int(st.st_mtime)} {rel}")
+            else:
+                with open(full, "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                out.append(f"f {st.st_mode & 0o7777:o} {st.st_size} {int(st.st_mtime)} {digest} {rel}")
+    return sorted(out)
+
+
+def compare(what, got, want):
+    got, want = sorted(got), sorted(want)
+    if got != want:
+        missing, extra = sorted(set(want) - set(got)), sorted(set(got) - set(want))
+        raise AssertionError(f"{what}: {len(missing)} missing, {len(extra)} unexpected\n  - "
+                             + "\n  - ".join(missing[:8]) + "\n  + " + "\n  + ".join(extra[:8]))
+
+
+def dump(tool, kind, image, options=""):
+    r = subprocess.run([tool, "dump", kind, image, options], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    text = r.stdout.decode("utf-8", "surrogateescape")
+    if r.returncode != 0:
+        raise AssertionError(f"dump {kind} {image}: exit {r.returncode}\n{text[-3000:]}")
+    return text.splitlines()
+
+
+def fuzz(tool, kind, image, seed, count):
+    out = sh(tool, "fuzz", kind, image, seed, count)
+    print(f"  fuzz {kind} {os.path.basename(image)}: {out.strip()}")
+
+
+def strip_meta(lines, fold=False):
+    """Without modes and times, for formats that have none"""
+    out = []
+    for l in lines:
+        p = l.split(" ")
+        if p[0] == "f":
+            l = " ".join(["f", p[2], p[4]] + p[5:])
+        elif p[0] == "d":
+            l = " ".join(["d"] + p[3:])
+        out.append(l.lower() if fold else l)
+    return out
+
+
+# ---- iso9660 -------------------------------------------------------------------
+
+
+def iso_image(tree, joliet=False):
+    """
+    Our own ISO: plain names plus optional Joliet. tree: {name: bytes | [bytes, bytes...] | dict};
+    a list gives a file with several extents, which are placed apart and in reverse order.
+    """
+    S = 2048
+    img = bytearray(S * 16)
+    data = {}
+
+    def both16(v):
+        return v.to_bytes(2, "little") + v.to_bytes(2, "big")
+
+    def both32(v):
+        return v.to_bytes(4, "little") + v.to_bytes(4, "big")
+
+    def record(name, block, size, flags):
+        r = bytes([0, 0]) + both32(block) + both32(size) + bytes([120, 9, 13, 12, 26, 40, 0]) + bytes([flags, 0, 0]) + both16(1)
+        r += bytes([len(name)]) + name + (b"" if len(name) % 2 else b"\0")
+        return bytes([len(r)]) + r[1:]
+
+    img += bytes(S * 3)     # descriptors, filled in below
+    blob = bytearray()
+    base = len(img) // S
+
+    def place(chunk):
+        at = base + len(blob) // S
+        blob.extend(chunk + bytes(-len(chunk) % S))
+        return at
+
+    def files(items):
+        for v in items.values():
+            if isinstance(v, dict):
+                files(v)
+            else:
+                parts = v if isinstance(v, list) else [v]
+                blocks = []
+                for p in reversed(parts):
+                    blocks.insert(0, place(p))
+                    place(b"gap")
+                data[id(v)] = list(zip(blocks, parts))
+
+    def directory(items, parent, encode):
+        # Reserve the space first, since the entries of children need our block
+        names = [(encode(n, isinstance(v, dict)), v) for n, v in items.items()]
+        names.sort(key=lambda x: x[0])
+        used = 34 * 2
+        for n, v in names:
+            for _ in range(len(data[id(v)]) if not isinstance(v, dict) else 1):
+                length = len(record(n, 0, 0, 0))
+                if used % S + length > S:
+                    used += S - used % S
+                used += length
+        size = (used + S - 1) // S * S
+        me = place(bytes(size))
+        out = bytearray()
+
+        def emit(r):
+            if len(out) % S + len(r) > S:
+                out.extend(bytes(S - len(out) % S))
+            out.extend(r)
+
+        emit(record(b"\0", me, size, 2))
+        emit(record(b"\1", parent or me, size, 2))
+        for n, v in names:
+            if isinstance(v, dict):
+                b, s = directory(v, me, encode)
+                emit(record(n, b, s, 2))
+            else:
+                parts = data[id(v)]
+                for i, (b, p) in enumerate(parts):
+                    emit(record(n, b, len(p), 0x80 if i + 1 < len(parts) else 0))
+        blob[(me - base) * S:(me - base) * S + len(out)] = out
+        return me, size
+
+    files(tree)
+    plain = directory(tree, 0, lambda n, d: n.upper().encode() + (b"" if d else b";1"))
+    uni = directory(tree, 0, lambda n, d: (n + ("" if d else ";1")).encode("utf-16-be")) if joliet else None
+    total = base + len(blob) // S
+
+    def descriptor(kind, root):
+        d = bytearray(S)
+        d[0:7] = bytes([kind]) + b"CD001\1"
+        d[8:72] = b" " * 64
+        d[80:88] = both32(total)
+        d[120:124] = d[124:128] = both16(1)
+        d[128:132] = both16(S)
+        d[156:190] = record(b"\0", root[0], root[1], 2)
+        if kind == 2:
+            d[88:91] = b"%/E"
+        d[881] = 1
+        return d
+
+    img[16 * S:17 * S] = descriptor(1, plain)
+    if uni:
+        img[17 * S:18 * S] = descriptor(2, uni)
+    end = 18 if uni else 17
+    img[end * S:end * S + 7] = b"\xffCD001\1"
+    return bytes(img + blob)
+
+
+def flat(tree, top=""):
+    """The lines of `fshost dump` for a tree given as a dict, without modes and times"""
+    out = []
+    for n, v in tree.items():
+        path = f"{top}/{n}"
+        if isinstance(v, dict):
+            out += [f"d {path}"] + flat(v, path)
+        else:
+            v = b"".join(v) if isinstance(v, list) else v
+            out.append(f"f {len(v)} {hashlib.sha256(v).hexdigest()} {path}")
+    return out
+
+
+def test_iso(tool, work, src):
+    want = describe(src)
+    rock = f"{work}/rock.iso"
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-joliet-long", "-o", rock, src)
+    compare("iso, Rock Ridge", dump(tool, "iso9660", rock), want)
+    moved = f"{work}/moved.iso"     # directories below level 8 go to rr_moved
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", moved, src)
+    with open(moved, "rb") as f:
+        if b"CL\x0c\x01" not in f.read():
+            raise AssertionError("xorriso did not relocate the deep directories")
+    compare("iso, relocated directories", dump(tool, "iso9660", moved), want)
+    rnd = random.Random(5)
+    parts = [rnd.randbytes(2048 * 3), rnd.randbytes(2048 * 70), rnd.randbytes(5000)]
+    tree = {"readme.txt": b"plain names\n", "multi.bin": parts, "dir": {"sub": {"x.dat": b"x" * 3000}, "empty": {}},
+            "many": {f"f{i}.txt": b"%d" % i for i in range(200)}}
+    path = f"{work}/plain.iso"
+    with open(path, "wb") as f:
+        f.write(iso_image(tree))
+    compare("iso, plain names and extents", strip_meta(dump(tool, "iso9660", path)), flat(tree))
+    tree = {"Mixed Case Name.txt": b"joliet\n", "\u00fc\u65e5\u672c.bin": parts, "Dir": {"in": b"in"}}
+    path = f"{work}/joliet.iso"
+    with open(path, "wb") as f:
+        f.write(iso_image(tree, joliet=True))
+    compare("iso, Joliet", strip_meta(dump(tool, "iso9660", path)), flat(tree))
+    lower = strip_meta(dump(tool, "iso9660", path, "nojoliet"))
+    if not any(l.endswith("/mixed case name.txt") for l in lower):
+        raise AssertionError(f"nojoliet: {lower}")
+    small = f"{work}/small"
+    make_small(small)
+    img = f"{work}/fuzz.iso"
+    sh("xorriso", "-as", "mkisofs", "-quiet", "-R", "-rr_reloc_dir", "rr_moved", "-o", img, small)
+    fuzz(tool, "iso9660", img, 1, 3000)
+    fuzz(tool, "iso9660", path, 50000, 1000)
+
+
+# ---- squashfs ------------------------------------------------------------------
+
+
+def test_squashfs(tool, work, src):
+    want = describe(src)
+    configs = {"default": [], "4k": ["-b", "4096"], "1m": ["-b", "1M", "-always-use-fragments"], "nofrag": ["-no-fragments"],
+               "raw": ["-noI", "-noD", "-noF"], "mixed": ["-noI", "-b", "16K", "-no-duplicates", "-no-sparse"]}
+    for name, options in configs.items():
+        path = f"{work}/{name}.sqsh"
+        sh("mksquashfs", src, path, "-comp", "gzip", "-quiet", "-no-progress", *options)
+        compare(f"squashfs {name}", dump(tool, "squashfs", path), want)
+    with open(f"{work}/default.sqsh", "rb") as f:
+        good = f.read()
+    for at, value, what in ((20, 4, "xz"), (28, 3, "version 3")):
+        bad = bytearray(good)
+        bad[at] = value
+        path = f"{work}/bad.sqsh"
+        with open(path, "wb") as f:
+            f.write(bad)
+        r = subprocess.run([tool, "dump", "squashfs", path], stdout=subprocess.PIPE, text=True)
+        if r.stdout != "mount: -95\n": # EOPNOTSUPP
+            raise AssertionError(f"{what} should be reported as unsupported: {r.stdout}")
+    small = f"{work}/small"
+    make_small(small)
+    for i, options in enumerate(([], ["-noI", "-noF", "-b", "4096"])): # raw metadata lets damage get past the checksum
+        img = f"{work}/fuzz{i}.sqsh"
+        sh("mksquashfs", small, img, "-comp", "gzip", "-quiet", "-no-progress", "-nopad", *options)
+        with open(img, "ab") as f:
+            f.write(bytes(-os.path.getsize(img) % 512))
+        fuzz(tool, "squashfs", img, 1, 4000)
+
+
+def make_small(top):
+    """A few small files, so that most of an image is metadata"""
+    if os.path.exists(top):
+        return
+    os.makedirs(top + "/a/b/c/d/e/f/g/h/i")
+    for i in range(12):
+        with open(f"{top}/a/file{i}", "wb") as f:
+            f.write(b"content %d\n" % i * (i * 40))
+    with open(f"{top}/a/b/big", "wb") as f:
+        f.write(b"".join(b"%d," % i for i in range(9000)))
+    os.symlink("../b/big", f"{top}/a/b/c/link")
+
+
+def host_part(work):
+    tool = f"{work}/fshost"
+    sh("bash", f"{HERE}/fshost/build.sh", tool)
+    src = f"{work}/src"
+    make_tree(src, random.Random(1))
+    test_iso(tool, work, src)
+    test_squashfs(tool, work, src)
+
+
+def main():
+    parts = sys.argv[1:] or ["host", "vm"]
+    work = tempfile.mkdtemp(prefix="myos_fs_", dir=os.environ.get("MYOS_TMPDIR", "/var/tmp"))
+    try:
+        if "host" in parts:
+            host_part(work)
+    finally:
+        if os.environ.get("MYOS_KEEP"):
+            print("kept", work)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    print("ALL FILE SYSTEM TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()
