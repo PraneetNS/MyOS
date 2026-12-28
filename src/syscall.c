@@ -451,7 +451,11 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
         if (flags & O_TRUNC) {
             if (vn->ops && vn->ops->truncate) {
-                vn->ops->truncate(vn, 0);
+                int terr = vn->ops->truncate(vn, 0);
+                if (terr < 0) { /* read-only or full: the file keeps its contents */
+                    vnode_unref(vn);
+                    return terr;
+                }
                 vn->size = 0;
             }
         }
@@ -2312,7 +2316,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOSYS;
                 break;
             }
-            ret = old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
+            /* A driver can only make sense of its own directories */
+            ret = old_parent->ops != new_parent->ops ? -EXDEV
+                : old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
             vnode_unref(old_parent);
             vnode_unref(new_parent);
             regs->eax = (uint32_t) ret;
@@ -2440,10 +2446,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 uint32_t mode = (uint32_t) (regs->eax == SYS_FCHMODAT ? regs->edx : regs->ecx);
                 if (tmpfs_is_tmpfs_vnode(vn)) {
                     tmpfs_chmod_vnode(vn, mode);
+                } else if (vn->ops && vn->ops->chmod) {
+                    ret = vn->ops->chmod(vn, mode);
                 }
             }
             vnode_unref(vn);
-            regs->eax = 0;
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -2464,6 +2472,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && tmpfs_is_tmpfs_vnode(of->vnode)) {
                 tmpfs_chmod_vnode(of->vnode, (uint32_t) regs->ecx);
+            } else if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && of->vnode->ops && of->vnode->ops->chmod) {
+                regs->eax = (uint32_t) of->vnode->ops->chmod(of->vnode, (uint32_t) regs->ecx);
+                break;
             }
             regs->eax = 0;
             break;
@@ -5138,6 +5149,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (tmpfs_is_tmpfs_vnode(old_vn) && tmpfs_is_tmpfs_vnode(new_dir)) {
                 lret = tmpfs_link_vnode(old_vn, new_dir, new_name);
+            } else if (old_vn->ops != new_dir->ops) {
+                lret = -EXDEV;
+            } else if (new_dir->ops && new_dir->ops->link) {
+                lret = new_dir->ops->link(new_dir, new_name, old_vn);
             } else {
                 lret = -EPERM;
             }

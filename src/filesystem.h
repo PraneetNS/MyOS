@@ -10,7 +10,8 @@
  * - Do not use or set vnode->parent. The VFS keeps it without a reference, so it may dangle.
  * - Count your vnodes from vnode_alloc to cleanup, so that unmount can return -EBUSY.
  * - A NULL op means "not supported". On a read-only mount, writing ops return -EROFS.
- * - readdir(dir, index, entry) returns 1 with an entry, 0 at the end, or -errno.
+ * - readdir(dir, index, entry) returns 0 at the end, -errno, or how far to advance index for the
+ *   next entry (usually 1). Where files can be removed, an index must stay valid, or rm -r skips files.
  * - A symbolic link is a VNODE_FILE whose stat has S_IFLNK and whose read gives the target.
  * - cleanup(node) runs when the last reference is gone; free fs_data there.
  * - Treat everything on the disk as hostile: check every offset, length and loop.
