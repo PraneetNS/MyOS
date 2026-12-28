@@ -230,6 +230,7 @@ int block_flush_all(void) {
             int r = block_flush(d);
             if (r != 0) rc = r;
         }
+    kmutex_end_long_op(&s_list_lock);
     kmutex_unlock(&s_list_lock);
     return rc;
 }
