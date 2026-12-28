@@ -15,6 +15,16 @@ from hwtest_usb import Qmp, healthy, wait  # noqa: E402
 from kernel_vm import SLOW, KernelVM  # noqa: E402
 
 
+WRITER = """mkdir $1
+i=0
+while [ $i -lt 60 ]; do
+    i=$((i+1))
+    echo WRITING-$i
+    mkdir $1/$i && dd if=/dev/zero of=$1/$i/f bs=4096 count=100 && rm -rf $1/$((i-3)) || { echo WRITE-FAILED; exit 1; }
+done
+"""
+
+
 def main():
     keep = os.urandom(200000)
     digest = hashlib.sha256(keep).hexdigest()
@@ -22,8 +32,11 @@ def main():
         src, sock = os.path.join(tmp, "keep.bin"), os.path.join(tmp, "qmp")
         with open(src, "wb") as f:
             f.write(keep)
+        script = os.path.join(tmp, "writer.sh")
+        with open(script, "w") as f:
+            f.write(WRITER)
         image = mkfs(os.path.join(tmp, "stick.img"), 32768, "-t", "ext2")
-        with KernelVM({"/home/keep.bin": src}, ["-qmp", f"unix:{sock},server,nowait", "-device", "qemu-xhci,id=xhci"]) as vm:
+        with KernelVM({"/home/keep.bin": src, "/home/writer.sh": script}, ["-qmp", f"unix:{sock},server,nowait", "-device", "qemu-xhci,id=xhci"]) as vm:
             qmp = Qmp(sock)
             vm.run("mkdir /mnt")
             for n in range(4):
@@ -37,14 +50,16 @@ def main():
 
                 # The disk goes away at a different moment each time: files, directories and free space all change
                 done = f"WRITER-{n}-ENDED"
-                vm.vm.send_line(f"for i in 1 2 3 4 5 6 7 8 9; do /usr/bin/mkdir -p /mnt/r{n}/$i ; "
-                                f"/usr/bin/dd if=/dev/zero of=/mnt/r{n}/$i/f bs=4096 count=700 ; sync ; done ; echo '{done[0]}'{done[1:]}")
-                time.sleep((0.2 + 0.23 * n) * SLOW)
+                vm.vm.send_line(f"/bin/ash /home/writer.sh /mnt/r{n} ; echo '{done[0]}'{done[1:]}")
+                wait(vm, "WRITING-1", n + 1)
+                time.sleep((0.05 + 0.17 * n) * SLOW)
                 qmp.hmp("device_del stick")
                 wait(vm, "[usb] device 46f4:0001 removed", n + 1)
                 wait(vm, done, timeout=60)
+                if vm.console.count("WRITE-FAILED") != n + 1:
+                    raise AssertionError(f"round {n}: the writer was not interrupted, or did not notice")
                 vm.check("/usr/bin/touch /mnt/new ; echo RC=$?", "RC=1") # must not pretend
-                vm.check("umount /mnt ; cat /proc/mounts", absent=("/mnt",))
+                vm.check("umount /mnt ; cat /proc/mounts", absent=(" /mnt ext2",))
                 time.sleep(1.2 * SLOW)
                 vm.check("cat /proc/partitions", absent=("sda",))
                 healthy(vm)
