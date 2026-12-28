@@ -7,9 +7,9 @@
 #include "tty.h"
 #include "kmutex.h"
 
-#define MAX_PTYS 16
+#define MAX_PTYS CONFIG_PTYS
 
-#define PTY_BUF_SIZE 4096
+#define PTY_BUF_SIZE CONFIG_PTY_BUFFER
 
 typedef struct pty_ring {
     uint8_t buffer[PTY_BUF_SIZE];

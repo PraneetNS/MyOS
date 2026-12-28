@@ -893,13 +893,14 @@ static void append_str_to_buf(char* buf, int* pos, int max, const char* s) {
 int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
     kmutex_lock(&s_agent_lock);
 
-    /* Allocate or fill text buffer */
-    static char text[65536];
-    int pos = 0;
+    /* One entry at a time; `text` is static and protected by the lock */
+    static char text[512];
+    uint32_t at = 0, copied = 0; /* position in the whole log, bytes given to the caller */
 
     uint32_t start_idx = (s_audit_head + MAX_AUDIT_ENTRIES - s_audit_count) % MAX_AUDIT_ENTRIES;
     uint32_t first_k = (s_audit_count > 260U) ? (s_audit_count - 260U) : 0U;
-    for (uint32_t k = first_k; k < s_audit_count; k++) {
+    for (uint32_t k = first_k; k < s_audit_count && copied < count; k++) {
+        int pos = 0;
         uint32_t idx = (start_idx + k) % MAX_AUDIT_ENTRIES;
         audit_entry_t* e = &s_audit_entries[idx];
 
@@ -928,17 +929,19 @@ int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
         append_str_to_buf(text, &pos, sizeof(text), " hash=");
         append_str_to_buf(text, &pos, sizeof(text), hash_hex);
         append_str_to_buf(text, &pos, sizeof(text), "\n");
+
+        uint32_t len = (uint32_t)pos, want = offset + copied;
+        if (want < at + len) {
+            uint32_t n = at + len - want;
+            if (n > count - copied) n = count - copied;
+            memcpy(buf + copied, text + (want - at), n);
+            copied += n;
+        }
+        at += len;
     }
 
-    /* Copy out while still holding the lock: `text` is static and shared. */
-    uint32_t to_copy = 0;
-    if (offset < (uint32_t)pos) {
-        uint32_t avail = (uint32_t)pos - offset;
-        to_copy = (avail < count) ? avail : count;
-        memcpy(buf, text + offset, to_copy);
-    }
     kmutex_unlock(&s_agent_lock);
-    return to_copy;
+    return copied;
 }
 
 uint32_t agent_audit_size(void) {

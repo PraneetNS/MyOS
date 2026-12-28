@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "config.h"
 
 typedef unsigned int tcflag_t;
 typedef unsigned char cc_t;
@@ -123,8 +124,8 @@ struct winsize {
 #define TCSADRAIN   1
 #define TCSAFLUSH   2
 
-#define TTY_CANON_BUF_SIZE 1024
-#define TTY_QUEUE_SIZE     2048
+#define TTY_CANON_BUF_SIZE CONFIG_TTY_LINE
+#define TTY_QUEUE_SIZE     CONFIG_TTY_QUEUE
 
 struct tty;
 

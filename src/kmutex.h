@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "process.h"
 
-#define KMUTEX_MAX_WAITERS 32
+#define KMUTEX_MAX_WAITERS CONFIG_MUTEX_WAITERS
 #define KMUTEX_DEFAULT_WARN_MS 500U
 
 typedef struct kmutex {

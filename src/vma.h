@@ -26,6 +26,7 @@ typedef struct vma {
     struct vnode* file;   /* Backing vnode (or NULL) */
     uint64_t offset;      /* Offset in file */
     uint64_t file_size;   /* Size of file data in segment */
+    uint64_t file_id;     /* Same nonzero value: same file with the same contents (vma_identify_file) */
     char file_path[256];  /* Canonical backing path for sandbox CAP_EXEC checks */
     struct vma* next;
 } vma_t;
@@ -37,6 +38,10 @@ int vma_insert(vma_t** list_head, vma_t* vma);
 vma_t* vma_find(struct process* proc, uint64_t addr);
 vma_t* vma_clone_list(vma_t* head);
 void vma_free_list(vma_t* head);
+/* Read-only pages of a program can be shared between the processes that run it (CONFIG_SHARE_FILE_PAGES) */
+void vma_identify_file(vma_t* vma);
+int vma_share_file_page(struct process* proc, vma_t* vma, uint64_t page_va); /* 0: mapped */
+void vma_file_changed(uint32_t inode);
 int vma_overlaps(struct process* proc, uint64_t start, uint64_t end);
 uint64_t vma_find_free_gap(struct process* proc, uint64_t len);
 int vma_unmap_range(struct process* proc, uint64_t start, uint64_t len);

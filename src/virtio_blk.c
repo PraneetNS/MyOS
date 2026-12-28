@@ -44,7 +44,7 @@
 #define VRING_DESC_F_NEXT     1
 #define VRING_DESC_F_WRITE    2
 
-#define VBLK_DMA_PAGES        32U  /* 128 KB DMA bounce region = 256 sectors */
+#define VBLK_DMA_PAGES        (CONFIG_DISK_REQUEST_KB / 4U) /* DMA bounce region */
 #define VBLK_MAX_SECTORS      (VBLK_DMA_PAGES * 8U)
 
 struct vblk_vring_desc {
@@ -304,25 +304,34 @@ int virtio_blk_init(blkdev_ops_t* out_ops) {
     if (max_data_pages > VBLK_DMA_PAGES) max_data_pages = VBLK_DMA_PAGES;
     s_max_sectors = max_data_pages * 8U;
 
-    uint64_t vring_phys = pmm_alloc_contiguous_frames(4);
+    uint32_t avail_end = sizeof(struct vblk_vring_desc) * s_qsize + sizeof(uint16_t) * (3 + s_qsize);
+    uint32_t used_off = (avail_end + 4095U) & ~4095U;
+    uint32_t vring_pages = (used_off + 6U + sizeof(struct vblk_vring_used_elem) * s_qsize + 4095U) / FRAME_SIZE;
+    uint64_t vring_phys = pmm_alloc_contiguous_frames(vring_pages);
     if (!vring_phys) return -1;
     uint8_t* vring_virt = (uint8_t*) P2V(vring_phys);
-    memset(vring_virt, 0, 4 * FRAME_SIZE);
+    memset(vring_virt, 0, vring_pages * FRAME_SIZE);
 
     s_desc  = (struct vblk_vring_desc*) vring_virt;
     s_avail = (struct vblk_vring_avail*)(vring_virt + sizeof(struct vblk_vring_desc) * s_qsize);
-    uint32_t used_off = (uint32_t)((sizeof(struct vblk_vring_desc) * s_qsize + sizeof(uint16_t) * (3 + s_qsize) + 4095U) & ~4095U);
     s_used  = (struct vblk_vring_used*)(vring_virt + used_off);
     s_last_used = 0;
     s_avail->flags = 0; /* Enable interrupts! */
 
     outl(s_io_base + VIRTIO_REG_QUEUE_PFN, (uint32_t)(vring_phys >> 12));
 
-    /* Allocate request header/status page and 128KB DMA bounce pages */
-    s_hdr_phys = pmm_alloc_frame();
-    if (!s_hdr_phys) return -1;
+    /* The request header and status fit in the gap between the avail and used rings, if there is one */
+    uint32_t hdr_off = (avail_end + 63U) & ~63U;
+    if (hdr_off + 128U <= used_off) {
+        s_hdr_phys = vring_phys + hdr_off;
+    } else {
+        s_hdr_phys = pmm_alloc_frame();
+        if (!s_hdr_phys) return -1;
+        memset(P2V(s_hdr_phys), 0, FRAME_SIZE);
+    }
     uint8_t* hdr_page = (uint8_t*) P2V(s_hdr_phys);
-    memset(hdr_page, 0, FRAME_SIZE);
+
+    /* DMA bounce pages */
     s_hdr_virt = (struct virtio_blk_req_hdr*) hdr_page;
     s_status_virt = hdr_page + 64;
     s_status_phys = s_hdr_phys + 64;

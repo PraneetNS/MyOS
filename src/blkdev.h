@@ -3,9 +3,10 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "config.h"
 
 #define BLKDEV_SECTOR_SIZE 512U
-#define BLKDEV_MAX_SECTORS 256U /* 128 KB max single request */
+#define BLKDEV_MAX_SECTORS (CONFIG_DISK_REQUEST_KB * 2U) /* max single request */
 
 typedef struct blkdev_ops {
     const char* name;

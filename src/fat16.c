@@ -7,6 +7,7 @@
 #include "kmutex.h"
 #include "process.h"
 #include "scheduler.h"
+#include "vma.h"
 
 #define FAT_ATTR_READONLY   0x01
 #define FAT_ATTR_HIDDEN     0x02
@@ -1008,8 +1009,12 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     uint32_t curr = fat_walk_cluster(fnode, cluster_idx);
     if (curr < 2 || curr >= eoc_min) return 0;
 
+    process_t* me = scheduler_current();
     uint32_t done = 0;
     while (done < count && curr >= 2 && curr < eoc_min) {
+        /* Killed, or out of memory for the buffer: do not finish a long read first */
+        if (done && me && (me->sig_pending & sigmask(SIGKILL))) break;
+
         uint32_t sec_in_clus = cluster_off / 512;
         uint32_t sec_off = cluster_off % 512;
         uint32_t rem = count - done;
@@ -1078,6 +1083,14 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     return (int) done;
 }
 
+static inline void fat_contents_changed(const fat_node_t* fnode) {
+#if CONFIG_SHARE_FILE_PAGES
+    vma_file_changed(fat16_slot_ino(fnode->dir_sector, fnode->dir_offset, fnode->is_root));
+#else
+    (void)fnode;
+#endif
+}
+
 static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode) return -EIO;
@@ -1090,6 +1103,7 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
     uint32_t spc = bpb.sectors_per_cluster;
     uint32_t bytes_per_cluster = spc * 512;
     uint32_t eoc_min = fat_eoc_min();
+    fat_contents_changed(fnode);
 
     if (fnode->first_cluster == 0) {
         fnode->first_cluster = fat_alloc_cluster();
@@ -1629,6 +1643,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode || fnode->is_dir) return -EISDIR;
     if (length == node->size) return 0;
+    fat_contents_changed(fnode);
     if (length == 0) {
         if (fnode->first_cluster) {
             fat_free_chain(fnode->first_cluster);

@@ -9,7 +9,7 @@
 #include <string.h>
 
 #ifndef BLOCK_CACHE_PAGES
-#define BLOCK_CACHE_PAGES 32 /* 128 KB per device in use */
+#define BLOCK_CACHE_PAGES CONFIG_BLOCK_CACHE_PAGES /* per device in use */
 #endif
 
 struct block_cache {

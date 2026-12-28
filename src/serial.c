@@ -235,7 +235,7 @@ static void kvprintf(void (*out)(char), const char* fmt, va_list args) {
     }
 }
 
-void serial_printf(const char* fmt, ...) {
+void (serial_printf)(const char* fmt, ...) {
     uint64_t saved_eflags = irq_save();
 
     va_list args;
@@ -294,7 +294,7 @@ int ksnprintf(char* buf, size_t size, const char* fmt, ...) {
 
 /* --- COM2 (/dev/serial1) raw byte device --- */
 #define COM2 COM2_PORT
-#define SERIAL1_RX_BUF_SIZE 8192
+#define SERIAL1_RX_BUF_SIZE CONFIG_SERIAL1_BUFFER
 
 static uint8_t s_serial1_rx_buf[SERIAL1_RX_BUF_SIZE];
 static volatile uint32_t s_serial1_rx_head = 0;
@@ -314,13 +314,15 @@ static void serial1_callback(struct registers* regs) {
     (void) regs;
     int received = 0;
     while (inb(COM2 + 5) & 1) {
-        uint8_t c = (uint8_t) inb(COM2);
-        if (s_serial1_rx_count < SERIAL1_RX_BUF_SIZE) {
-            s_serial1_rx_buf[s_serial1_rx_head] = c;
-            s_serial1_rx_head = (s_serial1_rx_head + 1) % SERIAL1_RX_BUF_SIZE;
-            s_serial1_rx_count++;
-            received = 1;
+        if (s_serial1_rx_count >= SERIAL1_RX_BUF_SIZE) {
+            /* Leave the rest in the UART until serial1_read makes room. QEMU then holds the sender. */
+            outb(COM2 + 1, 0x00);
+            break;
         }
+        s_serial1_rx_buf[s_serial1_rx_head] = (uint8_t) inb(COM2);
+        s_serial1_rx_head = (s_serial1_rx_head + 1) % SERIAL1_RX_BUF_SIZE;
+        s_serial1_rx_count++;
+        received = 1;
     }
     if (received) {
         scheduler_wake_channel(&s_serial1_read_wait);
@@ -359,6 +361,7 @@ int serial1_read(uint8_t* buf, uint32_t count, int nonblock) {
                 s_serial1_rx_tail = (s_serial1_rx_tail + 1) % SERIAL1_RX_BUF_SIZE;
                 s_serial1_rx_count--;
             }
+            outb(COM2 + 1, 0x01); /* serial1_callback may have turned the interrupt off */
             serial1_irq_restore(f);
             return (int) n;
         }

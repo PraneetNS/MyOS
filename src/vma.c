@@ -3,6 +3,8 @@
 #include "vfs.h"
 #include "process.h"
 #include "vmm.h"
+#include "pmm.h"
+#include "io.h"
 #include "paging.h"
 #include "errno.h"
 #include "agent.h"
@@ -33,6 +35,7 @@ vma_t* vma_create(uint64_t start, uint64_t end, uint32_t prot, uint32_t flags,
     vma->file = file;
     vma->offset = offset;
     vma->file_size = file_size;
+    vma->file_id = 0;
     vma->file_path[0] = '\0';
     vma->next = NULL;
 
@@ -97,6 +100,7 @@ vma_t* vma_clone_list(vma_t* head) {
             return NULL;
         }
         vma_set_file_path(clone, head->file_path);
+        clone->file_id = head->file_id;
         *tail = clone;
         tail = &clone->next;
         head = head->next;
@@ -115,6 +119,66 @@ void vma_free_list(vma_t* head) {
         head = next;
     }
 }
+
+#if CONFIG_SHARE_FILE_PAGES
+/* Inode in the high half, so that vma_file_changed() finds it; size and time in the low half */
+void vma_identify_file(vma_t* vma) {
+    struct stat st;
+    if (!vma->file || !vma->file->ops || !vma->file->ops->stat || vma->file->ops->stat(vma->file, &st) != 0) return;
+    vma->file_id = ((uint64_t)st.st_ino << 32) | ((st.st_size * 2654435761U) ^ st.st_mtime);
+}
+
+/* Can the pages of this process be looked at from outside, with interrupts off? A process that is
+   ending has its list freed, one that is being killed may have scratch pages mapped (paging.c). */
+static int vmas_are_stable(process_t* p) {
+    return (p->state == PROC_READY || p->state == PROC_WAITING) && !p->exiting && p->as.pml4 && !p->is_kernel_task &&
+           p->group && !p->group->was_threaded && !(p->sig_pending & sigmask(SIGKILL));
+}
+
+int vma_share_file_page(process_t* proc, vma_t* vma, uint64_t page_va) {
+    if (!vma->file_id || (vma->prot & VMA_PROT_WRITE)) return -1;
+    uint64_t off = page_va - vma->start;
+    int rc = -1;
+    uint64_t flags = irq_save();
+    for (int i = 1; i < MAX_PROCESSES && rc != 0; i++) {
+        process_t* other = process_table_entry(i);
+        if (other == proc || !vmas_are_stable(other)) continue;
+        for (vma_t* v = other->vma_list; v; v = v->next) {
+            /* The same segment of the same program, never written by the other process */
+            if (v->file_id != vma->file_id || v->file->ops != vma->file->ops || (v->prot & VMA_PROT_WRITE) ||
+                v->offset != vma->offset || v->file_size != vma->file_size || off >= v->end - v->start) continue;
+            uint64_t frame = vmm_virt_to_phys(&other->as, v->start + off);
+            /* An agent's pages count against its budget, so others do not live off them */
+            int owner = frame ? pmm_frame_agent_id(frame) : 0;
+            if (!frame || (owner != 0 && owner != proc->agent_id)) continue;
+            uint64_t pte = PAGE_PRESENT | PAGE_USER | ((vma->prot & VMA_PROT_EXEC) ? 0 : PAGE_NX);
+            if (vmm_virt_to_phys(&proc->as, page_va) == 0) {
+                pmm_ref(frame);
+                if (vmm_map_page(&proc->as, page_va, frame, pte) != 0) {
+                    pmm_unref(frame);
+                    break;
+                }
+            }
+            rc = 0;
+            break;
+        }
+    }
+    irq_restore(flags);
+    return rc;
+}
+
+/* A file is written: whoever starts it from now on must not get pages of the old contents */
+void vma_file_changed(uint32_t inode) {
+    uint64_t flags = irq_save();
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        process_t* p = process_table_entry(i);
+        if (!vmas_are_stable(p)) continue; /* never a source of pages either */
+        for (vma_t* v = p->vma_list; v; v = v->next)
+            if ((uint32_t)(v->file_id >> 32) == inode) v->file_id = 0;
+    }
+    irq_restore(flags);
+}
+#endif
 
 int vma_overlaps(process_t* proc, uint64_t start, uint64_t end) {
     if (!proc) return 0;
@@ -262,8 +326,9 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
     return 0;
 }
 
-static void vma_sync_ptes(address_space_t* as, uint64_t start, uint64_t end, uint32_t vprot) {
-    if (!as || !as->pml4) return;
+static void vma_sync_ptes(process_t* proc, uint64_t start, uint64_t end, uint32_t vprot) {
+    address_space_t* as = &proc->as;
+    if (!as->pml4) return;
     for (uint64_t va = start; va < end; va += 4096ULL) {
         uint64_t pml4_idx = (va >> 39) & 0x1FFULL;
         uint64_t pdpt_idx = (va >> 30) & 0x1FFULL;
@@ -285,7 +350,14 @@ static void vma_sync_ptes(address_space_t* as, uint64_t start, uint64_t end, uin
         if (vprot != 0) {
             new_flags |= PAGE_USER;
             if ((vprot & VMA_PROT_WRITE) && !cow_bit) {
-                new_flags |= PAGE_WRITE;
+                /* A private page that was read-only until now may still be shared with another
+                   process (after fork, or a page of the same program): copy it on the first write */
+                vma_t* v = vma_find(proc, va);
+                if (pmm_refcount(frame_phys) > 1 && !(v && (v->flags & (VMA_FLAG_SHARED | VMA_FLAG_DEVICE)))) {
+                    cow_bit = PTE_COW;
+                } else {
+                    new_flags |= PAGE_WRITE;
+                }
             }
             if (!(vprot & VMA_PROT_EXEC)) {
                 new_flags |= PAGE_NX;
@@ -350,6 +422,7 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
             continue;
         }
 
+        vma->file_id = 0; /* its pages may differ from the file from now on */
         if (start <= vma->start && end >= vma->end) {
             vma->prot = vprot;
             curr_ptr = &vma->next;
@@ -445,7 +518,7 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     }
 
     /* Synchronize hardware page table entries & flush TLB */
-    vma_sync_ptes(&proc->as, start, end, vprot);
+    vma_sync_ptes(proc, start, end, vprot);
 
     return 0;
 }

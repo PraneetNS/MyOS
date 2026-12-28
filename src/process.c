@@ -50,10 +50,15 @@ void kernel_idle_task(void) {
 }
 
 static process_t table[MAX_PROCESSES];
+#if CONFIG_STATIC_GROUPS
 static thread_group_t thread_group_table[MAX_PROCESSES];
+#else
+static thread_group_t idle_group; /* the others come from the heap */
+#endif
 static int next_pid = 1; /* pid 0 is reserved for the shell */
 
 thread_group_t* thread_group_alloc(void) {
+#if CONFIG_STATIC_GROUPS
     for (int i = 0; i < MAX_PROCESSES; i++) {
         if (!thread_group_table[i].in_use) {
             memset(&thread_group_table[i], 0, sizeof(thread_group_t));
@@ -62,6 +67,13 @@ thread_group_t* thread_group_alloc(void) {
         }
     }
     return NULL;
+#else
+    thread_group_t* tg = kmalloc(sizeof(thread_group_t));
+    if (!tg) return NULL;
+    memset(tg, 0, sizeof(thread_group_t));
+    tg->in_use = 1;
+    return tg;
+#endif
 }
 
 void thread_group_free(thread_group_t* tg) {
@@ -82,6 +94,9 @@ void thread_group_free(thread_group_t* tg) {
         tg->as.pml4 = 0;
     }
     tg->in_use = 0;
+#if !CONFIG_STATIC_GROUPS
+    if (tg != &idle_group) kfree(tg);
+#endif
 }
 
 /* The "return address" fabricated onto a brand-new process's kernel
@@ -175,10 +190,13 @@ static void start_kthreads(void) {
 void process_init_table(int use_kshell) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         table[i].state = PROC_UNUSED;
-        thread_group_table[i].in_use = 0;
     }
 
+#if CONFIG_STATIC_GROUPS
     thread_group_t* tg0 = &thread_group_table[0];
+#else
+    thread_group_t* tg0 = &idle_group;
+#endif
     memset(tg0, 0, sizeof(thread_group_t));
     tg0->in_use = 1;
     tg0->tgid = 0;
@@ -288,6 +306,7 @@ process_t* process_spawn_by_name(const char* name, int parent_pid) {
     uint32_t size = vn->size;
     if (size == 0) { vnode_unref(vn); return 0; }
 
+    if (size > CONFIG_SPAWN_HEADER) size = CONFIG_SPAWN_HEADER; /* the segments are paged in from the file */
     uint32_t alloc_size = ((size + 511) / 512) * 512;
     uint8_t* buf = (uint8_t*) kmalloc(alloc_size);
     if (!buf) { vnode_unref(vn); return 0; }
@@ -377,7 +396,8 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     memset(&p->sigaltstack, 0, sizeof(p->sigaltstack));
 
     vma_t* vmas = NULL;
-    if (elf_load_into(image, image_size, vn, p, &p->as, 1, argv, 4, default_env, &entry, &stack_top, &vmas) != 0) {
+    if (elf_load_into_ex(image, image_size, vn && vn->size > image_size ? vn->size : image_size, vn, p->exe_path,
+                         NULL, 0, 0, NULL, NULL, p, &p->as, 1, argv, 4, default_env, &entry, &stack_top, &vmas) != 0) {
         vmm_destroy_address_space(&p->as);
         p->state = PROC_UNUSED;
         return 0;
@@ -389,6 +409,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     thread_group_t* tg = thread_group_alloc();
     if (!tg) {
         vmm_destroy_address_space(&p->as);
+        vma_free_list(p->vma_list);
         p->state = PROC_UNUSED;
         return 0;
     }
@@ -583,6 +604,13 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
     }
 
     p->vma_list = vma_clone_list(parent->vma_list);
+    if (parent->vma_list && !p->vma_list) {
+        vmm_destroy_address_space(&p->as);
+        thread_group_free(tg);
+        if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
+        p->state = PROC_UNUSED;
+        return 0;
+    }
     p->aslr_mmap_offset  = parent->aslr_mmap_offset;
     p->aslr_stack_offset = parent->aslr_stack_offset;
     p->aslr_brk_offset   = parent->aslr_brk_offset;
@@ -675,7 +703,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
     }
 
     int c = 0;
-    while (parent->cwd[c] && c < 1023) {
+    while (parent->cwd[c] && c < CONFIG_CWD_MAX - 1) {
         p->cwd[c] = parent->cwd[c];
         c++;
     }
@@ -759,6 +787,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
         p->group = parent->group;
         p->group->ref_count++;
         p->group->num_threads++;
+        p->group->was_threaded = 1;
         p->pid = parent->group->tgid;
         p->tid = next_pid++;
         p->ppid = parent->ppid;
@@ -823,6 +852,13 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
                 return -ENOMEM;
             }
             p->vma_list = vma_clone_list(parent->vma_list);
+            if (parent->vma_list && !p->vma_list) {
+                vmm_destroy_address_space(&p->as);
+                thread_group_free(tg);
+                agent_proc_exited(parent->agent_id);
+                p->state = PROC_UNUSED;
+                return -ENOMEM;
+            }
             tg->as = p->as;
             tg->vma_list = p->vma_list;
         }
@@ -844,7 +880,7 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
             p->cwd = parent->cwd;
         } else {
             int c = 0;
-            while (parent->cwd[c] && c < 1023) { tg->cwd[c] = parent->cwd[c]; c++; }
+            while (parent->cwd[c] && c < CONFIG_CWD_MAX - 1) { tg->cwd[c] = parent->cwd[c]; c++; }
             tg->cwd[c] = '\0';
             p->cwd = tg->cwd;
         }

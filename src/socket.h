@@ -26,7 +26,7 @@
 #define MSG_NOSIGNAL  0x4000
 
 #define UNIX_PATH_MAX   108
-#define UNIX_RING_SIZE  (64 * 1024)
+#define UNIX_RING_SIZE  CONFIG_UNIX_RING
 #define UNIX_BACKLOG_MAX 32
 
 typedef unsigned short sa_family_t;

@@ -1,4 +1,5 @@
 #include "kheap.h"
+#include "config.h"
 #include "pmm.h"
 #include "paging.h"
 #include "vga.h"
@@ -13,7 +14,7 @@
 #define KHEAP_MAGIC_HEAD  0xDEADBEEFu
 #define KHEAP_MAGIC_TAIL  0xCAFEBABEu
 #define KHEAP_FOOTER_SIZE 16
-#define KHEAP_CHUNK_MIN   (256 * 1024)  /* 256KB minimum chunk size */
+#define KHEAP_CHUNK_MIN   CONFIG_KHEAP_CHUNK  /* minimum chunk size */
 
 static uint64_t g_kheap_max_kmalloc_cycles = 0;
 static uint64_t g_kheap_max_kfree_cycles = 0;
@@ -124,7 +125,7 @@ static block_header_t* kheap_expand(size_t size, block_header_t* last) {
 void kheap_init(void) {
     heap_head = 0;
     /* Pre-allocate initial heap sized to RAM (2MB on >=128MB, 1MB on 64MB) so bcache + daemon sockets + execve pool don't trigger mid-test chunk expansion */
-    size_t init_chunks = (pmm_total_count() >= 32768U) ? 8U : 4U;
+    size_t init_chunks = CONFIG_KHEAP_INITIAL;
     kheap_expand(init_chunks * KHEAP_CHUNK_MIN, 0);
     terminal_writestring("[ok] Kernel heap initialized (dynamic, direct-map)\n");
 
@@ -241,6 +242,20 @@ void* kmalloc(size_t size) {
     return 0;
 }
 
+#if CONFIG_KHEAP_TRIM
+/* A free block that is exactly a run of whole pages goes back to the frame allocator */
+static void kheap_trim(block_header_t* block) {
+    uint64_t start = (uint64_t)block;
+    uint64_t bytes = sizeof(block_header_t) + block->size + KHEAP_FOOTER_SIZE;
+    if ((start | bytes) & (FRAME_SIZE - 1)) return;
+    if (block == heap_head) return; /* keep the first chunk: the list never gets empty */
+    block->prev->next = block->next;
+    if (block->next) block->next->prev = block->prev;
+    block->magic = 0;
+    pmm_free_contiguous_frames(V2P(start), bytes / FRAME_SIZE);
+}
+#endif
+
 void kfree(void* ptr) {
     if (!ptr) return;
 
@@ -309,8 +324,13 @@ void kfree(void* ptr) {
             if (block->next) {
                 block->next->prev = block->prev;
             }
+            block = block->prev;
         }
     }
+
+#if CONFIG_KHEAP_TRIM
+    kheap_trim(block);
+#endif
 
     uint64_t dt = rdtsc_cycles() - t0;
     if (dt > g_kheap_max_kfree_cycles) {
