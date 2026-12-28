@@ -272,6 +272,21 @@ def test_assistant(work, disk):
         d.act("agents", "Resume")
         d.until("resumed", lambda: '"Pause"' in d.tree("agents"))
 
+        # A standing agent: the app only asks, and the trusted dialog approves
+        d.run("mkdir /home/agents; echo 'goal=do nothing' > /home/agents/idle.agent; echo 'every=1h' >> /home/agents/idle.agent; "
+              "echo 'read=/home/data' >> /home/agents/idle.agent")
+        d.act("agents", "Standing")
+        d.until("standing agent listed", lambda: '"idle"' in d.tree("agents") and '"Approve"' in d.tree("agents"))
+        d.shot("c3-standing")
+        d.act("agents", "Approve")
+        d.until("approval", lambda: "standing.approve" in d.run("intentctl approvals"))
+        d.settle(0.8)
+        d.shot("c4-standing-approval")
+        check("needs approval" in d.run("agentd list"), "approved before the user agreed")
+        d.click((sw - 460) // 2 + 215, (sh - 240) // 2 + 197)
+        d.until("approved", lambda: "waiting" in d.run("agentd list") and '"Withdraw"' in d.tree("agents"))
+        d.shot("c5-approved")
+
         # Closing the window ends its agent
         d.run(f"wmctl close {d.window('assistant')[0]}")
         d.until("agent ended", lambda: "agentrun" not in d.run("ps"))
