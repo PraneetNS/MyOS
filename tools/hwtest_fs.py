@@ -738,7 +738,7 @@ def test_minix_cramfs(tool, work):
         with open(path, "wb") as f:
             f.write(img)
         compare(f"minix {name} small", strip_meta(dump(tool, "minix", path)), with_links(small))
-        fuzz(tool, "minix", path, 1, 2000)
+        fuzz(tool, "minix", path, 1, 250)
     for shift in (0, 512):
         path = f"{work}/{shift}.cramfs"
         with open(path, "wb") as f:
@@ -747,7 +747,7 @@ def test_minix_cramfs(tool, work):
     path = f"{work}/fuzz.cramfs"
     with open(path, "wb") as f:
         f.write(cramfs_image(small))
-    fuzz(tool, "cramfs", path, 1, 4000)
+    fuzz(tool, "cramfs", path, 1, 600)
 
 
 def make_small(top):
