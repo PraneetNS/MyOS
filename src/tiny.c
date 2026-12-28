@@ -5,6 +5,8 @@
  */
 
 #include "arp.h"
+#include "drivers/ac97.h"
+#include "drivers/acpi.h"
 #include "errno.h"
 #include "fb.h"
 #include "font.h"
@@ -33,6 +35,14 @@ void udp_init(void) {}
 void tcp_init(void) {}
 int virtio_net_init(void) { return -ENODEV; }
 netdev_t* netdev_get_list(void) { return 0; }
+netdev_t* netdev_get_default(void) {
+    static netdev_t none = { .name = "none", .flags = NETDEV_FLAG_LOOPBACK };
+    return &none;
+}
+int netdev_configure(uint32_t ip, uint32_t netmask, uint32_t gateway, uint32_t dns) {
+    (void)ip; (void)netmask; (void)gateway; (void)dns;
+    return -ENODEV;
+}
 
 /* The switch still works: agents may ask for it, and there is nothing else to turn off */
 static int s_net_killswitch;
@@ -51,6 +61,16 @@ int route_get_table_text(char* buf, size_t max) { return no_table(buf, max); }
 /* socket.c refuses AF_INET sockets, so these are never used */
 const struct socket_ops tcp_socket_ops;
 const struct socket_ops udp_socket_ops;
+const struct socket_ops icmp_socket_ops;
+
+/* PC hardware drivers. Power off uses the ports of known emulators, reset the keyboard controller. */
+void acpi_save_boot_info(uint64_t mb_info) { (void)mb_info; }
+void acpi_power_off(void) {}
+void acpi_reset(void) {}
+int ac97_present(void) { return 0; }
+int ac97_write(const uint8_t* data, uint32_t count, int nonblock) { (void)data; (void)count; (void)nonblock; return -ENODEV; }
+int ac97_ioctl(unsigned long req, void* argp) { (void)req; (void)argp; return -ENODEV; }
+short ac97_poll(short events, void** chan_out) { (void)events; (void)chan_out; return 0; }
 
 /* Display and input */
 struct fb_info g_fb_info;

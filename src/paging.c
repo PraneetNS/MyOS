@@ -48,6 +48,8 @@ static int map_scratch_page(process_t* proc, uint64_t page_va, int is_write) {
     address_space_t as = proc->as;
     as.agent_id = 0; /* the tables come from the reserve, not from the agent's budget */
     pmm_set_emergency(1);
+    /* Threads of this process can see the page until they end: not what others wrote there */
+    if (is_write) memset(P2V(s_sink_frame), 0, FRAME_SIZE);
     int rc = vmm_map_page(&as, page_va, is_write ? s_sink_frame : s_zero_frame,
                           PAGE_PRESENT | PAGE_USER | PAGE_NX | (is_write ? PAGE_WRITE : PTE_COW));
     pmm_set_emergency(0);

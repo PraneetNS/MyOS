@@ -52,8 +52,10 @@ void kernel_idle_task(void) {
 static process_t table[MAX_PROCESSES];
 #if CONFIG_STATIC_GROUPS
 static thread_group_t thread_group_table[MAX_PROCESSES];
+#define GROUP0 (&thread_group_table[0])
 #else
 static thread_group_t idle_group; /* the others come from the heap */
+#define GROUP0 (&idle_group)
 #endif
 static int next_pid = 1; /* pid 0 is reserved for the shell */
 
@@ -164,7 +166,7 @@ static void start_kthreads(void) {
     for (int i = 0; i < s_kthread_count; i++) {
         int slot = MAX_PROCESSES - 1 - i;
         process_t* p = &table[slot];
-        thread_group_t* tg = &thread_group_table[0];
+        thread_group_t* tg = GROUP0;
         if (kstack_alloc(slot, 0, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
             serial_printf("[process] no stack for kernel thread %s\n", s_kthreads[i].name);
             continue;
@@ -192,11 +194,7 @@ void process_init_table(int use_kshell) {
         table[i].state = PROC_UNUSED;
     }
 
-#if CONFIG_STATIC_GROUPS
-    thread_group_t* tg0 = &thread_group_table[0];
-#else
-    thread_group_t* tg0 = &idle_group;
-#endif
+    thread_group_t* tg0 = GROUP0;
     memset(tg0, 0, sizeof(thread_group_t));
     tg0->in_use = 1;
     tg0->tgid = 0;
