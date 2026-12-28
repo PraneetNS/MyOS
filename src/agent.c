@@ -999,7 +999,14 @@ static void append_str_to_buf(char* buf, int* pos, int max, const char* s) {
     buf[*pos] = '\0';
 }
 
-int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
+uint32_t agent_audit_first(void) {
+    kmutex_lock(&s_agent_lock);
+    uint32_t first = (uint32_t)s_audit_seq - (s_audit_count > 260U ? 260U : s_audit_count);
+    kmutex_unlock(&s_agent_lock);
+    return first;
+}
+
+int agent_audit_read(uint32_t first, uint32_t offset, uint8_t* buf, uint32_t count) {
     kmutex_lock(&s_agent_lock);
 
     /* One entry at a time; `text` is static and protected by the lock */
@@ -1007,7 +1014,8 @@ int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count) {
     uint32_t at = 0, copied = 0; /* position in the whole log, bytes given to the caller */
 
     uint32_t start_idx = (s_audit_head + MAX_AUDIT_ENTRIES - s_audit_count) % MAX_AUDIT_ENTRIES;
-    uint32_t first_k = (s_audit_count > 260U) ? (s_audit_count - 260U) : 0U;
+    uint32_t behind = (uint32_t)s_audit_seq - first; /* how far back the reader began */
+    uint32_t first_k = behind < s_audit_count ? s_audit_count - behind : 0U;
     for (uint32_t k = first_k; k < s_audit_count && copied < count; k++) {
         int pos = 0;
         uint32_t idx = (start_idx + k) % MAX_AUDIT_ENTRIES;

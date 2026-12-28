@@ -63,7 +63,6 @@ static vnode_t proc_maps_vnodes[MAX_PROCESSES];
 static vnode_t proc_fd_dir_vnodes[MAX_PROCESSES];
 
 static vnode_t proc_agents_dir_vnode;
-static vnode_t proc_agents_log_vnode;
 static vnode_t proc_agent_dir_vnodes[MAX_AGENTS];
 static vnode_t proc_agent_status_vnodes[MAX_AGENTS];
 static vnode_t proc_agent_caps_vnodes[MAX_AGENTS];
@@ -1364,8 +1363,7 @@ static const struct fs_ops proc_pid_dir_ops = {
 
 /* /proc/agents/log read */
 static int proc_agents_log_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
-    (void) vn;
-    return agent_audit_read(offset, buf, count);
+    return agent_audit_read((uint32_t)(uintptr_t) vn->fs_data, offset, buf, count);
 }
 
 static const struct fs_ops agents_log_ops = {
@@ -1624,8 +1622,8 @@ static int proc_agents_dir_lookup(vnode_t* dir, const char* name, vnode_t** out)
         return 0;
     }
     if (streq(name, "log")) {
-        *out = &proc_agents_log_vnode;
-        vnode_ref(&proc_agents_log_vnode);
+        *out = vnode_alloc(VNODE_FILE, &agents_log_ops, (void*)(uintptr_t) agent_audit_first());
+        if (!*out) return -ENFILE;
         return 0;
     }
     if (is_all_digits(name)) {
@@ -2146,12 +2144,6 @@ void procfs_init(void) {
     proc_agents_dir_vnode.refcount = 1000;
     proc_agents_dir_vnode.parent = &proc_root_vnode;
 
-    proc_agents_log_vnode.type = VNODE_FILE;
-    proc_agents_log_vnode.size = 0;
-    proc_agents_log_vnode.fs_data = 0;
-    proc_agents_log_vnode.ops = &agents_log_ops;
-    proc_agents_log_vnode.refcount = 1000;
-    proc_agents_log_vnode.parent = &proc_agents_dir_vnode;
 
     for (int i = 0; i < MAX_AGENTS; i++) {
         proc_agent_dir_vnodes[i].type = VNODE_DIR;

@@ -712,35 +712,30 @@ static __attribute__((unused)) int fat16_generate_short_alias(fat_node_t* dir, c
         }
     }
 
-    /* Try numeric tails ~1 through ~999 */
-    for (int num = 1; num <= 999; num++) {
-        char tail[8];
-        int tlen = 0;
-        tail[tlen++] = '~';
-        if (num >= 100) {
-            tail[tlen++] = (char)('0' + (num / 100));
-            tail[tlen++] = (char)('0' + ((num / 10) % 10));
-            tail[tlen++] = (char)('0' + (num % 10));
-        } else if (num >= 10) {
-            tail[tlen++] = (char)('0' + (num / 10));
-            tail[tlen++] = (char)('0' + (num % 10));
-        } else {
-            tail[tlen++] = (char)('0' + num);
+    /* NAME~1 to NAME~9, then two letters and a hash of the whole name, as other systems do: with
+     * many similar names, counting on would search the directory again and again */
+    uint32_t hash = 2166136261U;
+    for (int i = 0; name[i]; i++) hash = (hash ^ (uint8_t)name[i]) * 16777619U;
+    char base[8];
+    int base_len = cb_len < 6 ? cb_len : 6;
+    for (int k = 0; k < base_len; k++) base[k] = clean_base[k];
+    for (int round = 0; round < 1000; round++) {
+        if (round > 0) {
+            uint32_t h = (hash ^ (hash >> 16)) + (uint32_t)round - 1;
+            base_len = cb_len < 2 ? cb_len : 2;
+            for (int k = 0; k < 4; k++) base[base_len++] = "0123456789ABCDEF"[(h >> (12 - 4 * k)) & 15];
         }
-
-        char candidate[11];
-        for (int k = 0; k < 11; k++) candidate[k] = ' ';
-
-        int max_base_chars = 8 - tlen;
-        int take_base = (cb_len < max_base_chars) ? cb_len : max_base_chars;
-        for (int k = 0; k < take_base; k++) candidate[k] = clean_base[k];
-        for (int k = 0; k < tlen; k++) candidate[take_base + k] = tail[k];
-        for (int k = 0; k < ce_len; k++) candidate[8 + k] = clean_ext[k];
-
-        /* Check collision */
-        if (!find_entry_in_dir(dir, candidate, 0, 0, 0)) {
-            for (int k = 0; k < 11; k++) out_83[k] = candidate[k];
-            return 0;
+        for (int num = 1; num <= 9; num++) {
+            char candidate[11];
+            for (int k = 0; k < 11; k++) candidate[k] = ' ';
+            for (int k = 0; k < base_len; k++) candidate[k] = base[k];
+            candidate[base_len] = '~';
+            candidate[base_len + 1] = (char)('0' + num);
+            for (int k = 0; k < ce_len; k++) candidate[8 + k] = clean_ext[k];
+            if (!find_entry_in_dir(dir, candidate, 0, 0, 0)) {
+                for (int k = 0; k < 11; k++) out_83[k] = candidate[k];
+                return 0;
+            }
         }
     }
 

@@ -212,7 +212,10 @@ void agent_proc_exited(int agent_id);
 int agent_check_access(struct process* p, uint32_t cap_bit, const char* path, const char* op_name);
 int agent_is_runnable(int agent_id);
 void agent_audit_log(int agent_id, uint32_t event_type, const char* detail);
-int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count);
+/* The log as text, from entry number first on. A reader keeps the first it began with: newer
+ * entries push older ones out, and a moving start would make it skip lines. */
+uint32_t agent_audit_first(void);
+int agent_audit_read(uint32_t first, uint32_t offset, uint8_t* buf, uint32_t count);
 uint32_t agent_audit_size(void);
 agent_t* agent_get_by_id(int id);
 const char* agent_event_name(uint32_t event_type);

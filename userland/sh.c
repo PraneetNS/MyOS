@@ -14,7 +14,7 @@
 #include "libc.h"
 
 #define MAX_STAGES 8
-#define MAX_ARGS 16
+#define MAX_ARGS 64
 
 /* strcmp from string.h */
 
@@ -163,6 +163,7 @@ static int is_assignment(const char* s) {
     return (*p == '=');
 }
 
+/* The number of words, or -1 when they do not fit: half of a command must not run */
 static int tokenize_cmd(const char* str, char* tokens[], int max_tokens, char* buf, int buf_size, int last_status) {
     int ntokens = 0;
     int bidx = 0;
@@ -171,9 +172,10 @@ static int tokenize_cmd(const char* str, char* tokens[], int max_tokens, char* b
     char status_str[12];
     int_to_str(last_status, status_str);
 
-    while (str[i] && ntokens < max_tokens - 1) {
+    for (;;) {
         while (str[i] && is_space(str[i])) i++;
         if (!str[i]) break;
+        if (ntokens == max_tokens - 1 || bidx + 3 > buf_size) return -1;
 
         /* Multi-character operators outside quotes */
         if (str[i] == '2' && str[i+1] == '>' && str[i+2] == '&' && str[i+3] == '1') {
@@ -192,11 +194,9 @@ static int tokenize_cmd(const char* str, char* tokens[], int max_tokens, char* b
             continue;
         }
         if (str[i] == '>' || str[i] == '<' || str[i] == '|' || str[i] == '&') {
-            if (bidx + 2 < buf_size) {
-                tokens[ntokens++] = &buf[bidx];
-                buf[bidx++] = str[i++];
-                buf[bidx++] = '\0';
-            }
+            tokens[ntokens++] = &buf[bidx];
+            buf[bidx++] = str[i++];
+            buf[bidx++] = '\0';
             continue;
         }
 
@@ -296,9 +296,8 @@ static int tokenize_cmd(const char* str, char* tokens[], int max_tokens, char* b
             }
         }
 
-        if (bidx < buf_size) {
-            buf[bidx++] = '\0';
-        }
+        if (bidx + 1 >= buf_size) return -1; /* it did not fit */
+        buf[bidx++] = '\0';
     }
 
     tokens[ntokens] = 0;
@@ -360,9 +359,11 @@ static int parse_command(char* tokens[], int ntokens, command_t* cmd) {
         } else if (strcmp(tokens[i], "2>&1") == 0) {
             cmd->stderr_to_stdout = 1;
         } else {
-            if (cmd->argc < MAX_ARGS - 1) {
-                cmd->argv[cmd->argc++] = tokens[i];
+            if (cmd->argc == MAX_ARGS - 1) { /* never run half of a command */
+                write(2, "sh: too many words\n", 19);
+                return -1;
             }
+            cmd->argv[cmd->argc++] = tokens[i];
         }
     }
     cmd->argv[cmd->argc] = 0;
@@ -1284,8 +1285,8 @@ int main(int argc, char** argv, char** envp) {
     }
 
     static char line[1024];
-    static char token_buf[1024];
-    char* tokens[64];
+    static char token_buf[4096];
+    static char* tokens[256];
     int last_status = 0;
 
     for (;;) {
@@ -1342,8 +1343,11 @@ int main(int argc, char** argv, char** envp) {
             char saved = *end;
             *end = '\0';
 
-            int ntok = tokenize_cmd(cur, tokens, 64, token_buf, sizeof(token_buf), last_status);
-            if (ntok > 0) {
+            int ntok = tokenize_cmd(cur, tokens, 256, token_buf, sizeof(token_buf), last_status);
+            if (ntok < 0) {
+                write(2, "sh: command too long\n", 21);
+                last_status = 2;
+            } else if (ntok > 0) {
                 execute_pipeline(tokens, ntok, &last_status);
             }
 
