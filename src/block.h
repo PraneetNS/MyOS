@@ -9,6 +9,8 @@
  * /proc/partitions, and file systems read and write it through the cached byte
  * interface below. The boot disk keeps its own path (blkdev.h, bcache.h); it is
  * listed here read-only, because raw writes would bypass its write-back cache.
+ * If the boot disk belongs to a driver of this layer, blkdev.c uses it through
+ * block_root_io().
  */
 
 #include <stdint.h>
@@ -23,6 +25,12 @@ typedef struct block_device {
     char name[16];          /* "nvme0n1", "sda", "loop0" */
     uint64_t sectors;       /* capacity in 512-byte sectors */
     int read_only;
+    /*
+     * Optional: the driver also takes requests of any start and up to this many sectors
+     * (at most 256), in a physically contiguous buffer that starts at a page. 0 means
+     * no. Only such disks can hold the root file system.
+     */
+    uint32_t max_sectors;
     void* priv;             /* for the driver */
     /*
      * Transfer count (1..8) sectors at lba. buf is always one page-aligned 4 KB
@@ -57,6 +65,18 @@ int block_read(block_device_t* dev, uint64_t offset, void* buf, uint32_t len);
 int block_write(block_device_t* dev, uint64_t offset, const void* buf, uint32_t len);
 int block_flush(block_device_t* dev);
 int block_flush_all(void);
+
+/*
+ * The root file system lives on this disk or partition: claim it and make it read-only
+ * for everybody else. Other partitions of the disk stay writable.
+ */
+int block_use_as_root(block_device_t* dev);
+/*
+ * Uncached transfer for the root file system, which has its own cache. One of rbuf and
+ * wbuf is NULL; the other can have any alignment. Cached pages of written sectors are
+ * dropped, so that /dev/<disk> shows what is on the disk.
+ */
+int block_root_io(uint64_t lba, uint32_t count, void* rbuf, const void* wbuf);
 
 /* Register the boot disk; called once at start */
 void block_init(void);
