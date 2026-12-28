@@ -107,8 +107,8 @@ respawn /dev/null /bin/uibridge.elf
 respawn /dev/null /bin/memd.elf
 respawn /dev/null /bin/indexd.elf
 respawn /dev/null /bin/netd.elf
-respawn /dev/null /bin/skilld.elf
 respawn /dev/null /bin/agentd.elf --daemon
+respawn /dev/null /bin/skilld.elf
 respawn /dev/console /bin/sh.elf
 EOF
 mcopy -i "$IMAGE" /tmp/myos_init_conf "::/etc/init.conf"

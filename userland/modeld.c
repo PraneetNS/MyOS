@@ -1443,6 +1443,7 @@ int main(int argc, char** argv) {
 
     s_bus = bus_fd;
     while (intent_pending() > 0) intent_serve_one(s_bus, 0);
+    run_queue();
     for (;;) {
         struct pollfd fds[3] = { { .fd = s_bus, .events = POLLIN } };
         int n = 1, serial = -1, local = -1;

@@ -796,6 +796,7 @@ static int daemon_main(void) {
     }
     if (s_bus < 0) return 1;
     end_strays(true);
+    scan_files(); /* so that the first question about them gets a full answer */
     for (size_t i = 0; i < sizeof(skills) / sizeof(skills[0]); i++)
         if (intent_register_skill(s_bus, skills[i].name, skills[i].desc, skills[i].schema, NULL, skills[i].sensitive,
                                   skills[i].fn, skills[i].arg) != 0) return 1; /* init restarts us */

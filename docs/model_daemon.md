@@ -101,7 +101,7 @@ MyOS Phase 3 resolves these challenges through five core layers:
 2. **`model.embed`**:
    - Generates normalized 64-dimensional feature vector embeddings from input text via locality-sensitive bag-of-words hashing.
 3. **`model.status`**:
-   - Reports availability of local model and host bridge connectivity.
+   - Reports availability of local model and host bridge connectivity, and the queue. Several requests can be outstanding, see [the agentic layer](agentic.md#the-order-at-the-model).
 
 ---
 
