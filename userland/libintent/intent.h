@@ -25,6 +25,16 @@ int intent_register_skill(int fd, const char* name, const char* description,
 int intent_unregister_skill(int fd, const char* name);
 
 int intent_serve(int fd);
+
+/* For providers with their own event loop: handle one message, waiting up to timeout_ms for it.
+ * Returns 0, -ETIMEDOUT when nothing came, or -1 when the bus is gone. */
+int intent_serve_one(int fd, int timeout_ms);
+
+/* A handler that cannot answer yet keeps intent_current_call(), returns INTENT_DEFERRED and
+ * answers later with intent_reply(). text is the JSON result, or the error message. */
+#define INTENT_DEFERRED (-7777)
+uint32_t intent_current_call(void);
+int intent_reply(int fd, uint32_t call_id, bool ok, const char* text);
 void intent_break_serve(void);
 
 int intent_call(int fd, const char* skill, const char* json_args,

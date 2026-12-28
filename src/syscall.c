@@ -2312,7 +2312,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOSYS;
                 break;
             }
-            ret = old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
+            /* A file system would read the other one's directory data as its own */
+            ret = old_parent->ops != new_parent->ops ? -EXDEV
+                : old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
             vnode_unref(old_parent);
             vnode_unref(new_parent);
             regs->eax = (uint32_t) ret;
