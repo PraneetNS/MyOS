@@ -19,7 +19,7 @@ args = p.parse_args()
 
 
 def tool(name, *argv):
-    return subprocess.run([args.tools + name, *argv], check=True, capture_output=True, text=True).stdout
+    return subprocess.run([args.tools + name, *argv], check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
 def work(name):
@@ -33,8 +33,9 @@ lma, end = symbols["kernel_start_phys"], symbols["kernel_end_phys"]
 if end > 0x9F000:
     raise SystemExit(f"the kernel ends at {end:#x}, too large for the memory below 640 KB")
 
-defines = {"KERNEL_SECTORS": (len(kernel) + 511) // 512, "KERNEL_LMA": lma, "KERNEL_ENTRY": symbols["_start"],
-           "BSS_START": (lma + len(kernel) + 3) & ~3, "BSS_END": end}
+bss = (lma + len(kernel) + 3) & ~3
+defines = {"KERNEL_SECTORS": (len(kernel) + 511) // 512, "KERNEL_SEGMENT": lma // 16, "KERNEL_ENTRY": symbols["_start"],
+           "BSS_START": bss, "BSS_WORDS": (end - bss) // 4}
 flags = [x for k, v in defines.items() for x in ("--defsym", f"{k}={v}")]
 tool("as", "--32", *flags, args.boot, "-o", work("tiny_boot.o"))
 tool("ld", "-m", "elf_i386", "-Ttext", "0x7C00", "--oformat", "binary", "-e", "0x7C00", "-o", work("boot.bin"), work("tiny_boot.o"))

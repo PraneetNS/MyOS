@@ -106,7 +106,7 @@ $(TINY_DIR)/src/%.o: src/%.c
 
 # Two links of the same objects: in low memory for the boot sector, at 1 MB for GRUB
 $(TINY_DIR)/myos-tiny.elf: $(TINY_OBJS) boot/linker.ld
-	$(LD) $(LDFLAGS) --gc-sections --defsym TINY_LMA=0x10000 -Map $(TINY_DIR)/myos-tiny.map -o $@ $(TINY_OBJS)
+	$(LD) --defsym TINY_LMA=0x10000 $(LDFLAGS) --gc-sections -Map $(TINY_DIR)/myos-tiny.map -o $@ $(TINY_OBJS)
 
 $(TINY_DIR)/iso/boot/myos.bin: $(TINY_OBJS) boot/linker.ld
 	@mkdir -p $(@D)

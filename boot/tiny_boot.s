@@ -4,8 +4,8 @@
  * of the FAT, from sector 1 on, and is read into low memory, where it stays.
  *
  * The kernel gets what GRUB would give it: a Multiboot2 information block, here with only
- * the memory map of the BIOS. Constants come from the Makefile:
- * KERNEL_SECTORS, KERNEL_LMA, BSS_START, BSS_END, KERNEL_ENTRY.
+ * the memory map of the BIOS. Constants come from tools/build_tiny.py:
+ * KERNEL_SECTORS, KERNEL_SEGMENT, BSS_START, BSS_WORDS, KERNEL_ENTRY.
  */
 .set INFO, 0x500        /* free BIOS memory below this sector */
 
@@ -106,7 +106,7 @@ fail:
     mov %ax, %fs
     mov %ax, %gs
     mov $BSS_START, %edi
-    mov $(BSS_END - BSS_START) / 4, %ecx
+    mov $BSS_WORDS, %ecx
     xor %eax, %eax
     rep stosl
     mov $0x36D76289, %eax
@@ -129,7 +129,7 @@ dap_count:
     .word 0
     .word 0
 dap_segment:
-    .word KERNEL_LMA / 16
+    .word KERNEL_SEGMENT
 dap_lba:
     .quad 1
 drive:
