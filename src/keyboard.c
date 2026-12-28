@@ -243,13 +243,17 @@ static void keyboard_callback(struct registers* regs) {
         e0_prefix = 1;
         return;
     }
+    int e0 = e0_prefix;
+    e0_prefix = 0;
+    keyboard_handle_scancode(e0, sc);
+}
 
+void keyboard_handle_scancode(int e0, uint8_t sc) {
     uint16_t keycode = KEY_RESERVED;
     int is_release = (sc & 0x80) != 0;
     uint8_t clean_sc = sc & 0x7F;
 
-    if (e0_prefix) {
-        e0_prefix = 0;
+    if (e0) {
         keycode = e0_to_keycode(clean_sc);
         if (clean_sc == 0x1D) ctrl_r = !is_release;
         else if (clean_sc == 0x38) alt_r = !is_release;
