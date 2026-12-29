@@ -67,6 +67,10 @@ static int test_killswitch(void) {
     TEST_ASSERT(s2 == 0, "Killswitch toggle should deactivate (return 0)");
     TEST_ASSERT(agent_killswitch_state() == 0, "Killswitch state should be 0");
 
+    /* Each request counts exactly once, also when the timer sees it at the same moment */
+    for (int i = 1; i <= 40; i++)
+        TEST_ASSERT(agent_killswitch_toggle() == i % 2, "A killswitch request was lost or handled twice");
+
     /* Test timer-tick preemption of pure userland loop:
        Spawn an agent running for(;;){} with zero syscalls.
        Trigger killswitch; agent must be suspended within <= 2 ticks. */

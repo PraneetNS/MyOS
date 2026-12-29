@@ -456,7 +456,7 @@ Other checks:
 | Command | Checks |
 |:---|:---|
 | `tools/mutation_check.sh` | Turns off 42 protections one at a time; the tests must notice each |
-| `tools/canary_bugs.sh` | Adds 6 bugs on purpose; the tests must find each |
+| `tools/canary_bugs.sh` | Adds 7 bugs on purpose; the tests must find each |
 | `python3 tools/syscall_policy_audit.py` | Every system call has a security rule |
 | `python3 tools/test_sysfuzz.py`, `tools/packet_fuzz.py` | Random system calls and network packets |
 
