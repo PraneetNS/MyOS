@@ -24,6 +24,7 @@ CANARIES=(
     "MYOS_CANARY_FAT16_RENAME_NOFLUSH:fat16_rename skips disk flush:1_4"
     "MYOS_CANARY_CAP_ALLOW:agent_check_access returns allow:16"
     "MYOS_CANARY_FUTEX_LOST:futex_wake drops pending wakeups:24"
+    "MYOS_CANARY_KILLSWITCH_TWICE:killswitch request handled twice:19"
     "MYOS_CANARY_XSAVE_SKIP_YMM:XSAVE omits YMM upper halves:xsave"
 )
 

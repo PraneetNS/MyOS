@@ -13,6 +13,7 @@
 #include "signal.h"
 #include "kheap.h"
 #include "tmpfs.h"
+#include "stress.h"
 
 static size_t kstrlen(const char* s) {
     size_t len = 0;
@@ -1262,9 +1263,23 @@ void agent_killswitch_request(void) {
 
 void agent_killswitch_check_deferred(void) {
     if (!s_killswitch_pending) return;
+    STRESS_PREEMPT("killswitch_before_lock", 2);
+#ifdef MYOS_CANARY_KILLSWITCH_TWICE
+    /* Deliberate canary bug: the timer handles the request in between, and it is handled again */
+    uint64_t flags;
+    asm volatile ("pushfq; popq %0" : "=r"(flags));
+    for (uint32_t t = timer_get_ticks(); (flags & 0x200) && timer_get_ticks() - t < 2; ) asm volatile ("pause");
+#endif
     if (!kmutex_trylock(&s_agent_lock)) {
         return;
     }
+#ifndef MYOS_CANARY_KILLSWITCH_TWICE
+    /* The timer may have handled this request since the first look. A second time would undo it. */
+    if (!s_killswitch_pending) {
+        kmutex_unlock(&s_agent_lock);
+        return;
+    }
+#endif
     s_killswitch_pending = 0;
     s_killswitch_active = !s_killswitch_active;
     int state = s_killswitch_active;
