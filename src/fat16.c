@@ -1127,20 +1127,29 @@ static inline void fat_contents_changed(const fat_node_t* fnode) {
 
 static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count);
 
+#define FAT_ZERO_SIZE (CONFIG_DISK_REQUEST_KB * 1024U)
+#define FAT_GROW_STEP (8U << 20)
+
 /* Make the file longer with zeros, so that nobody can read what the disk had there before */
 static __attribute__((noinline)) int fat_extend(vnode_t* node, uint32_t length) {
-    uint8_t z[512];
-    memset(z, 0, sizeof(z));
-    uint32_t pos = node->size;
+    uint8_t small[512];
+    uint8_t* z = small;
+    uint32_t size = sizeof(small), pos = node->size;
+    /* Requests as large as the disk takes them: 2 GB in pieces of 512 bytes take a minute */
+    if (length > pos && length - pos >= FAT_ZERO_SIZE && (z = (uint8_t*) kmalloc(FAT_ZERO_SIZE)) != 0) size = FAT_ZERO_SIZE;
+    else z = small;
+    memset(z, 0, size);
+    int err = 0;
     while (pos < length) {
-        uint32_t chunk = sizeof(z) - pos % sizeof(z);
+        uint32_t chunk = size - pos % size;
         if (chunk > length - pos) chunk = length - pos;
         int w = fat16_write(node, pos, z, chunk);
-        if (w <= 0) return w < 0 ? w : -EIO;
+        if (w <= 0) { err = w < 0 ? w : -EIO; break; }
         pos += (uint32_t) w;
-        if (node->size < pos) return -EIO; /* its directory entry could not be updated */
+        if (node->size < pos) { err = -EIO; break; } /* its directory entry could not be updated */
     }
-    return 0;
+    if (z != small) kfree(z);
+    return err;
 }
 
 static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
@@ -1847,7 +1856,29 @@ static void fat_share_state(vnode_t* node, uint32_t old_size, uint32_t old_clust
         vfs_for_each_vnode(fat_share_cb, node);
 }
 
+/* The zeros for a much longer file, a part at a time: others can use the disk in between, and a
+ * program that was killed stops. The rest is done by the caller. */
+static int fat_grow_in_steps(vnode_t* node, uint32_t length) {
+    int r = 0;
+    if (node->type == VNODE_DIR || !node->fs_data) return 0;
+    for (uint32_t pos = node->size; r == 0 && pos < length && length - pos > FAT_GROW_STEP; ) {
+        pos += FAT_GROW_STEP;
+        process_t* me = scheduler_current();
+        if (me && (me->sig_pending & sigmask(SIGKILL))) return -EINTR;
+        kmutex_lock(&fat_mutex);
+        kmutex_begin_long_op(&fat_mutex);
+        uint32_t old_size = node->size, old_cluster = ((fat_node_t*) node->fs_data)->first_cluster;
+        if (pos > node->size) r = fat_extend(node, pos);
+        fat_share_state(node, old_size, old_cluster);
+        kmutex_end_long_op(&fat_mutex);
+        kmutex_unlock(&fat_mutex);
+    }
+    return r;
+}
+
 static int fat16_locked_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
+    int grown = count ? fat_grow_in_steps(node, offset) : 0;
+    if (grown != 0) return grown;
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
     uint32_t old_size = node->size, old_cluster = ((fat_node_t*) node->fs_data)->first_cluster;
@@ -1901,6 +1932,8 @@ static int fat16_locked_readdir(vnode_t* dir, uint32_t index, struct dirent* ent
 }
 
 static int fat16_locked_truncate(vnode_t* node, uint32_t length) {
+    int grown = fat_grow_in_steps(node, length);
+    if (grown != 0) return grown;
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
     uint32_t old_size = node->size, old_cluster = ((fat_node_t*) node->fs_data)->first_cluster;

@@ -1969,7 +1969,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EFBIG;
                 break;
             }
-            if (length < 0) {
+            if ((int64_t) regs->ecx < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
@@ -2021,7 +2021,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EFBIG;
                 break;
             }
-            if (length < 0) {
+            if ((int64_t) regs->ecx < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
