@@ -141,6 +141,17 @@ class DesktopVM:
                     chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
         return w, h, px
 
+    def dialog(self):
+        """Wait until the window manager shows its approval dialog and takes an answer. Returns where "Allow once" is."""
+        def shown():
+            w, h, px = self.shot("dialog")
+            left, top = (w - 460) // 2, (h - 240) // 2
+            at = ((top + 197) * w + left + 156) * 3 # inside the button, beside its text
+            return px[at:at + 3] == b"\x4f\x6b\xed" and (left + 215, top + 197)
+        place = self.until("approval dialog", shown)
+        time.sleep(0.6 * SLOW) # a new dialog accepts no Allow for 0.4 s
+        return place
+
     @staticmethod
     def settle(seconds):
         """Let the screen catch up where there is no state to wait for"""

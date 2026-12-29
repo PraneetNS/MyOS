@@ -375,7 +375,8 @@ def test_standing(g, model):
     describe("tidy", "goal=do the tidyjob", "on=/home/inbox", "read=/home/inbox", "write=/home/inbox", "tokens=2000")
     describe("broken", "goal=x", "every=10s", "color=red")
     g.until("the file is seen", lambda: state("tidy") == "needs approval")
-    check(state("broken") == "error", "a file with an unknown key was accepted")
+    # Its last line can arrive after the daemon has read the others
+    g.until("a file with an unknown key is refused", lambda: state("broken") == "error")
 
     # Nothing runs before the user has agreed
     check("needs your approval" in g.run("agentd run tidy"), "it ran without approval")

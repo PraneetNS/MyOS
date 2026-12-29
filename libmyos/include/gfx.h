@@ -146,6 +146,12 @@ gfx_surface_t *gfx_load_image(const char *path);
 int gfx_save_bmp(const gfx_surface_t *s, const char *path);
 
 /* Event & Cursor */
+/* Read one event from /dev/input/kbd0. mods.held are the modifiers (KBD_MOD_*) that were down when it
+ * happened. Start with an empty kbd_mods_t. Returns 0 when no event waits. */
+struct input_event;
+typedef struct { uint32_t held; int known; } kbd_mods_t;
+int kbd_read_event(int fd, struct input_event *ev, kbd_mods_t *mods);
+
 int gfx_poll_event(gfx_context_t *ctx, gfx_event_t *event);
 int gfx_wait_event(gfx_context_t *ctx, gfx_event_t *event, int timeout_ms);
 void gfx_draw_cursor(gfx_surface_t *s, int x, int y);

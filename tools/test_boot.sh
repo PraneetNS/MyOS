@@ -1010,8 +1010,10 @@ run_session_33() {
     record_pass "33" "Drivers and file systems" "$(( $(date +%s) - T0 ))"
 }
 
-DEFAULT_JOBS=$(nproc 2>/dev/null || echo 2)
+# Half the processors: several sessions start more than one virtual machine
+DEFAULT_JOBS=$(( $(nproc 2>/dev/null || echo 2) / 2 ))
 if [ "$DEFAULT_JOBS" -gt 4 ]; then DEFAULT_JOBS=4; fi
+if [ "$DEFAULT_JOBS" -lt 1 ]; then DEFAULT_JOBS=1; fi
 MAX_JOBS="${MYOS_JOBS:-$DEFAULT_JOBS}"
 
 if [ -n "${MYOS_SESSIONS:-}" ]; then

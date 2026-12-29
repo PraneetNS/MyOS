@@ -3014,18 +3014,17 @@ int main(int argc, char** argv) {
 
         /* Keyboard input */
         if (kbd_pfd_idx >= 0 && (pfds[kbd_pfd_idx].revents & POLLIN)) {
+            static kbd_mods_t mods;
             struct input_event kev;
-            while (read(ctx->kbd_fd, &kev, sizeof(kev)) == (int)sizeof(kev)) {
+            while (kbd_read_event(ctx->kbd_fd, &kev, &mods)) {
                 uint64_t hw_now = get_now_ms();
                 if (focused_window_id != 0) {
                     struct server_window* fw = find_window_by_id(focused_window_id);
                     if (fw) fw->last_hardware_input_time = hw_now;
                 }
                 if (kev.type == EV_KEY) {
-                    uint32_t mods = 0;
-                    ioctl(ctx->kbd_fd, KBD_IOC_GETMODS, &mods);
                     uint32_t action = kev.value ? WIN_KEY_PRESS : WIN_KEY_RELEASE;
-                    route_keyboard_event(kev.code, action, mods);
+                    route_keyboard_event(kev.code, action, mods.held);
                 }
             }
         }
