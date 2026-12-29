@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define PIPE_CAPACITY 4096
+#define PIPE_CAPACITY CONFIG_PIPE_BUFFER
 
 typedef struct pipe {
     uint8_t* buffer;

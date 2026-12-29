@@ -1,7 +1,8 @@
 OUTPUT_FORMAT("elf64-x86-64")
 ENTRY(_start)
 
-KERNEL_LMA = 0x00100000;
+KERNEL_LMA = DEFINED(TINY_LMA) ? TINY_LMA : 0x00100000;
+kernel_start_phys = KERNEL_LMA;
 KERNEL_VMA = 0xFFFFFFFF80000000;
 
 SECTIONS
@@ -10,7 +11,7 @@ SECTIONS
     . = KERNEL_LMA;
 
     .boot ALIGN(4K) : {
-        *(.multiboot)
+        KEEP(*(.multiboot))
         *(.boot_trampoline)
         *(.boot_data)
         *(.boot_bss)
@@ -47,6 +48,8 @@ SECTIONS
         . = ALIGN(4K);
         kernel_end = .;
     }
+    /* For boot/tiny_boot.s, which has to clear the .bss itself */
+    kernel_end_phys = kernel_end - KERNEL_VMA;
 
     /DISCARD/ : {
         *(.comment)

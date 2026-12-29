@@ -47,10 +47,11 @@ void filesystem_init(void) {
     for (filesystem_t* const* f = __filesystems_start; f < __filesystems_end; f++) filesystem_register(*f);
 }
 
+/* The device is claimed for the caller */
 static int open_source(const char* source, int read_only, block_device_t** dev, int* loop) {
     *loop = 0;
     if (strncmp(source, "/dev/", 5) == 0) {
-        *dev = block_find(source + 5);
+        *dev = block_get(source + 5);
         return *dev ? 0 : -ENODEV;
     }
     vnode_t* file;
@@ -59,6 +60,7 @@ static int open_source(const char* source, int read_only, block_device_t** dev, 
     rc = loop_attach(file, read_only, dev);
     vnode_unref(file); /* the loop device holds its own reference */
     *loop = rc == 0;
+    if (rc == 0) block_claim(*dev);
     return rc;
 }
 
@@ -98,24 +100,21 @@ int filesystem_mount(const char* source, const char* target, const char* type, i
     }
     if (!fs->can_write || (m->dev && m->dev->read_only)) read_only = 1;
     /* Two writers would corrupt each other */
-    if (m->dev && m->dev->users > 0 && !read_only) { rc = -EBUSY; goto drop; }
-    if (m->dev) block_claim(m->dev);
+    if (m->dev && m->dev->users > 1 && !read_only) { rc = -EBUSY; goto drop; }
     rc = fs->mount(m->dev, options ? options : "", read_only, &m->state, &m->root);
     if (rc == 0) {
         rc = vfs_mount_type(source ? source : fs->name, target, fs->name, m->root);
         if (rc != 0) fs->unmount(m->state, m->root);
         else vfs_set_mount_flags(target, read_only);
     }
-    if (rc != 0) {
-        if (m->dev) block_release(m->dev);
-        goto drop;
-    }
+    if (rc != 0) goto drop;
     m->fs = fs;
     strncpy(m->path, target, sizeof(m->path) - 1);
     m->used = 1;
     kprintf("[fs] %s on %s type %s%s\n", source ? source : "none", target, fs->name, read_only ? " (read-only)" : "");
     goto out;
 drop:
+    if (m->dev) block_release(m->dev);
     if (m->loop) block_unregister(m->dev);
 out:
     kmutex_end_long_op(&s_lock);

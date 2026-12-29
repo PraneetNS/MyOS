@@ -104,8 +104,8 @@ void ipv4_rx(netdev_t* dev, pbuf_t* pbuf) {
 
     /* Check destination */
     if (!(dev->flags & NETDEV_FLAG_LOOPBACK)) {
-        if (ip->dst_ip != dev->ip && ip->dst_ip != 0xFFFFFFFFu && ip->dst_ip != 0x0100007Fu) {
-            /* Not for us */
+        if (ip->dst_ip != dev->ip && ip->dst_ip != 0xFFFFFFFFu) {
+            /* Not for us. That includes 127.0.0.1, which never comes from a wire. */
             pbuf_free(pbuf);
             return;
         }
@@ -142,7 +142,10 @@ int ipv4_send(pbuf_t* pbuf, uint32_t dst_ip, uint8_t proto) {
 
     uint32_t next_hop = dst_ip;
     if (!(dev->flags & NETDEV_FLAG_LOOPBACK)) {
-        if ((dst_ip & dev->netmask) != (dev->ip & dev->netmask)) {
+        if (dst_ip == 0xFFFFFFFFu || dst_ip == (dev->ip | ~dev->netmask)) {
+            next_hop = 0xFFFFFFFFu; /* everybody on this network, without a router */
+        } else if ((dst_ip & dev->netmask) != (dev->ip & dev->netmask)) {
+            if (dev->gateway == 0) return -1;
             next_hop = dev->gateway;
         }
     }
@@ -170,6 +173,9 @@ int ipv4_send(pbuf_t* pbuf, uint32_t dst_ip, uint8_t proto) {
     hdr->protocol = proto;
     hdr->checksum = 0;
     hdr->src_ip = dev->ip;
+    /* A DHCP client has no address yet (RFC 2131, 4.1) */
+    if (dst_ip == 0xFFFFFFFFu && proto == IPPROTO_UDP && pbuf->len >= sizeof(struct udp_hdr) &&
+        ((struct udp_hdr*)(pbuf->payload + pbuf->offset))->dst_port == htons(67)) hdr->src_ip = 0;
     hdr->dst_ip = dst_ip;
 
     hdr->checksum = net_checksum(hdr, sizeof(struct ip_hdr));
@@ -199,7 +205,7 @@ int route_get_table_text(char* buf, size_t max_len) {
                 "%-16s %-16s 0x0001   %-16s 0        %-8s\n",
                 "127.0.0.0", "0.0.0.0", "255.0.0.0", d->name);
             if (n > 0) off += (size_t)n;
-        } else {
+        } else if (d->ip) {
             /* Local network route */
             char net_str[20], mask_str[20], gw_str[20];
             uint32_t net = d->ip & d->netmask;

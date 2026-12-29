@@ -33,7 +33,14 @@ typedef struct netdev {
 } netdev_t;
 
 void netdev_init(void);
+/* Adds a device. An empty name becomes the next free ethN. Only the default device has an address. */
 int netdev_register(netdev_t* dev);
+/* Receive path for drivers, may run in interrupts: copies one frame without checksum and counts it */
+void netdev_rx(netdev_t* dev, const void* frame, uint32_t len);
+/* Reports the cable state. When the default device loses its link, another one takes over its address. */
+void netdev_set_link(netdev_t* dev, int up);
+/* Gives the default device a new address; -EINVAL if it makes no sense, -ENODEV without a card */
+int netdev_configure(uint32_t ip, uint32_t netmask, uint32_t gateway, uint32_t dns);
 netdev_t* netdev_get_by_name(const char* name);
 netdev_t* netdev_get_default(void);
 netdev_t* netdev_get_loopback(void);

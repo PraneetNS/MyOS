@@ -67,7 +67,10 @@ mmd -i "$IMAGE" "::/var/index" || true
 mmd -i "$IMAGE" "::/var/log" || true
 mmd -i "$IMAGE" "::/var/lib" || true
 mmd -i "$IMAGE" "::/var/lib/mpkg" || true
+mmd -i "$IMAGE" "::/var/lib/undo" || true
+mmd -i "$IMAGE" "::/var/lib/agentd" || true
 mmd -i "$IMAGE" "::/var/models" || true
+mmd -i "$IMAGE" "::/home/agents" || true
 mmd -i "$IMAGE" "::/etc/models.d" || true
 if [ -d "userland/data/models.d" ]; then
     echo "Copying /etc/models.d/*.conf..."
@@ -106,6 +109,7 @@ respawn /dev/null /bin/uibridge.elf
 respawn /dev/null /bin/memd.elf
 respawn /dev/null /bin/indexd.elf
 respawn /dev/null /bin/netd.elf
+respawn /dev/null /bin/agentd.elf --daemon
 respawn /dev/null /bin/skilld.elf
 respawn /dev/console /bin/sh.elf
 EOF

@@ -49,6 +49,7 @@ echo "[S27] Running FAT32 leaks + 5,000-entry dir + 1.5GB write/read/checksum + 
 python3 tools/vm_expect.py --disk "$BIGDISK" --mem 256 --log "$LOG1" --quiet --timeout 420 <<EOF
 ${BOOT_CMD} 60
 CMD_T 60 fat32test leaks
+CMD_T 60 fat32test edges
 CMD_T 180 fat32test dir5000
 CMD_T 300 fat32test bigfile 1536
 CMD_T 180 fat32test seq1g
@@ -58,6 +59,7 @@ tr -d '\r' < "$LOG1" > "${LOG1}.tmp" && mv "${LOG1}.tmp" "$LOG1"
 
 grep -q "\[fat\] Mounted FAT32" "$LOG1" || { echo "FAIL: S27 kernel did not mount FAT32"; tail -n 60 "$LOG1"; exit 1; }
 grep -q "FAT32_LEAKS_OK" "$LOG1" || { echo "FAIL: S27 fat32test leaks failed"; tail -n 60 "$LOG1"; exit 1; }
+grep -q "FAT32_EDGES_OK" "$LOG1" || { echo "FAIL: S27 fat32test edges failed"; tail -n 60 "$LOG1"; exit 1; }
 grep -q "FAT32_DIR5000_OK count=5000" "$LOG1" || { echo "FAIL: S27 fat32test dir5000 failed"; tail -n 60 "$LOG1"; exit 1; }
 grep -q "FAT32_BIGFILE_OK mb=1536 bytes=1610612736" "$LOG1" || { echo "FAIL: S27 fat32test bigfile 1536 failed"; tail -n 60 "$LOG1"; exit 1; }
 grep -q "FAT32_SEQ1G_OK mb=1024" "$LOG1" || { echo "FAIL: S27 fat32test seq1g failed"; tail -n 60 "$LOG1"; exit 1; }

@@ -133,7 +133,7 @@ static int start_model_watch(void) {
 
 /* The newest audit entries, in words */
 static void load_activity(void) {
-    static char log[65536];
+    static char log[131072]; /* all of it: the newest entries come last */
     int n = si_read("/proc/agents/log", log, sizeof(log));
     s_num_activity = 0;
     char* end = log + (n > 0 ? n : 0);

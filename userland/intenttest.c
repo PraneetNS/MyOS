@@ -501,17 +501,15 @@ static int test_confused_deputy(void) {
     }
 
     /* Check that both layers appear in the audit log */
-    int lfd = open("/proc/agents/log", O_RDONLY);
-    char lbuf[8192];
-    int ln = 0;
-    if (lfd >= 0) {
-        ln = read(lfd, lbuf, sizeof(lbuf) - 1);
-        close(lfd);
-    }
-    if (ln > 0) lbuf[ln] = '\0';
-    else lbuf[0] = '\0';
+    FILE* lf = fopen("/proc/agents/log", "r");
+    char row[512], want[32];
+    bool logged = false;
+    snprintf(want, sizeof(want), "c:%d p:%d fs.read", caller_ag, prov_ag);
+    while (lf && fgets(row, sizeof(row), lf))
+        if (strstr(row, "BUS_CALL") && strstr(row, want)) logged = true;
+    if (lf) fclose(lf);
 
-    if (!strstr(lbuf, "BUS_CALL") && !strstr(lbuf, "type=10")) {
+    if (!logged) {
         printf("FAILED: Bus call not found in audit log\n");
         return 0;
     }

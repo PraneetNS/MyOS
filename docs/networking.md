@@ -75,7 +75,9 @@ The MyOS network stack (`src/net/`) is designed for efficiency and zero-copy pac
 - **UDP**: Lightweight connectionless datagram sockets with port demultiplexing and checksumming.
 
 ### 2.5 DHCP & DNS Stub Resolver
-- **DHCP**: RFC 2131 compliant DHCP client (`/bin/dhcp`) implementing `DHCPDISCOVER`, `DHCPOFFER`, `DHCPREQUEST`, and `DHCPACK` with transaction IDs sourced from the CSPRNG. Automatically configures IPv4 address, netmask, default gateway, and writes nameservers to `/etc/resolv.conf`.
+- **DHCP**: RFC 2131 compliant DHCP client (`/bin/dhcp`) implementing `DHCPDISCOVER`, `DHCPOFFER`, `DHCPREQUEST`, and `DHCPACK` with transaction IDs sourced from the CSPRNG. The granted address, netmask, gateway and DNS server take effect at once and are saved in `/etc/network.conf` and `/etc/resolv.conf`. Without an answer it fails and changes nothing. The lease is not renewed. The desktop runs `netctl up` when it starts, which uses the saved static address or DHCP; in text mode run it yourself. Until then the address is the one QEMU's user network expects, 10.0.2.15.
+- **Static address**: `netctl static <ip> <netmask> <gateway> [<dns>]` sets and saves it; `ifconfig eth0 <ip>` only sets it.
+- **`/proc/sys/net/address`**: the kernel side. Reading gives card, MAC, address, netmask, gateway and DNS server; writing the last four changes them. Agents get `-EPERM`, and the attempt is audited.
 - **DNS Resolver**: In-kernel/libmyos stub resolver using `/dev/urandom` CSPRNG to randomize transaction IDs (16-bit) and ephemeral UDP source ports (49152..65535). Enforces strict response ID validation and bounded TTL caching.
 
 ---

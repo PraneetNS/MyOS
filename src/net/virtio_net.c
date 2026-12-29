@@ -106,21 +106,11 @@ static void virtio_net_irq(struct registers* regs) {
         uint32_t len = s_rx_used->ring[s_rx_last_used % s_rx_qsize].len;
         s_rx_last_used++;
 
-        if (len > sizeof(struct virtio_net_hdr)) {
-            uint32_t pkt_len = len - sizeof(struct virtio_net_hdr);
-            pbuf_t* p = pbuf_alloc();
-            if (p) {
-                uint8_t* pkt_data = s_rx_buf_virt + (id * RX_BUF_SIZE) + sizeof(struct virtio_net_hdr);
-                memcpy(p->payload, pkt_data, pkt_len);
-                p->len = pkt_len;
-                p->offset = 0;
-                s_eth0.rx_packets++;
-                s_eth0.rx_bytes += pkt_len;
-                ethernet_rx(&s_eth0, p);
-            } else {
-                s_eth0.rx_dropped++;
-            }
-        }
+        if (id >= RX_BUFFER_COUNT) continue; /* not a buffer of ours */
+        if (len > RX_BUF_SIZE) len = RX_BUF_SIZE;
+        if (len > sizeof(struct virtio_net_hdr))
+            netdev_rx(&s_eth0, s_rx_buf_virt + (id * RX_BUF_SIZE) + sizeof(struct virtio_net_hdr),
+                      len - sizeof(struct virtio_net_hdr));
 
         s_rx_avail->ring[s_rx_avail->idx % s_rx_qsize] = id;
         s_rx_avail->idx++;
@@ -290,20 +280,13 @@ int virtio_net_init(void) {
     /* Device status: DRIVER_OK */
     outb(s_io_base + 0x12, 1 | 2 | 4);
 
-    /* Initialize netdev eth0 */
-    memset(&s_eth0, 0, sizeof(netdev_t));
-    strcpy(s_eth0.name, "eth0");
-    /* Default QEMU slirp network configuration */
-    s_eth0.ip = 0x0F02000Au;      /* 10.0.2.15 */
-    s_eth0.netmask = 0x00FFFFFFu; /* 255.255.255.0 */
-    s_eth0.gateway = 0x0202000Au; /* 10.0.2.2 */
-    s_eth0.dns = 0x0302000Au;     /* 10.0.2.3 */
+    /* Its MAC address is already set */
     s_eth0.flags = NETDEV_FLAG_UP | NETDEV_FLAG_RUNNING;
     s_eth0.mtu = 1500;
     s_eth0.send = virtio_net_send;
 
     netdev_register(&s_eth0);
-    kprintf("[virtio_net] eth0 registered (10.0.2.15/24, gw 10.0.2.2)\n");
+    kprintf("[virtio_net] %s registered\n", s_eth0.name);
 
     return 0;
 }

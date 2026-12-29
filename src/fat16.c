@@ -7,6 +7,8 @@
 #include "kmutex.h"
 #include "process.h"
 #include "scheduler.h"
+#include "vma.h"
+#include <string.h>
 
 #define FAT_ATTR_READONLY   0x01
 #define FAT_ATTR_HIDDEN     0x02
@@ -149,7 +151,7 @@ typedef struct {
     uint32_t file_size;
     int is_dir;
     int is_root;
-    int unlinked;
+    uint32_t unlinked; /* 0, or a number that all who have the deleted file open share */
 
     /* Directory entry location on disk */
     uint32_t dir_sector;
@@ -162,6 +164,7 @@ typedef struct {
 
 static kmutex_t fat_mutex;
 static void fat_free_chain(uint32_t cluster);
+static const struct fs_ops fat16_ops;
 
 static fat_bpb_t bpb;
 static fat32_ebpb_t bpb32;
@@ -216,12 +219,26 @@ static fat_node_t* alloc_fat_node(void) {
     return n;
 }
 
+/* An unlinked file can be open through several vnodes: the last one frees the clusters */
+struct fat_shared_match {
+    uint32_t cluster;
+    int found;
+};
+
+static void fat_shared_cb(vnode_t* vn, void* arg) {
+    struct fat_shared_match* m = (struct fat_shared_match*) arg;
+    fat_node_t* fn = (fat_node_t*) vn->fs_data;
+    if (vn->ops == &fat16_ops && fn && fn->unlinked && fn->first_cluster == m->cluster) m->found = 1;
+}
+
 static int fat16_cleanup(vnode_t* node) {
     if (node && node->fs_data && node->fs_data != &fat16_root_node) {
         fat_node_t* fnode = (fat_node_t*) node->fs_data;
         if (fnode->unlinked && fnode->first_cluster) {
             kmutex_lock(&fat_mutex);
-            fat_free_chain(fnode->first_cluster);
+            struct fat_shared_match m = { fnode->first_cluster, 0 };
+            vfs_for_each_vnode(fat_shared_cb, &m);
+            if (!m.found) fat_free_chain(fnode->first_cluster);
             fnode->first_cluster = 0;
             kmutex_unlock(&fat_mutex);
         }
@@ -506,7 +523,16 @@ static int lfn_accum_get_name(fat_lfn_accum_t* acc, const fat_dirent_t* short_e,
     return 0;
 }
 
-static int read_dir_entry(fat_node_t* dir, uint32_t entry_idx, fat_dirent_t* out, uint32_t* out_sec, uint32_t* out_off) {
+/* The sector a directory scan is in, so that it is fetched once and not for each of its 16
+ * entries. Only for use under one hold of fat_mutex, by code that does not write to entries it
+ * reads again. */
+typedef struct {
+    uint32_t sector; /* 0: none yet, sector 0 is never part of a directory */
+    uint8_t  buf[512];
+} dir_scan_t;
+
+static int scan_dir_entry(fat_node_t* dir, uint32_t entry_idx, dir_scan_t* scan, fat_dirent_t* out,
+                          uint32_t* out_sec, uint32_t* out_off) {
     uint32_t sector, offset;
 
     if (fat_is_fixed_root(dir)) {
@@ -528,12 +554,21 @@ static int read_dir_entry(fat_node_t* dir, uint32_t entry_idx, fat_dirent_t* out
         offset = byte_off % 512;
     }
 
-    uint8_t buf[512];
-    if (bcache_read(sector, buf) != 0) return 0;
-    *out = *(fat_dirent_t*)&buf[offset];
+    if (scan->sector != sector) {
+        scan->sector = 0;
+        if (bcache_read(sector, scan->buf) != 0) return 0;
+        scan->sector = sector;
+    }
+    *out = *(fat_dirent_t*)&scan->buf[offset];
     if (out_sec) *out_sec = sector;
     if (out_off) *out_off = offset;
     return 1;
+}
+
+static int read_dir_entry(fat_node_t* dir, uint32_t entry_idx, fat_dirent_t* out, uint32_t* out_sec, uint32_t* out_off) {
+    dir_scan_t scan;
+    scan.sector = 0;
+    return scan_dir_entry(dir, entry_idx, &scan, out, out_sec, out_off);
 }
 
 static int write_dir_entry(uint32_t sector, uint32_t offset, const fat_dirent_t* in) {
@@ -547,8 +582,10 @@ static int find_entry_in_dir(fat_node_t* dir, const char* name_83, fat_dirent_t*
     uint32_t idx = 0;
     fat_dirent_t e;
     uint32_t sec, off;
+    dir_scan_t scan;
+    scan.sector = 0;
 
-    while (read_dir_entry(dir, idx++, &e, &sec, &off)) {
+    while (scan_dir_entry(dir, idx++, &scan, &e, &sec, &off)) {
         if ((uint8_t)e.name[0] == 0x00) break; /* End of directory */
         if ((uint8_t)e.name[0] == 0xE5) continue; /* Deleted entry */
         if ((e.attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue; /* Skip LFN */
@@ -696,35 +733,29 @@ static __attribute__((unused)) int fat16_generate_short_alias(fat_node_t* dir, c
         }
     }
 
-    /* Try numeric tails ~1 through ~999 */
-    for (int num = 1; num <= 999; num++) {
-        char tail[8];
-        int tlen = 0;
-        tail[tlen++] = '~';
-        if (num >= 100) {
-            tail[tlen++] = (char)('0' + (num / 100));
-            tail[tlen++] = (char)('0' + ((num / 10) % 10));
-            tail[tlen++] = (char)('0' + (num % 10));
-        } else if (num >= 10) {
-            tail[tlen++] = (char)('0' + (num / 10));
-            tail[tlen++] = (char)('0' + (num % 10));
-        } else {
-            tail[tlen++] = (char)('0' + num);
-        }
-
-        char candidate[11];
-        for (int k = 0; k < 11; k++) candidate[k] = ' ';
-
-        int max_base_chars = 8 - tlen;
-        int take_base = (cb_len < max_base_chars) ? cb_len : max_base_chars;
-        for (int k = 0; k < take_base; k++) candidate[k] = clean_base[k];
-        for (int k = 0; k < tlen; k++) candidate[take_base + k] = tail[k];
-        for (int k = 0; k < ce_len; k++) candidate[8 + k] = clean_ext[k];
-
-        /* Check collision */
-        if (!find_entry_in_dir(dir, candidate, 0, 0, 0)) {
-            for (int k = 0; k < 11; k++) out_83[k] = candidate[k];
-            return 0;
+    /* NAME~1 to NAME~99, then two letters and a hash of the whole name, as other systems do: with
+     * many similar names, counting on would search the directory again and again */
+    uint32_t hash = 2166136261U;
+    for (int i = 0; name[i]; i++) hash = (hash ^ (uint8_t)name[i]) * 16777619U;
+    for (int round = 0; round < 1000; round++) {
+        char base[8];
+        int base_len = 0;
+        for (; base_len < cb_len && base_len < (round ? 2 : 6); base_len++) base[base_len] = clean_base[base_len];
+        uint32_t h = (hash ^ (hash >> 16)) + (uint32_t)round;
+        for (int k = 0; round && k < 4; k++) base[base_len++] = "0123456789ABCDEF"[(h >> (12 - 4 * k)) & 15];
+        for (int num = 1; num <= (round ? 9 : 99); num++) {
+            char candidate[11];
+            for (int k = 0; k < 11; k++) candidate[k] = ' ';
+            int at = num > 9 && base_len > 5 ? 5 : base_len;
+            for (int k = 0; k < at; k++) candidate[k] = base[k];
+            candidate[at++] = '~';
+            if (num > 9) candidate[at++] = (char)('0' + num / 10);
+            candidate[at] = (char)('0' + num % 10);
+            for (int k = 0; k < ce_len; k++) candidate[8 + k] = clean_ext[k];
+            if (!find_entry_in_dir(dir, candidate, 0, 0, 0)) {
+                for (int k = 0; k < 11; k++) out_83[k] = candidate[k];
+                return 0;
+            }
         }
     }
 
@@ -745,7 +776,9 @@ static int find_entry_in_dir_lfn(fat_node_t* dir, const char* name, fat_dirent_t
     char name_83[11];
     if (can_be_83) to_dos_name(name, name_83);
 
-    while (read_dir_entry(dir, idx++, &e, &sec, &off)) {
+    dir_scan_t scan;
+    scan.sector = 0;
+    while (scan_dir_entry(dir, idx++, &scan, &e, &sec, &off)) {
         if ((uint8_t)e.name[0] == 0x00) break;
         if ((uint8_t)e.name[0] == 0xE5) { lfn_accum_reset(acc); continue; }
         if ((e.attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) {
@@ -850,9 +883,11 @@ static int alloc_contiguous_entries_in_dir(fat_node_t* dir, int count, uint32_t*
     uint32_t sec, off;
     int run = 0;
     uint32_t run_start = 0;
+    dir_scan_t scan;
+    scan.sector = 0;
 
     for (;;) {
-        if (!read_dir_entry(dir, idx, &e, &sec, &off)) {
+        if (!scan_dir_entry(dir, idx, &scan, &e, &sec, &off)) {
             if (fat_is_fixed_root(dir)) {
                 return -ENOSPC;
             }
@@ -1008,8 +1043,12 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     uint32_t curr = fat_walk_cluster(fnode, cluster_idx);
     if (curr < 2 || curr >= eoc_min) return 0;
 
+    process_t* me = scheduler_current();
     uint32_t done = 0;
     while (done < count && curr >= 2 && curr < eoc_min) {
+        /* Killed, or out of memory for the buffer: do not finish a long read first */
+        if (done && me && (me->sig_pending & sigmask(SIGKILL))) break;
+
         uint32_t sec_in_clus = cluster_off / 512;
         uint32_t sec_off = cluster_off % 512;
         uint32_t rem = count - done;
@@ -1078,6 +1117,32 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
     return (int) done;
 }
 
+static inline void fat_contents_changed(const fat_node_t* fnode) {
+#if CONFIG_SHARE_FILE_PAGES
+    vma_file_changed(fat16_slot_ino(fnode->dir_sector, fnode->dir_offset, fnode->is_root));
+#else
+    (void)fnode;
+#endif
+}
+
+static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count);
+
+/* Make the file longer with zeros, so that nobody can read what the disk had there before */
+static __attribute__((noinline)) int fat_extend(vnode_t* node, uint32_t length) {
+    uint8_t z[512];
+    memset(z, 0, sizeof(z));
+    uint32_t pos = node->size;
+    while (pos < length) {
+        uint32_t chunk = sizeof(z) - pos % sizeof(z);
+        if (chunk > length - pos) chunk = length - pos;
+        int w = fat16_write(node, pos, z, chunk);
+        if (w <= 0) return w < 0 ? w : -EIO;
+        pos += (uint32_t) w;
+        if (node->size < pos) return -EIO; /* its directory entry could not be updated */
+    }
+    return 0;
+}
+
 static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode) return -EIO;
@@ -1086,10 +1151,15 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
     if ((uint64_t)offset + (uint64_t)count > 0xFFFFFFFFULL) {
         count = 0xFFFFFFFFU - offset;
     }
+    if (offset > node->size) {
+        int err = fat_extend(node, offset);
+        if (err != 0) return err;
+    }
 
     uint32_t spc = bpb.sectors_per_cluster;
     uint32_t bytes_per_cluster = spc * 512;
     uint32_t eoc_min = fat_eoc_min();
+    fat_contents_changed(fnode);
 
     if (fnode->first_cluster == 0) {
         fnode->first_cluster = fat_alloc_cluster();
@@ -1182,7 +1252,11 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
         if (chunk > rem) chunk = rem;
 
         uint8_t sbuf[512];
-        bcache_read(lba, sbuf);
+        if ((uint64_t)offset + done - sec_off >= node->size) {
+            memset(sbuf, 0, sizeof(sbuf)); /* nothing of the file in it yet: what the disk has is old */
+        } else {
+            bcache_read(lba, sbuf);
+        }
         memcpy(sbuf + sec_off, buf + done, chunk);
         if (bcache_write(lba, sbuf) != 0) break;
 
@@ -1387,12 +1461,16 @@ struct fat_unlink_match {
     int found_open;
 };
 
+static uint32_t s_unlink_number;
+
 static void fat_unlink_cb(vnode_t* vn, void* arg) {
     struct fat_unlink_match* m = (struct fat_unlink_match*) arg;
     if (vn->ops == &fat16_ops) {
         fat_node_t* fn = (fat_node_t*) vn->fs_data;
         if (fn && fn->dir_sector == m->sec && fn->dir_offset == m->off) {
-            fn->unlinked = 1;
+            if (!m->found_open && ++s_unlink_number == 0) s_unlink_number = 1;
+            fn->unlinked = s_unlink_number;
+            fn->dir_sector = 0; /* the slot can be reused, so later writes must not update it */
             m->found_open = 1;
         }
     }
@@ -1489,15 +1567,25 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
         return -ENOENT;
     }
 
-    int is_same_file = 0;
-    if (odnode == ndnode && strcasecmp_ascii(old_name, new_name) == 0) {
-        is_same_file = 1;
+    /* A directory must not move into itself: follow the ".." entries from the new place up */
+    if (old_e.attr & FAT_ATTR_DIRECTORY) {
+        uint32_t up = ndnode->is_root ? 0 : ndnode->first_cluster;
+        for (int depth = 0; up >= 2 && up < fat_eoc_min(); depth++) {
+            uint8_t sbuf[512];
+            if (up == dirent_get_cluster(&old_e)) return -EINVAL;
+            if (depth > 1000 || bcache_read(cluster_to_lba(up), sbuf) != 0) return -EIO;
+            up = dirent_get_cluster((fat_dirent_t*)&sbuf[32]);
+        }
     }
 
+    /* A change of case finds the file itself. Compare the slots: two vnodes can stand for one directory. */
+    fat_dirent_t exist_e;
+    uint32_t exist_sec = 0, exist_off = 0, exist_idx, exist_lfn_slots;
+    int exists = find_entry_in_dir_lfn(ndnode, new_name, &exist_e, &exist_sec, &exist_off, &exist_idx, &exist_lfn_slots);
+    int is_same_file = exists && exist_sec == old_sec && exist_off == old_off;
+
     if (!is_same_file) {
-        fat_dirent_t exist_e;
-        uint32_t exist_sec, exist_off, exist_idx, exist_lfn_slots;
-        if (find_entry_in_dir_lfn(ndnode, new_name, &exist_e, &exist_sec, &exist_off, &exist_idx, &exist_lfn_slots)) {
+        if (exists) {
             if (old_e.attr & FAT_ATTR_DIRECTORY) {
                 if (!(exist_e.attr & FAT_ATTR_DIRECTORY)) return -ENOTDIR;
                 /* Check if existing directory is empty (only . and ..) */
@@ -1581,10 +1669,23 @@ static int fat16_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_dir
     return 0;
 }
 
+/*
+ * index is the raw slot number, not a count of files, and the return value says how far to
+ * advance (as in tmpfs). So removing files while reading a directory (rm -r) skips nothing.
+ */
+/* The same rule as vfs_is_symlink: a link is a small file that starts with MYOSLNK */
+static int dirent_is_link(const fat_dirent_t* e) {
+    uint32_t cluster = dirent_get_cluster(e);
+    if ((e->attr & FAT_ATTR_DIRECTORY) || e->file_size < 9 || e->file_size > 1040) return 0;
+    if (cluster < 2 || cluster >= total_data_clusters + 2) return 0;
+    uint8_t buf[512];
+    if (bcache_read(cluster_to_lba(cluster), buf) != 0) return 0;
+    return memcmp(buf, "MYOSLNK\n", 8) == 0 && buf[8] != '\0' && buf[8] != '\n' && buf[8] != '\r';
+}
+
 static int fat16_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
     fat_node_t* dnode = (fat_node_t*) dir->fs_data;
-    uint32_t cur_valid = 0;
-    uint32_t idx = 0;
+    uint32_t idx = index;
     fat_dirent_t e;
     uint32_t sec, off;
     fat_lfn_accum_t* acc = (fat_lfn_accum_t*) kmalloc(sizeof(fat_lfn_accum_t));
@@ -1600,25 +1701,22 @@ static int fat16_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
         }
         if (e.attr & FAT_ATTR_VOLUME_ID) { lfn_accum_reset(acc); continue; }
 
-        if (cur_valid == index) {
-            char name_buf[NAME_MAX + 1];
-            if (!lfn_accum_get_name(acc, &e, name_buf, sizeof(name_buf))) {
-                from_dos_name(e.name, name_buf);
-            }
-            int l = 0;
-            while (name_buf[l] && l < (int)sizeof(entry->d_name) - 1) {
-                entry->d_name[l] = name_buf[l];
-                l++;
-            }
-            entry->d_name[l] = '\0';
-            entry->d_type = (e.attr & FAT_ATTR_DIRECTORY) ? 2 : 1;
-            entry->d_size = e.file_size;
-            entry->d_ino = fat16_slot_ino(sec, off, 0);
-            kfree(acc);
-            return 1;
+        char name_buf[NAME_MAX + 1];
+        if (!lfn_accum_get_name(acc, &e, name_buf, sizeof(name_buf))) {
+            from_dos_name(e.name, name_buf);
         }
-        cur_valid++;
-        lfn_accum_reset(acc);
+        int l = 0;
+        while (name_buf[l] && l < (int)sizeof(entry->d_name) - 1) {
+            entry->d_name[l] = name_buf[l];
+            l++;
+        }
+        entry->d_name[l] = '\0';
+        entry->d_type = (e.attr & FAT_ATTR_DIRECTORY) ? 2 : 1;
+        entry->d_size = e.file_size;
+        entry->d_link = dirent_is_link(&e) ? 1 : 2;
+        entry->d_ino = fat16_slot_ino(sec, off, 0);
+        kfree(acc);
+        return (int)(idx - index);
     }
     kfree(acc);
     return 0;
@@ -1629,6 +1727,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
     fat_node_t* fnode = (fat_node_t*) node->fs_data;
     if (!fnode || fnode->is_dir) return -EISDIR;
     if (length == node->size) return 0;
+    fat_contents_changed(fnode);
     if (length == 0) {
         if (fnode->first_cluster) {
             fat_free_chain(fnode->first_cluster);
@@ -1651,19 +1750,7 @@ static int fat16_truncate(vnode_t* node, uint32_t length) {
         }
         return 0;
     }
-    if (length > node->size) {
-        uint8_t z[512];
-        memset(z, 0, sizeof(z));
-        uint32_t pos = node->size;
-        while (pos < length) {
-            uint32_t chunk = length - pos;
-            if (chunk > sizeof(z)) chunk = sizeof(z);
-            int w = fat16_write(node, pos, z, chunk);
-            if (w <= 0) return w < 0 ? w : -EIO;
-            pos += (uint32_t) w;
-        }
-        return 0;
-    }
+    if (length > node->size) return fat_extend(node, length);
     /* Shrink to 0 < length < node->size */
     uint32_t bpc = bpb.sectors_per_cluster * 512U;
     uint32_t keep = (uint32_t)(((uint64_t)length + (uint64_t)bpc - 1ULL) / (uint64_t)bpc);
@@ -1740,10 +1827,32 @@ static int fat16_locked_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint3
     return r;
 }
 
+/* Each open has its own vnode. Tell those of the same file about a new size or first cluster. */
+static void fat_share_cb(vnode_t* vn, void* arg) {
+    const vnode_t* from = (const vnode_t*) arg;
+    const fat_node_t* src = (const fat_node_t*) from->fs_data;
+    if (vn == from || vn->ops != &fat16_ops) return;
+    fat_node_t* fn = (fat_node_t*) vn->fs_data;
+    if (!fn || fn->is_dir || fn->unlinked != src->unlinked) return;
+    if (!fn->unlinked && (fn->dir_sector != src->dir_sector || fn->dir_offset != src->dir_offset)) return;
+    vn->size = from->size;
+    fn->file_size = src->file_size;
+    fn->first_cluster = src->first_cluster;
+    fat_node_invalidate_cursor(fn); /* the clusters it points to can be gone */
+}
+
+static void fat_share_state(vnode_t* node, uint32_t old_size, uint32_t old_cluster) {
+    const fat_node_t* fn = (const fat_node_t*) node->fs_data;
+    if (fn && (fn->dir_sector || fn->unlinked) && (node->size != old_size || fn->first_cluster != old_cluster))
+        vfs_for_each_vnode(fat_share_cb, node);
+}
+
 static int fat16_locked_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
+    uint32_t old_size = node->size, old_cluster = ((fat_node_t*) node->fs_data)->first_cluster;
     int r = fat16_write(node, offset, buf, count);
+    fat_share_state(node, old_size, old_cluster);
     kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;
@@ -1794,7 +1903,9 @@ static int fat16_locked_readdir(vnode_t* dir, uint32_t index, struct dirent* ent
 static int fat16_locked_truncate(vnode_t* node, uint32_t length) {
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
+    uint32_t old_size = node->size, old_cluster = ((fat_node_t*) node->fs_data)->first_cluster;
     int r = fat16_truncate(node, length);
+    fat_share_state(node, old_size, old_cluster);
     kmutex_end_long_op(&fat_mutex);
     kmutex_unlock(&fat_mutex);
     return r;

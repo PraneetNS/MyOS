@@ -8,6 +8,9 @@ int main(int argc, char** argv) {
     }
 
     int ret = rename(argv[1], argv[2]);
+    if (ret != 0 && errno == EXDEV) { /* to another file system: this one can copy */
+        execv("/usr/bin/mv", argv);
+    }
     if (ret != 0) {
         const char* err = "mv: cannot rename file\n";
         write(1, err, strlen(err));

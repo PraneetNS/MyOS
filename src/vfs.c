@@ -10,9 +10,9 @@
 #include "epoll.h"
 #include "agent.h"
 
-#define MAX_MOUNTS 16
-#define VNODE_POOL_SIZE 512
-#define OPEN_FILE_POOL_SIZE 512
+#define MAX_MOUNTS CONFIG_MOUNTS
+#define VNODE_POOL_SIZE CONFIG_VNODES
+#define OPEN_FILE_POOL_SIZE CONFIG_OPEN_FILES
 
 static int active_open_files = 0;
 
@@ -573,7 +573,7 @@ restart_walk:
             if (curr != mount_table[best_mount].root) {
                 vnode_unref(curr);
             }
-            return -ENOENT;
+            return ret == -EIO ? -EIO : -ENOENT; /* a failed disk is not a missing file */
         }
 
         if (!next->parent) {

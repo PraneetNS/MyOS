@@ -194,7 +194,7 @@ int validate_user_string_max(const char* s, int max_len) {
 }
 
 int validate_user_string(const char* s) {
-    return validate_user_string_max(s, 1024);
+    return validate_user_string_max(s, PATH_MAX);
 }
 
 
@@ -384,7 +384,6 @@ static int is_restricted_ld_env(const char* s) {
 }
 
 static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
-    (void) mode;
     int err = validate_user_string(path);
     if (err != 0) return err;
 
@@ -451,12 +450,16 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         }
         if (flags & O_TRUNC) {
             if (vn->ops && vn->ops->truncate) {
-                vn->ops->truncate(vn, 0);
+                int terr = vn->ops->truncate(vn, 0);
+                if (terr < 0) { /* read-only or full: the file keeps its contents */
+                    vnode_unref(vn);
+                    return terr;
+                }
                 vn->size = 0;
             }
         }
     } else {
-        if (ret == -ELOOP || ret == -ENOTDIR || ret == -ENAMETOOLONG) {
+        if (ret == -ELOOP || ret == -ENOTDIR || ret == -ENAMETOOLONG || ret == -EIO) {
             return ret;
         }
         if (!(flags & O_CREAT)) {
@@ -491,6 +494,8 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
         if (ret != 0 || !vn) {
             return ret;
         }
+        /* open() of libmyos passes mode 0 whatever the program said, so 0 means the default */
+        if ((mode & 07777) != 0 && vn->ops && vn->ops->chmod) vn->ops->chmod(vn, (uint32_t) mode & 07777U & ~me->umask_val);
     }
 
     if (devfs_is_ptmx_vnode(vn)) {
@@ -1052,9 +1057,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
-            #define EXEC_MAX_ARGS   1024
-            #define EXEC_MAX_ENVS   128
-            #define EXEC_POOL_SIZE  98304
+            #define EXEC_MAX_ARGS   CONFIG_EXEC_ARGS
+            #define EXEC_MAX_ENVS   CONFIG_EXEC_ENVS
+            #define EXEC_POOL_SIZE  CONFIG_EXEC_POOL
             typedef struct {
                 char kname[PATH_MAX];
                 char bin_path[PATH_MAX];
@@ -1233,8 +1238,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
-            /* Read only ELF headers/phdrs/PT_INTERP (16KB window; segments are demand-paged!) */
-            uint32_t hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+            /* Read only ELF headers/phdrs/PT_INTERP (segments are demand-paged!) */
+            uint32_t hdr_read_sz = (vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : vn->size;
             uint32_t alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
             uint8_t* buf = (uint8_t*) kmalloc(alloc_size);
             if (!buf) {
@@ -1310,7 +1315,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     argc++;
                     ep->kargv[argc] = 0;
                 }
-                hdr_read_sz = (vn->size > 16384U) ? 16384U : vn->size;
+                hdr_read_sz = (vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : vn->size;
                 alloc_size = ((hdr_read_sz + 511U) / 512U) * 512U;
                 buf = (uint8_t*) kmalloc(alloc_size);
                 if (!buf) {
@@ -1395,7 +1400,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOEXEC;
                     break;
                 }
-                uint32_t ihdr_sz = (interp_vn->size > 16384U) ? 16384U : interp_vn->size;
+                uint32_t ihdr_sz = (interp_vn->size > CONFIG_EXEC_HEADER) ? CONFIG_EXEC_HEADER : interp_vn->size;
                 uint32_t ialloc = ((ihdr_sz + 511U) / 512U) * 512U;
                 interp_buf = (uint8_t*) kmalloc(ialloc);
                 if (!interp_buf) {
@@ -1457,10 +1462,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             me->aslr_brk_offset   = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_pie_offset   = ((uint64_t)(random_u32() & 0x3FFFFULL)) << 12;
             uint64_t t_aslr = rdtsc_cycles() - t1;
-            me->fs_base = 0;
-            me->gs_base = 0;
-            me->clear_child_tid = 0;
-
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
             uint64_t t2 = rdtsc_cycles();
@@ -1477,7 +1478,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 kfree(buf);
                 vmm_destroy_address_space(&new_as);
                 kfree(ep);
-                regs->eax = (uint32_t) -ENOEXEC;
+                regs->eax = (uint32_t) (pmm_can_allocate(4) ? -ENOEXEC : -ENOMEM);
                 break;
             }
             uint64_t t_elf = rdtsc_cycles() - t2;
@@ -1488,6 +1489,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (interp_vn) vnode_unref(interp_vn);
             vnode_unref(vn);
             kfree(buf);
+
+            /* The new image is complete: from here on nothing can fail */
+            me->fs_base = 0;
+            me->gs_base = 0;
+            me->clear_child_tid = 0;
 
             me->exec_lookup_cycles = t_lookup_cycles;
             me->exec_read_cycles   = t_read_cycles;
@@ -1541,12 +1547,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 me->tid = me->pid;
             }
 
-            if (me->vma_list) {
-                vma_free_list(me->vma_list);
-            }
-            me->vma_list = new_vmas;
-
+            /* Change both together: other processes may look for pages to share */
+            uint64_t swap_flags = irq_save();
+            vma_t* old_vmas = me->vma_list;
             address_space_t old_as = me->as;
+            me->vma_list = new_vmas;
             me->as = new_as;
             me->entry_point = entry;
             me->user_stack_top = stack_top;
@@ -1557,7 +1562,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 me->group->vma_list = new_vmas;
                 me->group->heap_end = me->heap_end;
                 me->group->heap_mapped_up_to = me->heap_mapped_up_to;
+                me->group->was_threaded = 0;
             }
+            irq_restore(swap_flags);
+            vma_free_list(old_vmas);
 
             const char* ex_src = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
             int exi = 0;
@@ -1829,6 +1837,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* buf = (void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
+            if (pos > 0xFFFFFFFFLL) { regs->eax = 0; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1849,6 +1858,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             const void* buf = (const void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
+            if (pos > 0xFFFFFFFFLL) { regs->eax = (uint32_t) -EFBIG; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1955,6 +1965,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             const char* path = (const char*) regs->ebx;
             int32_t length = (int32_t) regs->ecx;
 
+            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
+                regs->eax = (uint32_t) -EFBIG;
+                break;
+            }
             if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
@@ -2003,6 +2017,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int fd = (int) regs->ebx;
             int32_t length = (int32_t) regs->ecx;
 
+            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
+                regs->eax = (uint32_t) -EFBIG;
+                break;
+            }
             if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
@@ -2096,10 +2114,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 uint8_t dtype = (k_ent.d_type == 2) ? 4 : 8; /* DT_DIR = 4, DT_REG = 8 */
-                if (dtype == 8 && me->fds[fd]->vnode && me->fds[fd]->vnode->ops && me->fds[fd]->vnode->ops->lookup) {
+                if (k_ent.d_link == 1) dtype = 10; /* DT_LNK = 10 */
+                if (dtype == 8 && k_ent.d_link == 0 && me->fds[fd]->vnode && me->fds[fd]->vnode->ops && me->fds[fd]->vnode->ops->lookup) {
                     vnode_t* ch_vn = 0;
                     if (me->fds[fd]->vnode->ops->lookup(me->fds[fd]->vnode, k_ent.d_name, &ch_vn) == 0 && ch_vn) {
-                        if (vfs_is_symlink(ch_vn, 0, 0) > 0) dtype = 10; /* DT_LNK = 10 */
+                        if (vfs_is_symlink(ch_vn, 0, 0) > 0) dtype = 10;
                         vnode_unref(ch_vn);
                     }
                 }
@@ -2134,7 +2153,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int dirfd = (regs->eax == __NR_mkdirat) ? (int) regs->ebx : AT_FDCWD;
             const char* path = (const char*) ((regs->eax == __NR_mkdirat) ? regs->ecx : regs->ebx);
             int mode = (int) ((regs->eax == __NR_mkdirat) ? regs->edx : regs->ecx);
-            (void) mode;
 
             int err = validate_user_string(path);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -2181,6 +2199,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             vnode_t* out = 0;
             ret = parent->ops->mkdir(parent, child, &out);
             vnode_unref(parent);
+            if (ret == 0 && out && out->ops && out->ops->chmod) out->ops->chmod(out, (uint32_t) mode & 07777U & ~me->umask_val);
             if (out) vnode_unref(out);
             regs->eax = (uint32_t) ret;
             break;
@@ -2312,7 +2331,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -ENOSYS;
                 break;
             }
-            ret = old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
+            /* A driver can only make sense of its own directories */
+            ret = old_parent->ops != new_parent->ops ? -EXDEV
+                : old_parent->ops->rename(old_parent, old_child, new_parent, new_child);
             vnode_unref(old_parent);
             vnode_unref(new_parent);
             regs->eax = (uint32_t) ret;
@@ -2440,10 +2461,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 uint32_t mode = (uint32_t) (regs->eax == SYS_FCHMODAT ? regs->edx : regs->ecx);
                 if (tmpfs_is_tmpfs_vnode(vn)) {
                     tmpfs_chmod_vnode(vn, mode);
+                } else if (vn->ops && vn->ops->chmod) {
+                    ret = vn->ops->chmod(vn, mode);
                 }
             }
             vnode_unref(vn);
-            regs->eax = 0;
+            regs->eax = (uint32_t) ret;
             break;
         }
 
@@ -2464,6 +2487,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && tmpfs_is_tmpfs_vnode(of->vnode)) {
                 tmpfs_chmod_vnode(of->vnode, (uint32_t) regs->ecx);
+            } else if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && of->vnode->ops && of->vnode->ops->chmod) {
+                regs->eax = (uint32_t) of->vnode->ops->chmod(of->vnode, (uint32_t) regs->ecx);
+                break;
             }
             regs->eax = 0;
             break;
@@ -2519,13 +2545,13 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             if (resolved_canon[0]) {
                 int ci = 0;
-                while (resolved_canon[ci] && ci < 1023) {
+                while (resolved_canon[ci] && ci < PATH_MAX - 1) {
                     me->cwd[ci] = resolved_canon[ci];
                     ci++;
                 }
                 me->cwd[ci] = '\0';
             } else {
-                vfs_path_canonical(path, me->cwd, me->cwd, 1024);
+                vfs_path_canonical(path, me->cwd, me->cwd, CONFIG_CWD_MAX);
             }
             regs->eax = 0;
             break;
@@ -2545,7 +2571,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (of->path[0]) {
                 int ci = 0;
-                while (of->path[ci] && ci < 1023) {
+                while (of->path[ci] && ci < PATH_MAX - 1) {
                     me->cwd[ci] = of->path[ci];
                     ci++;
                 }
@@ -3144,8 +3170,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 uint64_t totalhigh;
                 uint64_t freehigh;
                 uint32_t mem_unit;
-                char     _f[8];
             };
+            _Static_assert(sizeof(struct linux_sysinfo) == 112, "as in Linux: a larger copy overwrites the caller's stack");
             int err = validate_user_buffer(uinfo, sizeof(struct linux_sysinfo), 1);
             if (err != 0) { regs->eax = (uint64_t) err; break; }
             struct linux_sysinfo ksi;
@@ -4462,7 +4488,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int flags = type & ~0xF;
             type = type & 0xF;
 
-            if (domain != AF_UNIX && domain != AF_INET) {
+            if (domain != AF_UNIX && (domain != AF_INET || !CONFIG_NET)) {
                 regs->eax = (uint32_t) -EAFNOSUPPORT;
                 break;
             }
@@ -4470,7 +4496,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EPROTONOSUPPORT;
                 break;
             }
-            if (domain == AF_INET && type != SOCK_STREAM && type != SOCK_DGRAM) {
+            if (domain == AF_INET && type != SOCK_STREAM && type != SOCK_DGRAM &&
+                !(type == SOCK_RAW && protocol == 1 /* IPPROTO_ICMP */)) {
                 regs->eax = (uint32_t) -EPROTONOSUPPORT;
                 break;
             }
@@ -5116,28 +5143,50 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (me->agent_id > 0) {
                 int aerr = agent_check_access(me, CAP_FS_READ, old_full, "link_old");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
+                /* Writing through the new name changes the old file, so that needs the right to write it */
+                aerr = agent_check_access(me, CAP_FS_WRITE, old_full, "link_old");
+                if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
                 aerr = agent_check_access(me, CAP_FS_WRITE, new_full, "link_new");
                 if (aerr < 0) { regs->eax = (uint32_t) aerr; break; }
             }
 
-            /* Support hard links on tmpfs; FAT16 does not support hard links (-EPERM) */
+            /* tmpfs and file systems with a link op; FAT16 does not support hard links (-EPERM) */
             vnode_t* old_vn = 0;
+            char old_canon[PATH_MAX], new_pcanon[PATH_MAX];
+            old_canon[0] = '\0'; new_pcanon[0] = '\0';
             int follow_old = (regs->eax == 265 && (regs->edi & AT_SYMLINK_FOLLOW)) ? 1 : 0;
-            int lret = vfs_resolve_path_ex(oldpath, old_base, &old_vn, follow_old, 0, 0);
+            int lret = vfs_resolve_path_ex(oldpath, old_base, &old_vn, follow_old, old_canon, sizeof(old_canon));
             if (lret != 0 || !old_vn) {
                 regs->eax = (uint64_t) (lret ? lret : -ENOENT);
                 break;
             }
             vnode_t* new_dir = 0;
             char new_name[NAME_MAX + 1];
-            lret = vfs_resolve_parent_ex(newpath, new_base, &new_dir, new_name, sizeof(new_name), 0, 0);
+            lret = vfs_resolve_parent_ex(newpath, new_base, &new_dir, new_name, sizeof(new_name), new_pcanon, sizeof(new_pcanon));
             if (lret != 0 || !new_dir) {
                 vnode_unref(old_vn);
                 regs->eax = (uint64_t) (lret ? lret : -ENOENT);
                 break;
             }
+            if (me->agent_id > 0) { /* again for where symbolic links led */
+                char tc[PATH_MAX];
+                vfs_path_canonical(new_name, new_pcanon[0] ? new_pcanon : new_base, tc, sizeof(tc));
+                int aerr = agent_check_access(me, CAP_FS_READ, old_canon[0] ? old_canon : old_full, "link_old");
+                if (aerr >= 0) aerr = agent_check_access(me, CAP_FS_WRITE, old_canon[0] ? old_canon : old_full, "link_old");
+                if (aerr >= 0) aerr = agent_check_access(me, CAP_FS_WRITE, tc, "link_new");
+                if (aerr < 0) {
+                    vnode_unref(old_vn);
+                    vnode_unref(new_dir);
+                    regs->eax = (uint32_t) aerr;
+                    break;
+                }
+            }
             if (tmpfs_is_tmpfs_vnode(old_vn) && tmpfs_is_tmpfs_vnode(new_dir)) {
                 lret = tmpfs_link_vnode(old_vn, new_dir, new_name);
+            } else if (old_vn->ops != new_dir->ops) {
+                lret = -EXDEV;
+            } else if (new_dir->ops && new_dir->ops->link) {
+                lret = new_dir->ops->link(new_dir, new_name, old_vn);
             } else {
                 lret = -EPERM;
             }

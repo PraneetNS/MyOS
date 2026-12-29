@@ -45,21 +45,48 @@ void gfx_draw_cursor(gfx_surface_t *s, int x, int y) {
     }
 }
 
+static uint32_t mods_after(uint32_t mods, const struct input_event *ev) {
+    uint32_t bit = 0;
+    switch (ev->code) {
+        case KEY_LEFTSHIFT:  bit = KBD_MOD_LSHIFT; break;
+        case KEY_RIGHTSHIFT: bit = KBD_MOD_RSHIFT; break;
+        case KEY_LEFTCTRL:   bit = KBD_MOD_LCTRL; break;
+        case KEY_RIGHTCTRL:  bit = KBD_MOD_RCTRL; break;
+        case KEY_LEFTALT:    bit = KBD_MOD_LALT; break;
+        case KEY_RIGHTALT:   bit = KBD_MOD_RALT; break;
+        case KEY_CAPSLOCK:   return ev->value == 1 ? mods ^ KBD_MOD_CAPS : mods;
+    }
+    return ev->value ? mods | bit : mods & ~bit;
+}
+
+/* The kernel knows which modifiers are held now. For an event that waited in the queue that can be
+ * too late, so they are followed event by event, and taken from the kernel only when none waits. */
+int kbd_read_event(int fd, struct input_event *ev, kbd_mods_t *mods) {
+    uint32_t now = 0;
+    int have = ioctl(fd, KBD_IOC_GETMODS, &now) == 0; /* before the read, so that no event is in between */
+    if (have && !mods->known) mods->held = now;
+    mods->known = 1;
+    if (read(fd, ev, sizeof(*ev)) != (int) sizeof(*ev)) {
+        if (have) mods->held = now;
+        return 0;
+    }
+    if (ev->type == EV_KEY) mods->held = mods_after(mods->held, ev);
+    return 1;
+}
+
 int gfx_poll_event(gfx_context_t *ctx, gfx_event_t *event) {
     if (!ctx || !event) return 0;
     event->type = GFX_EVENT_NONE;
 
     /* 1. Poll Keyboard */
     if (ctx->kbd_fd >= 0) {
+        static kbd_mods_t mods;
         struct input_event kev;
-        int n = read(ctx->kbd_fd, &kev, sizeof(kev));
-        if (n == (int) sizeof(kev)) {
+        if (kbd_read_event(ctx->kbd_fd, &kev, &mods)) {
             if (kev.type == EV_KEY) {
                 event->type = (kev.value != 0) ? GFX_EVENT_KEY_DOWN : GFX_EVENT_KEY_UP;
                 event->key.keycode = kev.code;
-                uint32_t mods = 0;
-                ioctl(ctx->kbd_fd, KBD_IOC_GETMODS, &mods);
-                event->key.modifiers = (int) mods;
+                event->key.modifiers = (int) mods.held;
                 return 1;
             }
         }

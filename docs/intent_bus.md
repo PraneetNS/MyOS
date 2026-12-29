@@ -159,7 +159,7 @@ intent.serve()
 ```
 
 ### 5.4 Built-in Skills: `skilld`
-`skilld` starts at boot and provides `fs.list`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.delete` (sensitive), `sys.meminfo`, `sys.processes`, `sys.time`, `app.list` and `app.open`. It runs unconfined, so it does no work under its own identity. Each call runs in a forked child that first attaches to the calling agent, and the kernel then applies that agent's capabilities, syscall profile and audit trail. The two `app.` skills are the exception: they only list apps and open their windows, with the app's own rights.
+`skilld` starts at boot and provides `fs.list`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.move`, `fs.delete` (sensitive), `fs.history`, `sys.meminfo`, `sys.processes`, `sys.time`, `app.list` and `app.open`. It runs unconfined, so it does no work under its own identity. Each call runs in a forked child that first attaches to the calling agent, and the kernel then applies that agent's capabilities, syscall profile and audit trail. The two `app.` skills are the exception: they only list apps and open their windows, with the app's own rights.
 
 ### 5.5 Management CLI: `intentctl`
 ```bash

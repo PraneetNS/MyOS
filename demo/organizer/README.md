@@ -1,32 +1,27 @@
-# Demo 1: File Organizer Agent
+# Demo: deleting a file needs your approval
 
-## Overview
-The **Organizer** demo showcases autonomous agent desktop interaction and human-in-the-loop approval gating:
-1. Agent launches with principal `organizer`.
-2. Inspects desktop state using the Accessibility Tree (`ui.tree`) on the Files application (`/bin/files.elf`).
-3. Enumerates files and generates a semantic summary of the directory contents.
-4. Attempts a destructive action: calling `fs.delete` to remove an untracked temporary file.
-5. The kernel and window manager intercept the action, raising the secure Human Approval Dialog.
-6. The user explicitly clicks **Deny** (or approves).
-7. The operation is aborted, and an immutable cryptographic audit record is committed to `/proc/agents/log`.
+An agent may change files in `/home`, but `fs.delete` still waits for a person. The agent cannot approve its own request.
 
-## How to Run
+`make demo-organizer` only starts MyOS and saves its log and screenshots to `demo_recordings/organizer/`. To see the approval, start MyOS with `make run` and type the commands below. No model is needed. The numbers assume a fresh start; use the ones that MyOS prints.
 
-### Via Make & Headless Automated Recorder:
-```bash
-make demo-organizer
-# or
-./tools/record_demo.sh organizer
+```
+echo old > /home/old.txt
+agentctl create organizer --fs-read /home --fs-write /home --exec /bin --connect /run/intent.sock --bus-call fs.
+agentctl run 1 intentctl call fs.list '{"path":"/home"}'
+
+agentctl run 1 intentctl call fs.delete '{"path":"/home/old.txt"}' &
+intentctl approvals
+agentctl run 1 intentctl approve 1
+intentctl deny 1
+cat /home/old.txt
 ```
 
-### Manually inside MyOS:
-1. Boot the OS: `qemu-system-i386 -m 128 -drive file=disk.img,format=raw`
-2. Open **Agent Panel** from desktop or run:
-   ```bash
-   agentctl create --name organizer --principal organizer --caps "CAP_WINDOW_ACT:files,CAP_BUS_CALL:fs.,CAP_BUS_CALL:model." /bin/files.elf
-   ```
-3. Observe the approval prompt and check audit log:
-   ```bash
-   cat /proc/agents/log
-   ```
+What you see:
 
+- `approvals` lists the waiting `fs.delete` call.
+- The agent's own attempt fails: `Agents cannot resolve approvals`.
+- After `deny`, the call ends with `Call denied by approval authority`, and the file is still there.
+
+A request that nobody answers within 30 seconds is denied. On the desktop, the same question appears as a dialog of the window manager.
+
+Tested by sessions 17, 19 and 31 of `tools/test_boot.sh`.

@@ -35,7 +35,7 @@ struct idt_ptr64 {
 } __attribute__((packed));
 
 #define IDT_ENTRIES 256
-#define MAX_IRQ_HANDLERS 4
+#define MAX_IRQ_HANDLERS 12 /* PCI devices share a few lines */
 static struct idt_entry64 idt[IDT_ENTRIES];
 static struct idt_ptr64   idt_pointer;
 
@@ -97,6 +97,9 @@ void register_interrupt_handler(uint8_t n, isr_handler_t handler) {
             interrupt_handler_counts[n] = cnt + 1;
             return;
         }
+        /* Taking over the line would silence every other device on it */
+        kprintf("[idt] IRQ %u has no room for another handler\n", n - 32);
+        return;
     }
     interrupt_handlers[n][0] = handler;
     interrupt_handler_counts[n] = 1;

@@ -265,6 +265,12 @@ pid_t getpid(void) { return _getpid(); }
 int link(const char *oldname, const char *newname) { return _link(oldname, newname); }
 int unlink(const char *file) { return _unlink(file); }
 int rename(const char *oldpath, const char *newpath) { return _rename(oldpath, newpath); }
+int fsync(int fd) {
+    int ret = __syscall1(SYS_FSYNC, fd);
+    if (ret >= 0) return 0;
+    errno = -ret;
+    return -1;
+}
 pid_t fork(void) { return _fork(); }
 int execve(const char *name, char *const argv[], char *const envp[]) { return _execve(name, argv, envp); }
 pid_t wait(int *status) { return _wait(status); }

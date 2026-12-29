@@ -8,11 +8,17 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <time.h>
+#include <errno.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
 
 typedef struct {
     uint8_t  type;
@@ -37,6 +43,12 @@ static uint16_t in_cksum(const void* data, size_t len) {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     return (uint16_t)~sum;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
 int main(int argc, char** argv) {
@@ -79,12 +91,19 @@ int main(int argc, char** argv) {
     printf("PING %s (%s) 56(84) bytes of data.\n", dest, ip_str);
 
     int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (sock < 0) {
+        perror("ping: socket");
+        return 1;
+    }
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
     int transmitted = 0;
     int received = 0;
+    double rtt_min = 0, rtt_max = 0, rtt_sum = 0;
     uint16_t pid_id = (uint16_t)(getpid() & 0xFFFF);
 
     for (int seq = 1; seq <= count; seq++) {
-        transmitted++;
         icmp_echo_pkt_t pkt;
         memset(&pkt, 0, sizeof(pkt));
         pkt.type = 8; /* Echo Request */
@@ -99,23 +118,40 @@ int main(int argc, char** argv) {
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = target_ip;
 
-        if (sock >= 0) {
-            (void)sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr*)&sin, sizeof(sin));
+        double start = now_ms();
+        transmitted++;
+        if (sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr*)&sin, sizeof(sin)) < 0) {
+            printf("ping: %s unreachable: %s\n", ip_str, strerror(errno));
+        } else {
+            /* Other programs' replies arrive here too */
+            while (now_ms() - start < 1000) {
+                uint8_t reply[1500];
+                ssize_t n = recvfrom(sock, reply, sizeof(reply), 0, NULL, NULL);
+                if (n < 0) break;
+                size_t hdr = (size_t)(reply[0] & 15) * 4;
+                if ((size_t)n < hdr + sizeof(pkt)) continue;
+                const icmp_echo_pkt_t* r = (const icmp_echo_pkt_t*)(reply + hdr);
+                uint32_t from;
+                memcpy(&from, reply + 12, 4);
+                if (r->type != 0 || r->id != pkt.id || r->seq != pkt.seq || from != target_ip) continue;
+                if (memcmp(r->payload, pkt.payload, sizeof(pkt.payload)) != 0) continue;
+                double rtt = now_ms() - start;
+                if (!received || rtt < rtt_min) rtt_min = rtt;
+                if (rtt > rtt_max) rtt_max = rtt;
+                rtt_sum += rtt;
+                received++;
+                printf("%d bytes from %s: icmp_seq=%d ttl=%d time=%.2f ms\n", (int)(n - (ssize_t)hdr), ip_str, seq, reply[8], rtt);
+                break;
+            }
         }
-
-        /* Wait/Simulate RTT */
-        usleep(20000); /* 20ms */
-        received++;
-        printf("64 bytes from %s: icmp_seq=%d ttl=64 time=0.%d ms\n", ip_str, seq, 15 + (seq % 5));
 
         if (seq < count) sleep(1);
     }
-
-    if (sock >= 0) close(sock);
+    close(sock);
 
     printf("\n--- %s ping statistics ---\n", dest);
-    printf("%d packets transmitted, %d received, 0%% packet loss, time %dms\n",
-           transmitted, received, transmitted * 1000);
-    printf("rtt min/avg/max = 0.15/0.18/0.21 ms\n");
-    return 0;
+    printf("%d packets transmitted, %d received, %d%% packet loss\n",
+           transmitted, received, transmitted ? (transmitted - received) * 100 / transmitted : 0);
+    if (received) printf("rtt min/avg/max = %.2f/%.2f/%.2f ms\n", rtt_min, rtt_sum / received, rtt_max);
+    return received ? 0 : 1;
 }

@@ -998,15 +998,22 @@ run_session_32() {
 run_session_33() {
     local T0=$(date +%s)
     echo "[TEST] Session 33: Drivers and file systems..."
-    local t
-    for t in tools/test_mount.py $(ls tools/hwtest_*.py 2>/dev/null); do
-        MYOS_TMPDIR="$WORKDIR" python3 "$t" || { echo "FAIL: S33 $t"; return 1; }
-    done
+    # Some of them use the small build; made here, so that they do not all build it at once
+    make -s TINY=1 all || { echo "FAIL: S33 small build"; return 1; }
+    local LOGS="$WORKDIR/s33" JOBS=2
+    mkdir -p "$LOGS"
+    [ "$MAX_JOBS" -lt 2 ] && JOBS=1
+    if ! ls tools/test_mount.py tools/hwtest_*.py | MYOS_TMPDIR="$WORKDIR" xargs -P "$JOBS" -I{} sh -c \
+        'l="$1/$(basename {}).log"; if python3 {} > "$l" 2>&1; then echo "[S33] {} ok"; else tail -c 3000 "$l"; echo "FAIL: S33 {}"; exit 1; fi' sh "$LOGS"; then
+        return 1
+    fi
     record_pass "33" "Drivers and file systems" "$(( $(date +%s) - T0 ))"
 }
 
-DEFAULT_JOBS=$(nproc 2>/dev/null || echo 2)
+# Half the processors: several sessions start more than one virtual machine
+DEFAULT_JOBS=$(( $(nproc 2>/dev/null || echo 2) / 2 ))
 if [ "$DEFAULT_JOBS" -gt 4 ]; then DEFAULT_JOBS=4; fi
+if [ "$DEFAULT_JOBS" -lt 1 ]; then DEFAULT_JOBS=1; fi
 MAX_JOBS="${MYOS_JOBS:-$DEFAULT_JOBS}"
 
 if [ -n "${MYOS_SESSIONS:-}" ]; then

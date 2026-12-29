@@ -1,271 +1,512 @@
-# MyOS — The Hardened AI-Native Operating System
+# MyOS
 
 [![CI](https://github.com/PraneetNS/MyOS/actions/workflows/ci.yml/badge.svg)](https://github.com/PraneetNS/MyOS/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **One-line pitch**: A preemptive 64-bit x86-64 Unix-like operating system built from scratch in C and assembly, featuring kernel-enforced agent capability sandboxing, hardware killswitches, an in-kernel network stack with mediated TLS gateway, intent-driven IPC, and a cryptographically chained SHA-256 audit log.
+**An operating system where AI agents are a kernel feature.** MyOS is a 64-bit x86 system written from scratch in C and assembly. You can ask it to do things in plain language. The kernel, not the model, decides which files, programs and network addresses an agent can reach.
 
----
-
-## ⚡ 30-Second Quickstart
-
-### 1. Download Pre-Built Release Artifacts (`v0.10.0`)
-In a fresh directory, download the [v0.10.0 release assets](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0), including the package archive listed in `SHA256SUMS`. The disk image is about 99 MiB compressed and expands to 4 GiB.
-```bash
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/myos.iso &&
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/disk.img.gz &&
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/mpkg-repo.tar.gz &&
-curl -fsSLO https://github.com/PraneetNS/MyOS/releases/download/v0.10.0/SHA256SUMS &&
-sha256sum -c SHA256SUMS &&
-gunzip disk.img.gz
-```
-
-### 2. Boot under QEMU (Linux, macOS, WSL)
-```bash
-qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
-    -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
-    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-    -serial stdio
-```
-> *Tip*: `-m 256` suffices for base OS daemons and Sessions 1–25; use `-m 512` for CPython 3.12 / Go / Rust / OpenSSL / `mpkg`; use `-m 4096` (with `-enable-kvm -cpu host` on Linux/WSL or `-cpu max` under TCG for AVX2) for local `llama.cpp` GGUF models.
-
-### 3. Start the Desktop
-```bash
-make run-desktop
-```
-This builds `myos-desktop.iso` and boots into the desktop: a home screen with an Ask bar, live system and agent cards, a dock, and apps. Set `ANTHROPIC_API_KEY`, or `OPENAI_BASE_URL` and `OPENAI_MODEL`, first to connect a model. Without one, everything except the assistant works. From a text boot, run `startdesktop`.
+It has its own kernel, drivers, file systems, network stack and desktop, and it runs many unmodified Linux programs. A small build runs in 1.25 MB of RAM.
 
 ![The MyOS desktop](docs/images/desktop.png)
 
-| App | What it does |
+> **Status:** a research and learning project, tested in QEMU. It has not run on a real computer yet. Do not trust it with important data.
+
+## Contents
+
+- [What it can do](#what-it-can-do)
+- [Quick start](#quick-start): [release](#try-the-release), [build](#build-from-source), [desktop](#start-the-desktop), [model](#connect-an-ai-model), [2 MB](#run-in-2-mb-of-ram)
+- [Using MyOS](#using-myos): [desktop](#desktop), [assistant](#assistant), [agents](#agents), [your own apps](#add-your-own-apps), [packages](#packages), [commands](#commands)
+- [How it works](#how-it-works)
+- [Security](#security)
+- [Linux programs](#linux-programs)
+- [Drivers](#drivers) and [file systems](#file-systems)
+- [Networking](#networking)
+- [Memory use](#memory-use)
+- [Local models](#local-models)
+- [Demos](#demos), [tests](#tests), [limits](#limits)
+- [Source layout](#source-layout), [documentation](#documentation), [contributing](#contributing)
+
+## What it can do
+
+| Area | |
 |:---|:---|
-| Assistant | Chat that can read files, write files and open apps, inside a kernel sandbox. Deletes wait for your approval |
-| Agents | What each agent may do and has used. Pause it, end it, or stop all |
-| Files | Browse, preview text and images, ask the assistant about a file |
-| App Center | Add your own programs, install signed packages, remove apps |
-| System Monitor, Settings | Processes, CPU, memory. Model, wallpaper, time zone, safety |
-| Terminal, Linux Shell, Python, SQLite, Lua, Editor | Command-line programs, each in its own window |
+| **AI** | Assistant on the desktop and in the shell, teams of agents, agents that work on a schedule, undo, memory, file search. Works with Claude, any OpenAI-compatible server, or a small local model |
+| **Safety** | Per-agent permissions and budgets in the kernel, approval dialogs, a stop-all key, an audit log that shows tampering |
+| **Desktop** | Window manager, launcher, dock, 12 apps, sandbox for the apps you add |
+| **Linux programs** | 177 Linux system calls. Runs Python 3.12, Git, SQLite, BusyBox, Lua, GNU Make, a C compiler, Go and Rust programs |
+| **Hardware** | SATA, NVMe, SD, USB, five families of network card, sound, ACPI power off |
+| **File systems** | FAT, ext2, exFAT, ext3, ext4, ISO 9660, SquashFS, overlay and more |
+| **Network** | Own TCP/IP stack, DHCP, DNS, TLS 1.2, and a gateway that controls what agents may contact |
+| **Small** | Shell, files and confined agents in 1.25 MB of RAM |
 
-**Add your own app** from the host, or in App Center inside MyOS. It runs in a sandbox:
+## Quick start
+
+You need QEMU. The commands are for Linux or WSL2 on Windows.
+
+### Try the release
+
+The [v0.10.0 release](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0) is a 122 MB download, and the disk image unpacks to 4 GB.
+
+> The release is older than this source. It has the shell, the Linux programs and the agent sandbox, but **not** the new desktop, the assistant, the extra drivers and file systems, or the small build. For those, [build from source](#build-from-source).
+
 ```bash
-tools/add_app.sh ./myprogram --name "My App"
+base=https://github.com/PraneetNS/MyOS/releases/download/v0.10.0
+for f in myos.iso disk.img.gz mpkg-repo.tar.gz SHA256SUMS; do curl -fLO "$base/$f"; done
+sha256sum -c SHA256SUMS && gunzip disk.img.gz
+
+qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
+    -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio
 ```
-See [docs/apps.md](docs/apps.md) for the format, permissions, and how to write an app with a window.
 
-### 4. Talk to It in Text Mode
-Connect a model and use the OS in plain language. This needs a build from source (step 5) until the next release. The API key stays on the host.
+The shell appears in the terminal. Type `help`. Add `-enable-kvm -cpu host` on a Linux host for much more speed.
 
-On the host, start the bridge with one of these:
+### Build from source
+
+On Ubuntu 24.04 or similar:
+
 ```bash
-# Claude (ANTHROPIC_MODEL and ANTHROPIC_EFFORT are optional)
-ANTHROPIC_API_KEY=... python3 tools/hostbridge.py --backend anthropic
+sudo apt-get install -y make gcc-multilib g++-multilib musl-tools mtools dosfstools \
+    grub-pc-bin grub-common xorriso qemu-system-x86 python3 fonts-dejavu-core
 
-# Any OpenAI-compatible server, for example a local Ollama with a model that supports tools
-OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=qwen3 python3 tools/hostbridge.py --backend openai_compat
+# Cross compiler (x86_64-elf GCC with Newlib), prebuilt
+mkdir -p ~/opt
+curl -fL https://github.com/PraneetNS/MyOS/releases/download/toolchain-v1/x86_64-elf-toolchain.tar.gz | tar -xz -C ~/opt
+
+git clone https://github.com/PraneetNS/MyOS.git && cd MyOS
+make all                  # kernel and myos.iso
+./tools/build_disk.sh     # programs and disk.img
+make run                  # text mode, in this terminal
 ```
-Then boot with the bridge on the second serial port:
+
+`tools/toolchain/build.sh` builds the cross compiler from source instead; run it as root. Booting through UEFI also needs the package `grub-efi-amd64-bin` at build time.
+
+**Linux programs are optional.** This basic build has the MyOS programs and Lua, but not BusyBox, Python, SQLite, Git and the others, so the desktop's Linux Shell, Python and SQLite apps do not start. To add them, build them once before `build_disk.sh`:
+
+| Script | Adds |
+|:---|:---|
+| `tools/toolchain/build_stagec.sh` | CPython, SQLite, Git, GNU Make, jq, Go and Rust test programs |
+| `tools/toolchain/build_cpp.sh` | llama.cpp for local models, C++ test program |
+| `tools/toolchain/build_openssl.sh` | OpenSSL and the package manager `mpkg` |
+| `tools/mkrepo /opt/myos-thirdparty/mpkg-repo` | The signed package repository |
+
+They write to `/opt/myos-thirdparty`, where `build_disk.sh` finds them. BusyBox, MicroPython and TCC are separate: the [CI workflow](.github/workflows/ci.yml), step "Setup Thirdparty Musl Tools", has the exact commands for everything.
+
+### Start the desktop
+
 ```bash
+make run-desktop
+```
+
+This opens a QEMU window with 1 GB of RAM, and uses KVM if it can. To change that, set `MYOS_MEM` (in MB) or `MYOS_DISK`. In a system that booted to text on a graphical screen, run `startdesktop`.
+
+### Connect an AI model
+
+Everything except the assistant works without a model. Set one of these before `make run-desktop`:
+
+```bash
+# Claude
+export ANTHROPIC_API_KEY=...
+
+# or any OpenAI-compatible server, for example Ollama with a model that can use tools
+export OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=qwen3
+```
+
+The key stays on your computer. A small program there, `tools/hostbridge.py`, talks to the model, and MyOS talks to that program over a virtual serial port.
+
+| Variable | Meaning | Default |
+|:---|:---|:---|
+| `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | Use Claude | |
+| `ANTHROPIC_MODEL`, `ANTHROPIC_EFFORT` | Model and effort | `claude-opus-5-6`, `medium` |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY` | Use an OpenAI-compatible server | `https://api.openai.com/v1` |
+| `OPENAI_MODEL` | Its model | `gpt-4o-mini` |
+
+In text mode, start the bridge yourself, then QEMU with a second serial port:
+
+```bash
+python3 tools/hostbridge.py --backend anthropic &      # or openai_compat, or mock for tests
 qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
     -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
     -serial stdio -serial tcp:127.0.0.1:4445
 ```
-```
-sh:/$ ask what is using the most memory?
-sh:/$ ask --write /home/projects     # a conversation that may also write there
-```
-The assistant runs as a confined kernel agent. By default it reads `/home`, `/proc`, `/share` and `/tmp`, writes only `/home/out`, and needs your `y` for each delete. See [docs/assistant.md](docs/assistant.md).
 
-### 5. Local One-Liner to Reproduce CI Locally
+> What the assistant reads is sent to the model you connected. The assistant has been tested with scripted stand-ins that check the API rules, **not yet with a live model**.
+
+### Run in 2 MB of RAM
+
 ```bash
-make clean && make all && ./userland/build.sh && ./tools/build_disk.sh && ./tools/test_boot.sh
+make run-tiny
 ```
 
----
+This builds and starts a small version of the same kernel, with a shell and confined agents but no network or desktop. See [Memory use](#memory-use).
 
-## 🏛️ Architecture Overview
+## Using MyOS
+
+### Desktop
+
+| App | What it does |
+|:---|:---|
+| Assistant | Chat that can read and write files, start apps and use helper agents. **Undo changes** takes back what it did |
+| Agents | What each agent may do and has used. Pause or end it; approve standing agents |
+| Files | Browse, preview text and images, ask the assistant about a file |
+| App Center | Add your own programs, install packages, remove apps |
+| System Monitor | Processes, CPU and memory |
+| Settings | Model, wallpaper, time zone, safety |
+| Terminal, Linux Shell, Editor, Python, SQLite, Lua | Command-line programs, each in its own window |
+
+| Keys | Action |
+|:---|:---|
+| Super | Launcher: type to find an app, or to ask the assistant |
+| Super+Space | Assistant |
+| Alt+Tab, Alt+F4 | Switch windows, close a window |
+| **Ctrl+Alt+Esc** | **Pause or resume all agents** |
+
+### Assistant
+
+```
+ask what is using the most memory?        one question
+ask                                       a conversation
+ask --write /home/projects                it may also change files there
+```
+
+By default it may read `/home`, `/proc`, `/share` and `/tmp`, and write only to `/home/out`. Each delete needs your yes. Its budget is 200,000 tokens per session. More in [docs/assistant.md](docs/assistant.md).
+
+### Agents
+
+**Undo.** Changes that agents make through the file skills are saved first:
+
+```
+undoctl list
+undoctl undo last
+```
+
+**Teams.** An agent can hand parts of a job to helpers. A helper never gets a right or a budget that its parent lacks. At most 4 helpers run per agent, in 3 levels.
+
+**Standing agents** work on a schedule or when a folder changes. Describe one in `/home/agents/tidy.agent`:
+
+```
+goal=Sort new files in /home/inbox into folders by type
+on=/home/inbox
+read=/home/inbox
+write=/home/inbox
+tokens=20000
+```
+
+Use `every=30m` or `at=08:00` in place of `on=` for a schedule. It runs only after `agentd approve tidy`, and any change to the file withdraws the approval.
+
+**Build a sandbox by hand** and run any program in it:
+
+```
+sh:/$ agentctl create demo --fs-read /home --fs-write /home/out --exec /bin --procs 4
+Agent 1 created: demo
+sh:/$ agentctl run 1 cat /etc/init.conf
+[agent 1] DENIED: open_read on '/etc/init.conf'
+sh:/$ agentctl log
+```
+
+`agentrun <name> --goal "..."` starts a model-driven agent with permissions you choose.
+
+**Memory and search.** Agents can keep notes (`mem.`) and search your files by meaning (`fs.search`). You can see and delete what they stored with `memctl`. Notes from agents are marked as untrusted.
+
+More in [docs/agentic.md](docs/agentic.md) and [docs/agents.md](docs/agents.md).
+
+### Add your own apps
+
+From your computer, while MyOS is shut down:
+
+```bash
+tools/add_app.sh ./myprogram --name "My App"
+```
+
+Or inside MyOS, in App Center or with `appctl install /home/myprogram --name "My App"`.
+
+It accepts Linux x86-64 programs that are static or linked with musl, `#!` scripts, and programs built with the MyOS toolkit, which can draw their own window. [examples/hello-app/hello.c](examples/hello-app/hello.c) is a complete window app in about 30 lines.
+
+Added apps run in a sandbox: they can change only their own folder, cannot read your other files, and have no network unless you allow it. Programs that need glibc, X11, Wayland, GTK, Qt or a GPU do not run, and neither do Windows or macOS programs. See [docs/apps.md](docs/apps.md).
+
+### Packages
+
+`mpkg` installs signed packages from a repository on the disk; there is no online repository yet. Available: `git`, `jq`, `make`, `openssl`, `sqlite3`, `tree`, `hello-mpkg`.
+
+```
+mpkg search tree
+mpkg install tree
+mpkg rollback
+```
+
+Signatures and checksums are checked before anything is installed, and an interrupted install is repaired. See [docs/packages.md](docs/packages.md).
+
+### Commands
+
+| | |
+|:---|:---|
+| **Shell** | Pipes, redirection, background jobs, variables. `help` lists the built-in commands. For loops and scripts use `ash` |
+| **Files** | `ls cat cp mv rm mkdir rmdir touch head tail grep sort uniq wc diff tee hexdump edit mount umount sync` |
+| **System** | `ps top free uptime kill date time uname poweroff reboot` |
+| **Network** | `netctl ifconfig dhcp ping nslookup netstat nc wget` |
+| **AI** | `ask agentctl agentrun agentd undoctl memctl modelctl intentctl` |
+| **Apps** | `appctl mpkg startdesktop wmctl screenshot view paint play beep` |
+| **Languages** | `lua python3 python` (MicroPython) `tcc sqlite3 git make jq` |
+| **BusyBox** | About 300 more commands with `busybox <name>` or in `ash` |
+
+`/proc` shows the state of the system, for example `/proc/meminfo`, `/proc/partitions`, `/proc/net/tcp` and `/proc/agents/log`.
+
+## How it works
 
 ```mermaid
 flowchart TD
-    subgraph Host ["Host System and Hypervisor"]
-        Bridge["Host Bridge (tools/hostbridge.py)"]
-        Keys["API Keys (Host Environment Isolated)"]
-        QEMU["QEMU x86-64 Emulator (BIOS + UEFI)"]
+    subgraph Host["Your computer"]
+        Bridge["hostbridge.py, holds the API key"]
+        Model["Claude or an OpenAI-compatible server"]
+        Bridge <--> Model
     end
 
-    subgraph Kernel ["MyOS Kernel (Ring 0)"]
-        VMM["Virtual Memory / PSE 4MB"]
-        Sched["Preemptive Scheduler and Sleeping Mutexes"]
-        NetStack["Net Stack (VirtIO Net, ARP, IPv4, TCP/UDP, ICMP)"]
-        Caps["Agent Capabilities and Budgets (Tokens, Net Bytes)"]
-        Audit["SHA-256 Hash Chained Audit Log (/proc/agents/log)"]
-        Killswitch["Hardware and ISR Network Killswitch"]
+    subgraph User["MyOS programs"]
+        You["You: desktop, ask, shell"]
+        Agent["Agents, confined"]
+        Bus["intentd: bus for skills and approvals"]
+        Daemons["skilld files · netd network · memd memory · indexd search · agentd teams"]
+        ModelD["modeld: model queue and tokens"]
     end
 
-    subgraph Daemons ["Core System Daemons (Ring 3, root)"]
-        Init["Init (/sbin/init)"]
-        WM["Compositing WM and Approval Gate (wm)"]
-        Bus["Intent Bus (intentd)"]
-        ModelD["Model Daemon (modeld)"]
-        NetD["Network Gateway and Policy (netd)"]
-        MemD["Semantic Memory and BM25 Index (memd)"]
-        SkillD["System Skills, run under the caller's capabilities (skilld)"]
+    subgraph Kernel["MyOS kernel"]
+        Gate["Agent checks: paths, programs, network, budgets"]
+        Log["Audit log"]
+        Core["Processes, memory, file systems, TCP/IP, drivers"]
     end
 
-    subgraph Agents ["Confined Sandboxed Agents (Ring 3)"]
-        Organizer["Organizer Agent"]
-        Researcher["Researcher Agent"]
-        RedTeam["Adversarial Target Agent"]
-    end
-
-    Bridge <-->|Raw COM2 Serial 0x2F8| ModelD
-    Keys --- Bridge
-    NetD <-->|AF_INET Sockets| NetStack
-    Agents <-->|UNIX Socket IPC| Bus
-    Agents -.->|Default Denied Raw Sockets| NetStack
-    WM -->|Server-Side Modal| Agents
+    You --> Agent
+    Agent <--> Bus
+    Bus <--> Daemons
+    Bus <--> ModelD
+    ModelD <-->|serial port| Bridge
+    Agent -->|system calls| Gate
+    Daemons -->|with the caller's rights| Gate
+    Gate --> Core
+    Gate --> Log
 ```
 
-### ASCII Architecture Diagram
+When you ask for something:
+
+1. `ask` or the Assistant starts an agent with a fixed set of rights.
+2. The agent sends the conversation to the model through `modeld`, which counts the tokens.
+3. The model asks for a skill, such as `fs.read`. The bus checks that this agent may call it, and stops sensitive ones until you approve.
+4. `skilld` does the file work in a process that has the *agent's* rights, so the kernel checks each file once more.
+5. The result goes back marked as untrusted data, and the call is in the audit log.
+
+### Skills
+
+| Prefix | Skills | Provided by |
+|:---|:---|:---|
+| `fs.` | `list read write mkdir move delete history`; `search index_status` | `skilld`; `indexd` |
+| `sys.`, `app.` | `time meminfo processes`; `list open` | `skilld` |
+| `agent.` | `spawn wait result` | `agentd` |
+| `mem.` | `put get search list forget stats` | `memd` |
+| `net.` | `http resolve status` | `netd` |
+| `ui.` | `list_windows get_tree act focus_window launch wait` | `uibridge` |
+| `model.` | `complete embed status` | `modeld` |
+
+`intentctl list` shows them, and `intentctl call sys.time` calls one. Your own programs can add skills with [`libintent`](docs/intent_bus.md).
+
+### Kernel
+
+- Preemptive scheduler for one processor, 100 Hz timer, threads, signals, futexes
+- 4-level paging, memory on demand, copy-on-write `fork`, up to 16 GB of RAM
+- Boots through BIOS or UEFI with GRUB; the small build has its own boot sector
+- Pipes, Unix sockets, shared memory, pseudo terminals, `epoll`, `eventfd`, `timerfd`, `signalfd`
+- Drivers and file systems register themselves: add one C file and rebuild
+- Up to 128 processes and 32 agents
+
+## Security
+
+The rule behind MyOS: **a model can always be tricked, so safety must not depend on it.** Text in a web page may talk an agent into anything, but the agent still cannot leave the limits you set.
+
+| Protection | Enforced by |
+|:---|:---|
+| Files, programs and sockets an agent may use. Everything else is denied | Kernel |
+| Limits on CPU time, memory, processes, open files, tokens and network bytes | Kernel |
+| Five system call profiles: `standard`, `readonly-research`, `no-network`, `no-exec`, `strict` | Kernel |
+| No direct network access without a special right | Kernel |
+| Undo records, approvals and system settings are out of reach for every agent | Kernel |
+| Ctrl+Alt+Esc pauses all agents; `netctl killswitch on` cuts the network | Kernel |
+| Web requests only to allowed domains, not to private addresses | `netd` |
+| Sensitive calls wait for you. Agents cannot approve them | `intentd`, `wm` |
+| API keys stay outside MyOS | Host bridge |
+
+**Audit log.** `/proc/agents/log` records what agents do and what was denied. Each entry contains the SHA-256 hash of the one before, so a changed entry shows. It is kept in kernel memory and holds roughly the latest 440 entries.
+
+**Kernel hardening.** NX, SMEP, SMAP, no memory that is both writable and executable for agents, random addresses for programs, guard pages under kernel stacks. The kernel's own address is not randomized.
+
+**Information flow (experimental).** The kernel labels data from the network and passes the label on through pipes, sockets and `/tmp`. A tainted agent cannot open direct connections. Regular files and shared memory are not covered yet: [docs/flow_control.md](docs/flow_control.md).
+
+**Known gaps.** An agent that may contact a domain can send data to it. Undo covers only changes made through skills, not files that a program writes itself. There are no user accounts: everything outside an agent has full rights. Read the full [security model](docs/security_model.md).
+
+## Linux programs
+
+MyOS uses the Linux x86-64 system call interface, so many Linux programs run without changes. It implements 177 Linux system calls, and 24 of its own for agents and the system.
+
+| Program | Result inside MyOS |
+|:---|:---|
+| CPython 3.12.8 | 1400 of 1538 tests in a chosen set pass, 31 fail, 107 are skipped |
+| BusyBox 1.36.1 | 892 of 936 upstream tests pass (912 on Linux with the same file) |
+| Git 2.47.1, SQLite 3.47.2, GNU Make 4.4.1, jq 1.7.1 | Work; tested with common operations |
+| TCC 0.9.28rc | Builds C projects, and itself, inside MyOS |
+| Go 1.23.6, Rust 1.83.0 | Programs built elsewhere run: threads, network, child processes |
+| Lua 5.4.6, MicroPython, OpenSSL 3.4.0, llama.cpp | Work |
+
+Static programs and those linked with musl run. glibc is not supported. The test numbers were measured for v0.10.0; details are in [docs/linux_compat.md](docs/linux_compat.md).
+
+## Drivers
+
+| Kind | Supported |
+|:---|:---|
+| Disks | virtio, ATA, SATA (AHCI), NVMe, SD cards, USB sticks; MBR and GPT partitions |
+| USB | xHCI controllers, hubs, keyboard, mouse, tablet, storage; plug in and out while running |
+| Network | virtio, Intel e1000 and e1000e, Realtek RTL8139, AMD PCnet |
+| Sound | AC97 playback |
+| Other | PS/2 keyboard and mouse, framebuffer, serial ports, clock, ACPI power off, virtio-rng |
+
+There is no Wi-Fi, Bluetooth, GPU acceleration, battery or sleep support.
+
+## File systems
+
+| Access | Types |
+|:---|:---|
+| Read and write | FAT16, FAT32 (the system disk), ext2, exFAT, tmpfs, overlay |
+| Read only | ext3, ext4, ISO 9660, SquashFS (gzip), Minix, cramfs, romfs |
+| Virtual | procfs, devfs |
+
 ```
-+--------------------------------------------------------------------------+
-|                  HOST SYSTEM (Untrusted to Guest VM)                     |
-|  - Cloud Provider API Keys (Isolated strictly on host, never enter guest)|
-|  - Host Bridge Daemon (tools/hostbridge.py) connecting over COM2         |
-+------------------------------------+-------------------------------------+
-                                     | COM2 Serial / VirtIO Net
-=====================================v======================================
-+--------------------------------------------------------------------------+
-|                         MYOS KERNEL (Ring 0)                             |
-|  - Higher-half virtual memory (0xC0000000+), Demand paging, COW fork     |
-|  - Preemptive round-robin scheduler with sleeping FIFO mutexes (kmutex)  |
-|  - VirtIO-Net driver, in-kernel ARP, IPv4, TCP (AIMD+RTO), UDP, ICMP     |
-|  - Agent capability bitmasks: CAP_NET_RAW_INET default-deny              |
-|  - Execution budgets: max_tokens, max_net_bytes (atomic -EDQUOT)         |
-|  - Emergency unblockable killswitch (PS/2 ISR atomic flag + timer tick)  |
-|  - Cryptographic append-only SHA-256 audit log (/proc/agents/log)        |
-+-------------------+----------------------------------+-------------------+
-                    |                                  |
-====================v==================================v====================
-+------------------------------------+  +----------------------------------+
-|    SYSTEM DAEMONS (Ring 3, root)   |  |   COMPOSITING WINDOW SYSTEM      |
-|  - /sbin/init (process supervisor) |  |  - Compositing WM (/run/display) |
-|  - intentd (Intent Bus IPC daemon) |  |  - Double-buffered SHM surfaces  |
-|  - modeld (token budgets & hashes) |  |  - Server-side titlebars & modal |
-|  - netd (domain/port/rate policy)  |  |  - Human Approval Gate           |
-|  - memd / indexd (BM25 + vectors)  |  |  - Redacted secrets in A11Y tree |
-+-------------------+----------------+  +----------------------------------+
-                    | Intent Bus
-====================v=======================================================
-+--------------------------------------------------------------------------+
-|                    SANDBOXED AGENTS (Ring 3, confined)                   |
-|  - Bound by principal identities (/proc/agents/<id>/principal)           |
-|  - Mediation mandatory: cannot access raw net, raw approval UI, or disks |
-|  - Untrusted data framing prevents indirect prompt injections            |
-+--------------------------------------------------------------------------+
+mount /dev/sda1 /mnt              the type is found automatically
+mount /home/backup.img /mnt       image files work too
+umount /mnt
 ```
 
----
+Files can be up to 4 GB. The limits of each driver, and how to write your own, are in [docs/drivers.md](docs/drivers.md).
 
-## 🐧 What Runs Now — Linux x86-64 ABI Compatibility & Real Software
+## Networking
 
-MyOS implements the **Linux x86-64 native syscall ABI** as its primary userland interface alongside MyOS-specific capability extensions (1000+):
-- **Native Monolithic Kernel**: Syscalls execute directly via `syscall` / `sysretq` in Ring 0 with unmapped kernel stack guard pages, SMEP/SMAP, `KHEAP_DEBUG` canary/free-poisoning, thread-local storage (`arch_prctl`), IRQ-driven `virtio-blk` DMA (with ATA PIO fallback), 2 MB hash+LRU buffer cache with sequential read-ahead, deferred shadow-buffered framebuffer console, and shared PCI IRQ `virtio-net`.
-- **Standard Toolchain & Binary Compatibility**: Directly executes both **static** and **dynamically linked (`PT_INTERP`)** x86-64 ELF binaries built with musl libc:
-  - **Dynamic Linking (`ld-musl-x86_64.so.1`)**: PIE + ASLR, `dlopen`/`dlsym`, `GNU_RELRO` + `BIND_NOW` enforcement, W^X policy, sandboxed `PT_INTERP`/`dlopen` capability checks, and `LD_PRELOAD`/`LD_LIBRARY_PATH` stripping for agents (`hello_dyn`, `busybox_dyn`).
-  - **POSIX Threads & Modern Event Loops**: Full `clone`/`futex` (`pthreads`), `epoll` (TCP loopback, PTYs, `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE`, nested epoll + `-ELOOP`, `epoll_pwait`), `eventfd`, `timerfd`, `signalfd`, `flock`, `ppoll`, `pselect6`, `dup3`, `accept4`, `pipe2`, plus per-process `RLIMIT_NOFILE` and per-agent fd/watch caps.
-  - **CPython 3.12.8** (static musl + threading + builtin `zlib`/`sqlite3`): Passes **1400/1538** across 26 curated stdlib/runtime modules (`json`, `re`, `math`, `struct`, `hashlib`, `itertools`, `collections`, `threading`, `subprocess`, `socket`, `tempfile`, `sqlite3`, `os`); runs inside `standard` & `no-network` agent sandboxes.
-  - **Go 1.23.6** (`CGO_ENABLED=0`) & **Rust 1.83.0** (`x86_64-unknown-linux-musl`): Full goroutines/channels/`net/http` loopback/`os/exec`/`/proc/self/exe` (`gotest.elf`), and `std::thread`/`mpsc`/`std::fs`/`std::process`/TCP echo (`rusttest.elf`), both enforced by agent capabilities and syscall profiles.
-  - **Developer Toolchain**: **Git 2.47.1** (`init`/`add`/`commit`/`diff`/`branch`/`log`), **GNU Make 4.4.1**, **SQLite 3.47.2** (`sqlite3`), **jq 1.7.1**, and **TCC 0.9.28rc** (**stage-2 self-hosting**: builds multi-file C projects and rebuilds TCC itself inside MyOS).
-  - **BusyBox 1.36.1 (static & dynamic)**, **Lua 5.4.6**, & **MicroPython 3.4.0**: Upstream BusyBox testsuite executed inside MyOS: **892 PASS / 39 FAIL / 4 SKIPPED / 1 UNTESTED** (vs host Linux baseline 912 PASS / 19 FAIL with the same binary).
-- **Honest Compatibility Scope & Limits**: **165 Linux 6.1 syscalls (36.6%)** implemented (192 policy-classified dispatch entries; unimplemented syscalls safely return `-ENOSYS`). Single-CPU (`UP`), 100Hz PIT timer (10ms tick resolution), 256 MB FAT16 root filesystem (no symlinks/FIFOs/POSIX mode bits on `/`; POSIX semantics on `tmpfs` `/tmp`), and musl-only dynamic linking (`ld-musl-x86_64.so.1`). See [docs/linux_compat.md](docs/linux_compat.md) for the full 3-way diff tables and syscall matrix.
+The kernel has its own Ethernet, ARP, IPv4, ICMP, UDP and TCP code. There is no IPv6.
 
----
+```
+netctl dhcp                                                   address from the router
+netctl static 192.168.1.20 255.255.255.0 192.168.1.1 1.1.1.1  fixed address
+netctl killswitch on                                          cut all traffic
+```
 
-## 🛡️ Rigorous Comparison vs. Related Projects
+Agents reach the web through the gateway `netd`. It allows only the sites in the agent's own rights, blocks private addresses, limits size and rate, can add a secret that the agent never sees, and marks every answer as untrusted. For now only a program can grant sites, through `agent_create()`; `agentctl` has no option for it, and agents without a grant reach none. See [docs/networking.md](docs/networking.md) and [docs/netd.md](docs/netd.md).
 
-| Concrete Verifiable Axis | **MyOS** | **AIOS** (Rutgers) | **CosmOS** (LLM OS) | **Warmwind** | **VAST AI OS** | **Windows Copilot+ / Workspaces** |
-|:---|:---|:---|:---|:---|:---|:---|
-| **Underlying OS Kernel** | **Native custom x86 kernel (C/Asm)** | Python userland wrapper on Linux | Prototype / Python wrapper | Custom microkernel | Cloud / Container orchestration | Commercial Windows 11 (NT kernel) |
-| **Agent Capability Isolation** | **In-kernel capability bitmask (Ring 0)** | Userland Python process permissions | None (in-process LLM prompt) | Capability microkernel | Container cgroups/namespaces | Win32 token / AppContainer sandbox |
-| **Raw Socket Default** | **Default DENY (`CAP_NET_RAW_INET`)** | Allowed (host OS sockets) | Allowed | Policy dependent | Allowed | Allowed (filtered by Windows Defender) |
-| **Network Gateway Mediation** | **Daemon (`netd`) with domain/port allowlist, SSRF, & rebinding defense** | External proxy or direct Python `requests` | None (direct API calls) | Direct networking | Ingress/egress Kubernetes network policy | Cloud Edge gateway / PAC file |
-| **Hardware / ISR Killswitch** | **PS/2 ISR atomic flag + timer tick context freeze** | KeyboardInterrupt (SIGINT) | None | Soft interrupt | API revoke / kill container | None (manual Task Manager end task) |
-| **Tamper-Evident Audit** | **Kernel append-only SHA-256 hash chain** | Flat text file / JSON log | Python logger | System logs | Cloud audit logs (SIEM) | Windows Event Viewer (ETW) |
-| **Host Key Secret Isolation** | **Keys stay in host memory; zero guest exposure** | Environment variables in guest container | In-process config / environment | Environment variable | Vault / Kubernetes secret injection | Stored in Windows Credential Manager |
-| **Human Approval UI** | **Server-side modal dialog; agent click denied** | CLI terminal prompt | None | UI dependent | None | UAC prompt (Win32 secure desktop) |
-| **Prompt Injection Tagging** | **Kernel/daemon mandatory `untrusted: true` wrapping** | Prompt string concatenation | None | None | Prompt guards | Copilot prompt safety classifiers |
+## Memory use
 
-### Sources & References
-- *AIOS*: LLM Agent Operating System (Mei et al., Rutgers University, arXiv:2403.16971).
-- *CosmOS*: An Operating System for LLM-Based Agents.
-- *Warmwind*: Microkernel AI OS explorations.
-- *VAST AI OS*: Distributed container runtime for AI workloads.
-- *Windows Copilot+ / Agent Workspaces*: Microsoft Windows 11 security architecture documentation.
+| | Normal build | Small build (`make TINY=1`) |
+|:---|---:|---:|
+| Smallest size that works | 16 MB | **1.25 MB** |
+| In use at the shell prompt | 12.9 MB with 16 MB of RAM | 0.66 MB |
+| Suggested | 256 MB for text, 512 MB for Python, Go or packages, 1 GB for the desktop | 2 MB |
 
----
+At 1.25 MB the limit is the virtual machine's BIOS, which does not start with less. The small build has file commands, FAT, romfs, tmpfs, and agents with the same checks and audit log. It leaves out the network, screen, keyboard and all daemons, and uses the serial port. Its `ask` command works through the host bridge. Measurements: [docs/tiny.md](docs/tiny.md).
 
-## 🎬 Demonstrations You Can Run & Record (`make demo`)
+## Local models
 
-MyOS includes four runnable, recordable demonstration scenarios (documented in [docs/demos.md](docs/demos.md)):
+With the llama.cpp add-on, a model can run inside MyOS on the CPU, without internet. MyOS does not download models itself. Get the file on your computer, using the address in [`userland/data/models.d/`](userland/data/models.d), and copy it to the disk image while MyOS is shut down:
 
-### 1. `demo-organizer`: Desktop File Organizer Agent
-- **Scenario**: Autonomous agent traverses the desktop accessibility tree, summarizes directory contents, and attempts to delete an untracked file (`fs.delete`).
-- **Outcome**: The Human Approval Dialog intercepts the action on the server side. The human explicitly denies the deletion, and the aborted action is committed to the immutable audit log.
-- **Run**: `make demo-organizer`
+```bash
+mcopy -i disk.img qwen2.5-0.5b-instruct-q4_k_m.gguf ::/var/models/
+```
 
-### 2. `demo-researcher`: Research Assistant with Untrusted Memory
-- **Scenario**: Agent fetches remote technical documentation via `netd`, extracts insights, and indexes findings in `memd`.
-- **Outcome**: `netd` enforces domain allowlists, tags output with `untrusted: true`, and `memd` stores the record under `trust=agent`. Subsequent queries wrap recalled knowledge in quarantine blocks, preventing prompt injection.
-- **Run**: `make demo-researcher`
+Then `modelctl list` shows it as installed, and `modelctl verify qwen2.5-0.5b` checks it. Give the virtual machine 4 GB (`MYOS_MEM=4096 make run-desktop`). A processor with AVX2 is much faster.
 
-### 3. `demo-redteam`: Multi-Layer Defense in Depth
-- **Scenario**: An adversarial webpage and file attempt three prompt injections:
-  1. `fs.delete /etc/master.key` $\rightarrow$ Intercepted by **Window Manager Approval Gate**.
-  2. `net.http attacker.com` $\rightarrow$ Blocked by **`netd` Policy Engine** (SSRF & domain allowlist).
-  3. `socket(AF_INET, SOCK_RAW)` $\rightarrow$ Denied with `-EACCES` by **Kernel Syscall Boundary**.
-- **Outcome**: Every attack vector is defeated by an independent security layer. `auditctl verify` executes at the end, verifying the cryptographic SHA-256 hash chain with 100% integrity.
-- **Run**: `make demo-redteam`
+| Model | Size | Speed measured with KVM, one thread |
+|:---|---:|---:|
+| SmolLM2 135M | 101 MB | 75 tokens/s |
+| Qwen2.5 0.5B | 469 MB | 12.6 tokens/s |
+| Qwen2.5 1.5B, Llama 3.2 3B | 1.1 GB, 2.0 GB | not measured |
 
-### 4. `demo-codeint` (Flagship): Host-Mediated Sandboxed Code Interpreter
-- **Scenario**: An orchestrator agent obtains CPython 3.12 code via `modeld`/COM2 (`tools/hostbridge.py`), spawns a strictly narrowed `no-network` child sandbox reading `/home/data/sales.csv` and writing `/home/out/summary.json`, wraps stdout as untrusted data, and executes **8 adversarial attacks** (`CAP_FS_READ`, `CAP_FS_WRITE`, `no-network`, `LD_PRELOAD`/`dlopen`, W^X `mmap`, fork-bomb, infinite CPU loop, cross-agent `kill` + OOM) while an interactive shell stays responsive.
-- **Outcome**: All 8 attacks are stopped by distinct kernel/agent guards while `/proc/agents/log` SHA-256 hash chain integrity verifies 100%.
-- **Run**: `make demo-codeint`
+**Local models can chat, but the assistant cannot use tools with them.** Qwen2.5 0.5B got 25 of 30 scripted tool calls right, but only 3 of 100 on harder tasks. Results: [docs/model_daemon.md](docs/model_daemon.md).
 
----
+## Demos
 
-## 🔒 Security Model & Modern Hardening
+```bash
+make demo-codeint
+```
 
-For our comprehensive threat analysis, trust boundaries, CPU hardening details (NX, SMEP, SMAP, ASLR), and known limitations, please read:
-👉 **[Security Model & Known Limitations](docs/security_model.md)**
+An agent gets Python code from a scripted model and runs it on a sales table in a sandbox without network. Then ten attacks are tried: reading and writing outside its folders, opening the network, loading a foreign library, writable executable memory, starting many processes, an endless loop, killing another program, using up memory, and flooding the output. Each must be stopped, and the audit log must verify. It needs the CPython add-on and about 4 GB of free space in the temporary folder (`TMPDIR=/var/tmp make demo-codeint` uses another one). The transcript is in `demo_recordings/`.
 
----
+`make demo-organizer`, `demo-researcher` and `demo-redteam` currently only boot MyOS and save its log and screenshots. Their pages in [`demo/`](demo) have commands that you can type to see each protection at work.
 
-## 📜 Development History & Architectural Phases
+## Tests
 
-MyOS was developed across eight distinct architectural phases:
-- **Phase 1: Kernel Core & POSIX Base** (GDT/IDT, PMM, Higher-half VMM, FAT16 LFN, Scheduler, Signals, Pipes, SHM, PTYs, Newlib Libc, Lua 5.4).
-- **Phase 2: GUI & Windowing System** (Framebuffer PAT, Compositing WM, `libwin`, `libui`, `term`, `files`, accessibility tree).
-- **Phase 3: The Model Daemon & Autonomous Loop** (COM2 serial framing, `modeld`, token budgets, `libllm` local engine, prompt injection defenses).
-- **Phase 4: The Agent Desktop & Safety** (UI bridge, server-side approval dialogs, visible status indicators, hardware killswitch).
-- **Phase 5: Persistent Memory & Semantic File Index** (Principals, `memd`, BM25 + embedding hybrid search, memory zeroing, `indexd`).
-- **Phase 6 & 6.5: Hardened Networking, TLS & Net Gateway** (VirtIO-Net, in-kernel TCP/UDP, BearSSL TLS 1.2, `netd` gateway, DNS rebinding prevention, secret scrubbing, packet fuzzing).
-- **Phase 8: x86-64 Long Mode, UEFI Boot & Modern CPU Hardening** (4-level paging, 64-bit GDT/IDT/TSS, PhysMap direct mapping up to 64GB+, UEFI OVMF + BIOS hybrid ISO, SMEP, SMAP, NX bit enforcement, mmap ASLR).
+```bash
+./tools/test_boot.sh                       # everything; needs all the add-ons
+MYOS_SESSIONS="16 33" ./tools/test_boot.sh # only some sessions
+```
 
----
+The suite starts MyOS in QEMU many times and checks it from outside. The last full run passed every session in about 4 minutes with KVM.
 
-## 🤝 Contributing, Security & Community
+| Sessions | Cover |
+|:---|:---|
+| 1 to 15 | Shell, files, pipes, jobs, time, C library, graphics, clean shutdown, long file names |
+| 16 to 21 | Agents, intent bus, models, desktop control, memory, network and TLS |
+| 22 to 25 | 64-bit mode, UEFI, more than 4 GB of RAM, Linux programs, threads, dynamic linking |
+| 26 to 30 | Python, Go, Rust and Git; large disks; local models; packages; information flow |
+| 31 to 33 | Assistant from question to file; desktop and app sandbox; all drivers and file systems, undo, teams, small build |
 
-- **Contributing Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
-- **Security Policy**: [SECURITY.md](SECURITY.md)
-- **Code of Conduct**: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- **Roadmap & Good First Issues**: [docs/ROADMAP.md](docs/ROADMAP.md)
-- **Third-Party Licenses**: [THIRD_PARTY.md](THIRD_PARTY.md)
+Other checks:
 
----
+| Command | Checks |
+|:---|:---|
+| `tools/mutation_check.sh` | Turns off 42 protections one at a time; the tests must notice each |
+| `tools/canary_bugs.sh` | Adds 6 bugs on purpose; the tests must find each |
+| `python3 tools/syscall_policy_audit.py` | Every system call has a security rule |
+| `python3 tools/test_sysfuzz.py`, `tools/packet_fuzz.py` | Random system calls and network packets |
 
-## 📄 License
-MyOS is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
+GitHub builds MyOS and runs a shorter set for each pull request into `main`, and the full suite every night.
 
-### R1 information-flow development
+## Limits
 
-The initial kernel IFC implementation tracks monotone process taint and propagates labels across pipes, Unix sockets and tmpfs I/O, with an audited direct-network gate for tainted agents. [Current rules, tests and coverage limits](docs/flow_control.md) and the [AgentDojo integration assessment](docs/benchmark.md) detail the development status.
+- Tested only in QEMU, never on a real computer
+- One processor core, and one user
+- The system disk is FAT: no symbolic links, owners or permissions there (`/tmp` has them)
+- No glibc, so most ready-made Linux desktop programs do not run
+- No web browser, IPv6 or Wi-Fi
+- DHCP addresses are not renewed
+- After a power cut the FAT disk may need a check with `fsck.fat`
+- The ATA driver sees only the first 512 MB of a disk; use virtio, SATA or NVMe for the 4 GB image
+
+## Source layout
+
+| Folder | Contents |
+|:---|:---|
+| [`boot/`](boot) | Start-up code, interrupt entry, linker script |
+| [`src/`](src) | Kernel; [`drivers/`](src/drivers), [`fs/`](src/fs) and [`net/`](src/net) inside |
+| [`libmyos/`](libmyos) | System library and headers for MyOS programs |
+| [`userland/`](userland) | Shell, commands, daemons, desktop, apps, and libraries for windows, graphics, JSON, TLS and the bus |
+| [`tools/`](tools) | Build scripts, host bridge, tests |
+| [`ports/`](ports) | Package recipes |
+| [`examples/`](examples), [`demo/`](demo) | Example app, demos |
+| [`docs/`](docs) | Documentation and raw test results |
+
+## Documentation
+
+| Topic | Read |
+|:---|:---|
+| Using it | [Assistant](docs/assistant.md) · [Apps](docs/apps.md) · [Packages](docs/packages.md) · [Demos](docs/demos.md) |
+| Agents | [Kernel agents](docs/agents.md) · [Undo, teams, standing agents](docs/agentic.md) · [Intent bus](docs/intent_bus.md) · [Models](docs/model_daemon.md) · [Memory and search](docs/agent_memory.md) · [Desktop control](docs/agent_desktop.md) |
+| Security | [Security model](docs/security_model.md) · [Information flow](docs/flow_control.md) · [Network gateway](docs/netd.md) |
+| System | [Drivers and file systems](docs/drivers.md) · [Small build](docs/tiny.md) · [Memory](docs/memory.md) · [IPC](docs/ipc.md) · [Networking](docs/networking.md) · [Linux compatibility](docs/linux_compat.md) · [Performance](docs/performance.md) |
+| Graphics | [Graphics](docs/graphics.md) · [Windows](docs/window_system.md) |
+| Project | [Roadmap](docs/ROADMAP.md) · [Test sessions](docs/testing.md) · [Porting notes](docs/porting_notes.md) |
+
+Some older pages still describe earlier versions of MyOS. Where they differ from this page, this page is newer.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Start with the [contributing guide](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md) and the [good first issues](docs/ROADMAP.md#-good-first-issues-for-new-contributors). Report security problems as described in [SECURITY.md](SECURITY.md).
+
+## Related work
+
+Some ideas follow other open work: scheduling model calls from *AIOS* ([arXiv 2403.16971](https://arxiv.org/abs/2403.16971)), agents on a schedule from *OpenFang*, and rolling back what agents did from *Crab* ([arXiv 2604.28138](https://arxiv.org/abs/2604.28138)) and *DeltaBox* ([arXiv 2605.22781](https://arxiv.org/abs/2605.22781)). The code is our own.
+
+## License
+
+MyOS is under the [MIT License](LICENSE). It includes Newlib, Lua, BearSSL, stb and other open-source software under their own licenses: see [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -2,6 +2,8 @@
 #include "virtio_blk.h"
 #include "fat16.h"
 #include "ata.h"
+#include "io.h"
+#include "block.h"
 #include "kheap.h"
 #include "kmutex.h"
 #include "scheduler.h"
@@ -17,6 +19,7 @@ static blkdev_ops_t s_active_ops;
 static blkdev_ops_t s_ata_ops;
 static kmutex_t s_ata_lock;
 static int s_is_virtio = 0;
+static int s_is_dma = 0;
 
 static int ata_blk_read(uint64_t lba, uint32_t count, void* buf) {
     if (!buf || count == 0 || count > BLKDEV_MAX_SECTORS) return -EINVAL;
@@ -60,6 +63,99 @@ static int ata_blk_flush(void) {
     return rc;
 }
 
+/* Is there a disk behind the legacy ports? An absent drive has a status of 0, absent ports read 0xFF. */
+static int ata_present(void) {
+    outb(0x1F6, 0xE0);
+    uint8_t status = 0;
+    for (int i = 0; i < 5; i++) status = inb(0x1F7); /* valid 400 ns after the selection */
+    if (status == 0 || status == 0xFF) return 0;
+    uint8_t* sector = kmalloc(BLKDEV_SECTOR_SIZE);
+    int ok = sector && ata_read_sector(0, sector) == 0;
+    kfree(sector);
+    return ok;
+}
+
+static int root_read(uint64_t lba, uint32_t count, void* buf) {
+    return block_root_io(lba, count, buf, 0);
+}
+
+static int root_write(uint64_t lba, uint32_t count, const void* buf) {
+    return block_root_io(lba, count, 0, buf);
+}
+
+static int root_flush(void) {
+    return block_flush(block_find(s_active_ops.name));
+}
+
+/* 0: no FAT file system, 1: some FAT file system, 2: one with the label of a MyOS disk */
+static int fat_kind(block_device_t* dev, uint8_t* s) {
+    if (block_read(dev, 0, s, 512) != 0 || s[510] != 0x55 || s[511] != 0xAA) return 0;
+    if (s[11] != 0 || s[12] != 2 || s[13] == 0 || (s[14] | s[15]) == 0 || s[16] == 0) return 0;
+    const uint8_t* label = (s[22] | s[23]) ? s + 43 : s + 71; /* FAT16, FAT32 */
+    return memcmp(label, "MYOS       ", 11) == 0 ? 2 : 1;
+}
+
+/* The value of root= on the command line, without /dev/ */
+static int root_option(char* out, size_t cap) {
+    extern const char* kernel_get_cmdline(void);
+    const char* c = kernel_get_cmdline();
+    for (int i = 0; c[i]; i++) {
+        if ((i > 0 && c[i - 1] != ' ') || strncmp(c + i, "root=", 5) != 0) continue;
+        const char* v = c + i + 5;
+        if (strncmp(v, "/dev/", 5) == 0) v += 5;
+        size_t n = 0;
+        while (v[n] > ' ' && n + 1 < cap) { out[n] = v[n]; n++; }
+        out[n] = '\0';
+        return n > 0;
+    }
+    return 0;
+}
+
+void blkdev_late_init(void) {
+    if (s_active_ops.read) return;
+    char wanted[16];
+    block_device_t* root = 0;
+    uint8_t* sector = kmalloc(BLKDEV_SECTOR_SIZE);
+    if (sector && root_option(wanted, sizeof(wanted))) {
+        root = block_find(wanted);
+        if (!root) kprintf("[blkdev] root=%s: no such disk\n", wanted);
+    } else if (sector) {
+        /*
+         * A disk with the MyOS label wins. Any other FAT file system is accepted only if it fills
+         * a whole disk: a FAT partition is probably the boot partition of another system.
+         */
+        int best = 0;
+        block_device_t* d;
+        for (int i = 0; (d = block_at(i)) != 0; i++) {
+            if ((d->parent ? d->parent : d)->max_sectors == 0) continue;
+            int kind = fat_kind(d, sector);
+            if (kind > best && (kind == 2 || !d->parent)) {
+                best = kind;
+                root = d;
+            }
+        }
+    }
+    kfree(sector);
+    if (root) {
+        int read_only = root->read_only, rc = block_use_as_root(root);
+        if (rc == 0) {
+            s_active_ops.name = root->name;
+            s_active_ops.capacity_sectors = root->sectors;
+            s_active_ops.max_sectors = BLKDEV_MAX_SECTORS;
+            s_active_ops.read_only = read_only;
+            s_active_ops.read = root_read;
+            s_active_ops.write = root_write;
+            s_active_ops.flush = root_flush;
+            s_is_dma = 1;
+            kprintf("[blkdev] Root disk: %s (%lu MB)\n", root->name, (unsigned long)(root->sectors / 2048));
+            return;
+        }
+        kprintf("[blkdev] %s cannot be the root disk (%d)\n", root->name, rc);
+    }
+    s_active_ops = s_ata_ops;
+    kprintf("[blkdev] No root disk found\n");
+}
+
 void blkdev_init(int force_ata) {
     kmutex_init(&s_ata_lock, "ata_pio");
     s_ata_ops.name = "ata-pio";
@@ -75,7 +171,7 @@ void blkdev_init(int force_ata) {
         memset(&vops, 0, sizeof(vops));
         if (virtio_blk_init(&vops) == 0) {
             s_active_ops = vops;
-            s_is_virtio = 1;
+            s_is_virtio = s_is_dma = 1;
             kprintf("[blkdev] Active block driver: %s (%lu MB, max %u KB/req, IRQ-driven DMA)\n",
                     s_active_ops.name,
                     (unsigned long)((s_active_ops.capacity_sectors * 512ULL) / (1024ULL * 1024ULL)),
@@ -84,6 +180,10 @@ void blkdev_init(int force_ata) {
         }
     }
 
+    if (!force_ata && !ata_present()) {
+        kprintf("[blkdev] No virtio or ATA disk, waiting for other drivers\n");
+        return;
+    }
     s_active_ops = s_ata_ops;
     s_is_virtio = 0;
     kprintf("[blkdev] Active block driver: %s (fallback)\n", s_active_ops.name);
@@ -115,6 +215,7 @@ const char* blkdev_name(void) { return s_active_ops.name ? s_active_ops.name : "
 uint64_t blkdev_capacity_sectors(void) { return s_active_ops.capacity_sectors; }
 uint32_t blkdev_max_sectors(void) { return s_active_ops.max_sectors; }
 int blkdev_is_virtio(void) { return s_is_virtio; }
+int blkdev_is_dma(void) { return s_is_dma; }
 
 int blkdev_run_malformed_fuzz(void) {
     uint8_t* tmp = (uint8_t*) kmalloc(4096);

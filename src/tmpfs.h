@@ -8,7 +8,7 @@
 #include "agent.h"
 
 #define TMPFS_MAX_BLOCKS 16
-#define TMPFS_PAGES_PER_BLOCK 1024 /* 1024 * 4KB = 4MB per block, up to 64MB per file */
+#define TMPFS_PAGES_PER_BLOCK CONFIG_TMPFS_BLOCK /* times 16 blocks and 4 KB: the largest file */
 
 typedef enum {
     TMPFS_NODE_REG = 1,

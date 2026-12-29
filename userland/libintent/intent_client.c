@@ -211,6 +211,31 @@ static int recv_reply(int fd, uint32_t call_id, struct intent_header* hdr, char*
     }
 }
 
+/* A skill can be called as soon as it is registered, so calls may arrive while the provider
+ * still registers the next one. They are kept here for intent_serve_one(). */
+#define MAX_EARLY 8
+static struct {
+    struct intent_header hdr;
+    char* body;
+} s_early[MAX_EARLY];
+static int s_num_early;
+
+static void keep_early(const struct intent_header* hdr, const char* body) {
+    char* copy = s_num_early < MAX_EARLY ? strdup(body) : NULL;
+    if (!copy) return; /* the caller gets a timeout from the bus */
+    s_early[s_num_early].hdr = *hdr;
+    s_early[s_num_early++].body = copy;
+}
+
+static bool take_early(struct intent_header* hdr, char* body, size_t cap) {
+    if (s_num_early == 0) return false;
+    *hdr = s_early[0].hdr;
+    snprintf(body, cap, "%s", s_early[0].body);
+    free(s_early[0].body);
+    memmove(&s_early[0], &s_early[1], sizeof(s_early[0]) * (size_t)--s_num_early);
+    return true;
+}
+
 int intent_register_skill(int fd, const char* name, const char* description,
                           const char* input_schema_json, const char* output_schema_json,
                           bool sensitive, intent_skill_handler_t handler, void* udata) {
@@ -256,9 +281,11 @@ int intent_register_skill(int fd, const char* name, const char* description,
     }
 
     struct intent_header rh;
-    char resp[1024];
-    if (recv_frame(fd, &rh, resp, sizeof(resp), INTENT_DEFAULT_TIMEOUT) < 0) {
-        return -1;
+    static char resp[INTENT_MAX_MSG_LEN];
+    for (;;) {
+        if (recv_frame(fd, &rh, resp, sizeof(resp), INTENT_DEFAULT_TIMEOUT) < 0) return -1;
+        if (rh.type != INTENT_MSG_CALL_FORWARD) break;
+        keep_early(&rh, resp);
     }
 
     static json_doc_t s_reg_doc;
@@ -310,127 +337,132 @@ int intent_unregister_skill(int fd, const char* name) {
     return 0;
 }
 
+int intent_reply(int fd, uint32_t call_id, bool ok, const char* text) {
+    static char resp_body[INTENT_MAX_MSG_LEN];
+    json_buf_t jb;
+    for (int pass = 0; pass < 2; pass++) {
+        json_buf_init(&jb, resp_body, sizeof(resp_body) - sizeof(struct intent_header));
+        json_buf_obj_start(&jb);
+        json_buf_obj_key(&jb, "call_id");
+        json_buf_append_int(&jb, call_id);
+        json_buf_obj_key(&jb, "ok");
+        json_buf_append_bool(&jb, ok);
+        json_buf_obj_key(&jb, ok ? "result" : "error");
+        if (ok && (text[0] == '{' || text[0] == '[' || text[0] == '"')) json_buf_append_raw(&jb, text, strlen(text));
+        else json_buf_append_str(&jb, text);
+        json_buf_obj_end(&jb);
+        if (!jb.error) break;
+        ok = false;
+        text = "Result too large";
+    }
+    return send_frame(fd, INTENT_MSG_RESULT, call_id, resp_body, jb.len);
+}
+
+static uint32_t s_current_call;
+
+int intent_pending(void) {
+    return s_num_early;
+}
+
+uint32_t intent_current_call(void) {
+    return s_current_call;
+}
+
 int intent_serve(int fd) {
     if (fd < 0) return -1;
     s_serve_running = 1;
-
-    static char body[INTENT_MAX_MSG_LEN];
-
     while (s_serve_running) {
-        struct intent_header hdr;
-        int rc = recv_frame(fd, &hdr, body, sizeof(body), 500);
-        if (rc == -ETIMEDOUT) continue;
+        int rc = intent_serve_one(fd, 500);
+        if (rc < 0 && rc != -ETIMEDOUT) return -1;
+    }
+    return 0;
+}
+
+int intent_serve_one(int fd, int timeout_ms) {
+    static char body[INTENT_MAX_MSG_LEN];
+    struct intent_header hdr;
+    if (!take_early(&hdr, body, sizeof(body))) {
+        int rc = recv_frame(fd, &hdr, body, sizeof(body), timeout_ms);
+        if (rc == -ETIMEDOUT) return rc;
         if (rc < 0) return -1;
+    }
 
-        if (hdr.type == INTENT_MSG_CALL_FORWARD) {
-            static json_doc_t doc;
-            json_err_t perr = json_parse(&doc, body, strlen(body));
-            if (perr != JSON_ERR_OK) {
-                /* Answer, so the caller does not wait for its timeout */
-                char fail[160];
-                int fl = snprintf(fail, sizeof(fail), "{\"call_id\":%u,\"ok\":false,\"error\":\"Request rejected: %s\"}",
-                                  (unsigned int)hdr.call_id, json_strerror(perr));
-                send_frame(fd, INTENT_MSG_RESULT, hdr.call_id, fail, (size_t)fl);
-                continue;
-            }
+    if (hdr.type == INTENT_MSG_CALL_FORWARD) {
+        static json_doc_t doc;
+        json_err_t perr = json_parse(&doc, body, strlen(body));
+        if (perr != JSON_ERR_OK) {
+            /* Answer, so the caller does not wait for its timeout */
+            char fail[160];
+            int fl = snprintf(fail, sizeof(fail), "{\"call_id\":%u,\"ok\":false,\"error\":\"Request rejected: %s\"}",
+                              (unsigned int)hdr.call_id, json_strerror(perr));
+            send_frame(fd, INTENT_MSG_RESULT, hdr.call_id, fail, (size_t)fl);
+            return 0;
+        }
 
-            int call_id = 0;
-            json_obj_get_int(doc.root, "call_id", &call_id);
-            int caller_agent = 0;
-            json_obj_get_int(doc.root, "caller_agent", &caller_agent);
-            int caller_pid = 0;
-            json_obj_get_int(doc.root, "caller_pid", &caller_pid);
-            s_current_caller_agent = caller_agent;
-            s_current_caller_pid = caller_pid;
-            const char* princ = json_obj_get_str(doc.root, "caller_principal");
-            if (princ) {
-                strncpy(s_current_caller_principal, princ, sizeof(s_current_caller_principal) - 1);
-                s_current_caller_principal[sizeof(s_current_caller_principal) - 1] = '\0';
-            } else {
-                s_current_caller_principal[0] = '\0';
-            }
+        int call_id = 0;
+        json_obj_get_int(doc.root, "call_id", &call_id);
+        int caller_agent = 0;
+        json_obj_get_int(doc.root, "caller_agent", &caller_agent);
+        int caller_pid = 0;
+        json_obj_get_int(doc.root, "caller_pid", &caller_pid);
+        s_current_call = (uint32_t)call_id;
+        s_current_caller_agent = caller_agent;
+        s_current_caller_pid = caller_pid;
+        const char* princ = json_obj_get_str(doc.root, "caller_principal");
+        if (princ) {
+            strncpy(s_current_caller_principal, princ, sizeof(s_current_caller_principal) - 1);
+            s_current_caller_principal[sizeof(s_current_caller_principal) - 1] = '\0';
+        } else {
+            s_current_caller_principal[0] = '\0';
+        }
 
-            const char* skill_name = json_obj_get_str(doc.root, "skill");
-            const json_val_t* args_val = json_obj_get(doc.root, "args");
+        const char* skill_name = json_obj_get_str(doc.root, "skill");
+        const json_val_t* args_val = json_obj_get(doc.root, "args");
 
-            /* Find handler */
-            local_skill_t* sk = NULL;
-            if (skill_name) {
-                for (int i = 0; i < s_num_skills; i++) {
-                    if (s_skills[i].active && strcmp(s_skills[i].name, skill_name) == 0) {
-                        sk = &s_skills[i];
-                        break;
-                    }
+        /* Find handler */
+        local_skill_t* sk = NULL;
+        if (skill_name) {
+            for (int i = 0; i < s_num_skills; i++) {
+                if (s_skills[i].active && strcmp(s_skills[i].name, skill_name) == 0) {
+                    sk = &s_skills[i];
+                    break;
                 }
             }
+        }
 
-            static char result_buf[INTENT_MAX_MSG_LEN - 256];
-            static char err_buf[256];
-            result_buf[0] = '\0';
-            err_buf[0] = '\0';
+        static char result_buf[INTENT_MAX_MSG_LEN - 256];
+        static char err_buf[256];
+        result_buf[0] = '\0';
+        err_buf[0] = '\0';
 
-            int handler_rc = -1;
-            if (sk && sk->handler) {
-                /* Format args as JSON string */
-                static char args_str[INTENT_MAX_MSG_LEN];
-                if (args_val && args_val->type == JSON_TYPE_STRING) {
-                    strncpy(args_str, args_val->u.str.ptr, sizeof(args_str) - 1);
-                    args_str[sizeof(args_str) - 1] = '\0';
-                } else if (args_val) {
-                    const char* raw_args = strstr(body, "\"args\":");
-                    if (raw_args) {
-                        raw_args += 7;
-                        while (*raw_args == ' ') raw_args++;
-                        extract_json_value(raw_args, args_str, sizeof(args_str));
-                    } else {
-                        strcpy(args_str, "{}");
-                    }
+        int handler_rc = -1;
+        if (sk && sk->handler) {
+            /* Format args as JSON string */
+            static char args_str[INTENT_MAX_MSG_LEN];
+            if (args_val && args_val->type == JSON_TYPE_STRING) {
+                strncpy(args_str, args_val->u.str.ptr, sizeof(args_str) - 1);
+                args_str[sizeof(args_str) - 1] = '\0';
+            } else if (args_val) {
+                const char* raw_args = strstr(body, "\"args\":");
+                if (raw_args) {
+                    raw_args += 7;
+                    while (*raw_args == ' ') raw_args++;
+                    extract_json_value(raw_args, args_str, sizeof(args_str));
                 } else {
                     strcpy(args_str, "{}");
                 }
-
-                handler_rc = sk->handler(skill_name, args_str, result_buf, sizeof(result_buf),
-                                         err_buf, sizeof(err_buf), sk->udata);
             } else {
-                snprintf(err_buf, sizeof(err_buf), "Skill not found or inactive");
+                strcpy(args_str, "{}");
             }
 
-            /* Send RESULT back to daemon */
-            static char resp_body[INTENT_MAX_MSG_LEN];
-            json_buf_t jb;
-            json_buf_init(&jb, resp_body, sizeof(resp_body));
-            json_buf_obj_start(&jb);
-            json_buf_obj_key(&jb, "call_id");
-            json_buf_append_int(&jb, call_id);
-            json_buf_obj_key(&jb, "ok");
-            json_buf_append_bool(&jb, handler_rc == 0);
-
-            if (handler_rc == 0) {
-                json_buf_obj_key(&jb, "result");
-                if (result_buf[0] == '{' || result_buf[0] == '[' || result_buf[0] == '"') {
-                    json_buf_append_raw(&jb, result_buf, strlen(result_buf));
-                } else {
-                    json_buf_append_str(&jb, result_buf);
-                }
-            } else {
-                json_buf_obj_key(&jb, "error");
-                json_buf_append_str(&jb, err_buf[0] ? err_buf : "Execution failed");
-            }
-            json_buf_obj_end(&jb);
-
-            if (jb.error) {
-                json_buf_init(&jb, resp_body, sizeof(resp_body));
-                json_buf_obj_start(&jb);
-                json_buf_obj_key(&jb, "call_id");
-                json_buf_append_int(&jb, call_id);
-                json_buf_obj_key(&jb, "ok");
-                json_buf_append_bool(&jb, false);
-                json_buf_obj_key(&jb, "error");
-                json_buf_append_str(&jb, "Result too large");
-                json_buf_obj_end(&jb);
-            }
-            send_frame(fd, INTENT_MSG_RESULT, (uint32_t)call_id, resp_body, jb.len);
+            handler_rc = sk->handler(skill_name, args_str, result_buf, sizeof(result_buf),
+                                     err_buf, sizeof(err_buf), sk->udata);
+        } else {
+            snprintf(err_buf, sizeof(err_buf), "Skill not found or inactive");
         }
+
+        const char* text = handler_rc == 0 ? result_buf : err_buf[0] ? err_buf : "Execution failed";
+        if (handler_rc != INTENT_DEFERRED) intent_reply(fd, (uint32_t)call_id, handler_rc == 0, text);
     }
     return 0;
 }

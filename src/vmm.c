@@ -237,6 +237,29 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_
     return 0;
 }
 
+uint64_t vmm_resident_pages(address_space_t* as) {
+    uint64_t quarters = 0; /* a private page counts 4, one shared by two 2, by more 0 or 1 */
+    if (!as->pml4) return 0;
+    for (int a = 0; a < 256; a++) {
+        if (!(as->pml4[a] & PAGE_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*) P2V(as->pml4[a] & ~0xFFFULL);
+        for (int b = 0; b < 512; b++) {
+            if (!(pdpt[b] & PAGE_PRESENT)) continue;
+            uint64_t* pd = (uint64_t*) P2V(pdpt[b] & ~0xFFFULL);
+            for (int c = 0; c < 512; c++) {
+                if (!(pd[c] & PAGE_PRESENT)) continue;
+                uint64_t* pt = (uint64_t*) P2V(pd[c] & ~0xFFFULL);
+                for (int d = 0; d < 512; d++) {
+                    if (!(pt[d] & PAGE_PRESENT)) continue;
+                    uint16_t users = pmm_refcount(pt[d] & ~0xFFFULL & ~(1ULL << 63));
+                    if (users) quarters += 4 / users;
+                }
+            }
+        }
+    }
+    return quarters / 4;
+}
+
 uint64_t vmm_virt_to_phys(address_space_t* as, uint64_t vaddr) {
     if (!as || !as->pml4) return 0;
 

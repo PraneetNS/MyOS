@@ -12,6 +12,7 @@
 #include <kit.h>
 #include <agent.h>
 #include "include/sysinfo.h"
+#include "include/undo_client.h"
 
 #define MAX_ITEMS 200
 enum { USER, REPLY, ACTION, PROBLEM };
@@ -27,6 +28,8 @@ static int s_to = -1, s_from = -1;   /* goals and status, see agentrun --session
 static int s_out = -1;               /* what agentrun prints */
 static pid_t s_pid = -1;
 static bool s_can_edit;
+static int s_undo_agent, s_undo_owner; /* the run whose changes the undo button takes back */
+static bool s_changed;                 /* it has changed files */
 static char s_draft[1500];
 
 static void add_item(int kind, const char* text) {
@@ -45,6 +48,9 @@ static void add_item(int kind, const char* text) {
 static void add_line(const char* line) {
     if (strncmp(line, "  > ", 4) == 0) {
         add_item(ACTION, line + 4);
+        static const char* changing[] = { "fs.write", "fs.move", "fs.delete", "fs.mkdir", "agent.spawn" };
+        for (size_t i = 0; i < sizeof(changing) / sizeof(changing[0]); i++)
+            if (strncmp(line + 4, changing[i], strlen(changing[i])) == 0) s_changed = true;
         return;
     }
     if (strncmp(line, "    not done: ", 14) == 0) {
@@ -95,7 +101,7 @@ static bool start_agent(void) {
         execl("/bin/agentrun.elf", "agentrun", "assistant", "--session", in_s, out_s, "--tokens", "200000",
               "--fs-read", "/home", "--fs-read", "/proc", "--fs-read", "/share", "--fs-read", "/tmp",
               "--fs-write", s_can_edit ? "/home" : "/home/out",
-              "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.", "--bus-call", "app.", (char*)NULL);
+              "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.", "--bus-call", "app.", "--helpers", (char*)NULL);
         _exit(127);
     }
     close(to[0]);
@@ -151,8 +157,13 @@ static int read_agent(void) {
             }
             status[slen] = '\0';
             slen = 0;
-            if (status[0] == 'A') s_agent = atoi(status + 2);
-            else done = true;
+            if (status[0] == 'A') {
+                s_agent = s_undo_agent = atoi(status + 2);
+                s_undo_owner = (int)s_pid; /* agentrun creates its own kernel agent */
+                s_changed = false;
+            } else {
+                done = true;
+            }
         }
     }
     if (n == 0) gone = true;
@@ -178,6 +189,28 @@ static int read_agent(void) {
         news = 1;
     }
     return news;
+}
+
+static void undo_line(const undo_item_t* it, bool ok, const char* text, void* arg) {
+    (void)arg;
+    char line[700];
+    if (ok) snprintf(line, sizeof(line), "Undone: %s %s", it->change, it->path);
+    else snprintf(line, sizeof(line), "Not undone: %s %s (%.300s)", it->change, it->path, text);
+    add_item(ok ? ACTION : PROBLEM, line);
+}
+
+/* Take back what this session and its helpers did to files, except where the user has worked since */
+static void undo_changes(void) {
+    char what[64], err[256] = "The system is not ready.";
+    int done = 0, bus = intent_connect();
+    snprintf(what, sizeof(what), "\"agent\":%d,\"owner\":%d", s_undo_agent, s_undo_owner);
+    int failed = bus < 0 ? -1 : undo_all(bus, what, false, &done, undo_line, NULL, err, sizeof(err));
+    if (bus >= 0) intent_close(bus);
+    if (failed < 0) add_item(PROBLEM, err);
+    else if (done + failed == 0) add_item(ACTION, "There is nothing to undo.");
+    if (failed > 0) add_item(PROBLEM, "Files that changed since were left alone. To undo those too, run: undoctl undo last --force");
+    s_changed = false;
+    s_follow = 1;
 }
 
 static int draw_item(kit_t* k, const item_t* it, int x, int y, int w, int draw) {
@@ -220,6 +253,8 @@ static void draw(kit_t* k) {
     int total = 0;
     for (int i = 0; i < s_count; i++) total += draw_item(k, &s_items[i], 0, 0, w, 0);
     if (s_busy) total += 26;
+    bool can_undo = s_changed && !s_busy;
+    if (can_undo) total += 42;
     int view = bottom - top, most = total + 10 > view ? total + 10 - view : 0;
     if (k->wheel > 0) s_follow = 0;
     if (s_follow) s_scroll = most;
@@ -228,6 +263,10 @@ static void draw(kit_t* k) {
     int y = top + 10 - s_scroll;
     for (int i = 0; i < s_count; i++) y += draw_item(k, &s_items[i], m, y, w, 1);
     if (s_busy) kit_text(k, m, y, KIT_SMALL, KIT_MUTED, "Working...");
+    if (can_undo && kit_button(k, m, y, 130, 32, "Undo changes", KIT_PLAIN)) {
+        undo_changes();
+        kit_redraw(k);
+    }
     kit_scroll_end(k);
     if (s_count == 0) {
         kit_text(k, m, top + 30, KIT_TITLE, KIT_TEXT, "What can I do for you?");

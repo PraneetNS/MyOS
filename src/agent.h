@@ -3,11 +3,14 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "config.h"
 
-#define MAX_AGENTS 32
+#define MAX_AGENTS CONFIG_AGENTS
 #define MAX_PATH_RULES 8
 #define MAX_PATH_PREFIX_LEN 64
 #define AGENT_NAME_MAX 32
+#define AGENT_MAX_DEPTH 3   /* an agent, its helpers, and their helpers */
+#define AGENT_MAX_HELPERS 4 /* running helpers per agent */
 
 /* Capability bitmask flags */
 #define CAP_FS_READ         (1 << 0)
@@ -164,7 +167,7 @@ typedef struct __attribute__((packed)) {
     uint8_t hash[32];
 } audit_entry_t;
 
-#define AUDIT_RING_SIZE_BYTES 65536
+#define AUDIT_RING_SIZE_BYTES CONFIG_AUDIT_RING
 #define MAX_AUDIT_ENTRIES (AUDIT_RING_SIZE_BYTES / sizeof(audit_entry_t))
 
 /* Kernel definitions */
@@ -209,7 +212,10 @@ void agent_proc_exited(int agent_id);
 int agent_check_access(struct process* p, uint32_t cap_bit, const char* path, const char* op_name);
 int agent_is_runnable(int agent_id);
 void agent_audit_log(int agent_id, uint32_t event_type, const char* detail);
-int agent_audit_read(uint32_t offset, uint8_t* buf, uint32_t count);
+/* The log as text, from entry number first on. A reader keeps the first it began with: newer
+ * entries push older ones out, and a moving start would make it skip lines. */
+uint32_t agent_audit_first(void);
+int agent_audit_read(uint32_t first, uint32_t offset, uint8_t* buf, uint32_t count);
 uint32_t agent_audit_size(void);
 agent_t* agent_get_by_id(int id);
 const char* agent_event_name(uint32_t event_type);

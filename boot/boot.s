@@ -14,6 +14,7 @@ header_start:
     .long HEADER_LEN
     .long CHECKSUM
 
+.ifndef TINY
     /* Framebuffer request tag (type 5) */
     .align 8
     .word 5    /* type: MULTIBOOT_HEADER_TAG_FRAMEBUFFER */
@@ -22,6 +23,7 @@ header_start:
     .long 1024 /* width */
     .long 768  /* height */
     .long 32   /* depth */
+.endif
 
     /* end tag */
     .align 8
@@ -37,6 +39,13 @@ header_end:
 boot_pml4:
     .skip 4096
 
+.ifdef TINY
+/* One table serves all three: the ranges use different entries (0, 0..63 and 510) */
+boot_pdpt_identity:
+boot_pdpt_physmap:
+boot_pdpt_kernel:
+    .skip 4096
+.else
 .global boot_pdpt_identity
 boot_pdpt_identity:
     .skip 4096
@@ -48,15 +57,18 @@ boot_pdpt_physmap:
 .global boot_pdpt_kernel
 boot_pdpt_kernel:
     .skip 4096
+.endif
 
 .global boot_pd_kernel
 boot_pd_kernel:
     .skip 4096
 
+.ifndef TINY
 /* Direct map 1GB pages PDs for up to 8GB */
 .global boot_pd_physmap
 boot_pd_physmap:
     .skip 4096 * 8
+.endif
 
 /* 64-bit GDT in boot_data */
 .section .boot_data, "aw"
@@ -247,10 +259,14 @@ higher_half_64:
 5:  hlt
     jmp 5b
 
-/* --- Kernel Stack (32KB) in higher-half .bss --- */
+/* --- Boot stack in higher-half .bss, used until the scheduler starts --- */
 .section .bss
 .align 16
 stack_bottom:
+.ifdef TINY
+    .skip 8192
+.else
     .skip 32768
+.endif
 .global stack_top
 stack_top:

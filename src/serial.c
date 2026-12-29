@@ -114,8 +114,18 @@ static void print_number(void (*put_func)(char), uint64_t n, int base, int is_si
     }
 }
 
-static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
+/* For "%-16s": counts what a conversion prints, to fill up behind it. All callers have interrupts off. */
+static void (*s_counted_put)(char);
+static int s_counted;
+
+static void put_counted(char c) {
+    s_counted++;
+    s_counted_put(c);
+}
+
+static void kvprintf(void (*out)(char), const char* fmt, va_list args) {
     for (size_t i = 0; fmt[i] != '\0'; i++) {
+        void (*put_func)(char) = out;
         if (fmt[i] != '%') {
             put_func(fmt[i]);
             continue;
@@ -126,6 +136,8 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
 
         char pad = ' ';
         int width = 0;
+        int left = fmt[i] == '-';
+        if (left) i++;
         if (fmt[i] == '0') {
             pad = '0';
             i++;
@@ -135,6 +147,14 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
             i++;
         }
         if (fmt[i] == '\0') break;
+        int fill = left ? width : 0;
+        if (left) {
+            width = 0;
+            pad = ' ';
+            s_counted = 0;
+            s_counted_put = out;
+            put_func = put_counted;
+        }
 
         int is_long = 0;
         if (fmt[i] == 'l') {
@@ -159,6 +179,9 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
             case 's': {
                 const char* str = va_arg(args, const char*);
                 if (!str) str = "(null)";
+                int len = 0;
+                while (len < width && str[len]) len++;
+                for (; len < width; len++) put_func(' ');
                 while (*str) put_func(*str++);
                 break;
             }
@@ -208,10 +231,11 @@ static void kvprintf(void (*put_func)(char), const char* fmt, va_list args) {
                 break;
             }
         }
+        for (; fill > s_counted; fill--) out(' ');
     }
 }
 
-void serial_printf(const char* fmt, ...) {
+void (serial_printf)(const char* fmt, ...) {
     uint64_t saved_eflags = irq_save();
 
     va_list args;
@@ -270,7 +294,7 @@ int ksnprintf(char* buf, size_t size, const char* fmt, ...) {
 
 /* --- COM2 (/dev/serial1) raw byte device --- */
 #define COM2 COM2_PORT
-#define SERIAL1_RX_BUF_SIZE 8192
+#define SERIAL1_RX_BUF_SIZE CONFIG_SERIAL1_BUFFER
 
 static uint8_t s_serial1_rx_buf[SERIAL1_RX_BUF_SIZE];
 static volatile uint32_t s_serial1_rx_head = 0;
@@ -290,13 +314,15 @@ static void serial1_callback(struct registers* regs) {
     (void) regs;
     int received = 0;
     while (inb(COM2 + 5) & 1) {
-        uint8_t c = (uint8_t) inb(COM2);
-        if (s_serial1_rx_count < SERIAL1_RX_BUF_SIZE) {
-            s_serial1_rx_buf[s_serial1_rx_head] = c;
-            s_serial1_rx_head = (s_serial1_rx_head + 1) % SERIAL1_RX_BUF_SIZE;
-            s_serial1_rx_count++;
-            received = 1;
+        if (s_serial1_rx_count >= SERIAL1_RX_BUF_SIZE) {
+            /* Leave the rest in the UART until serial1_read makes room. QEMU then holds the sender. */
+            outb(COM2 + 1, 0x00);
+            break;
         }
+        s_serial1_rx_buf[s_serial1_rx_head] = (uint8_t) inb(COM2);
+        s_serial1_rx_head = (s_serial1_rx_head + 1) % SERIAL1_RX_BUF_SIZE;
+        s_serial1_rx_count++;
+        received = 1;
     }
     if (received) {
         scheduler_wake_channel(&s_serial1_read_wait);
@@ -335,6 +361,7 @@ int serial1_read(uint8_t* buf, uint32_t count, int nonblock) {
                 s_serial1_rx_tail = (s_serial1_rx_tail + 1) % SERIAL1_RX_BUF_SIZE;
                 s_serial1_rx_count--;
             }
+            outb(COM2 + 1, 0x01); /* serial1_callback may have turned the interrupt off */
             serial1_irq_restore(f);
             return (int) n;
         }
