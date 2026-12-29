@@ -324,14 +324,15 @@ jobs:
           ./tools/canary_bugs.sh
 
       - name: Nightly High-Volume Syscall Fuzzing (100,000 calls, Fresh Seed)
-        timeout-minutes: 30
+        timeout-minutes: 15
         run: |
+          set -o pipefail # or tee would hide that the test failed
           mkdir -p stresslogs
           FUZZ_SEED=$(python3 -c 'import secrets; print(hex(secrets.randbelow(0xfffffffe) + 1))')
           echo "NIGHTLY_SYSFUZZ_SEED=$FUZZ_SEED" | tee stresslogs/sysfuzz_seed.txt
           echo "Reproduce locally: python3 tools/test_sysfuzz.py --iterations 100000 --seed $FUZZ_SEED"
           cp disk.img /tmp/sysfuzz_nightly.img
-          MYOS_DISK=/tmp/sysfuzz_nightly.img python3 tools/test_sysfuzz.py --iterations 100000 --seed "$FUZZ_SEED" --timeout 1500 | tee stresslogs/sysfuzz_nightly.log
+          MYOS_DISK=/tmp/sysfuzz_nightly.img python3 tools/test_sysfuzz.py --iterations 100000 --seed "$FUZZ_SEED" --timeout 600 | tee stresslogs/sysfuzz_nightly.log
           rm -f /tmp/sysfuzz_nightly.img
 
       - name: Nightly MYOS_STRESS=1 Race Campaign (Fresh Seeds)

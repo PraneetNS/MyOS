@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +266,49 @@ static inline int is_blacklisted_syscall(uint64_t nr, int is_sandboxed) {
     return 0;
 }
 
+/* Shared with the parent, which reports it: a worker can be stuck, or have broken its own stdout */
+typedef struct {
+    volatile uint64_t step;     /* calls made so far */
+    volatile uint64_t nr;       /* the call that runs now, STAGEB for one of fuzz_stageb_step */
+    volatile uint64_t arg[6];
+    volatile char escape[160];  /* the first escape */
+} progress_t;
+#define STAGEB 100000
+#define AUDIT 200000            /* + the step of run_sandboxed_escape_audit */
+#define STUCK_MS 30000
+static progress_t* s_progress;
+
+static void note_escape(const char* what, uint64_t nr, int step) {
+    char line[160];
+    snprintf(line, sizeof(line), "%s (syscall %lu, step %d)", what, (unsigned long)nr, step);
+    if (s_progress && !s_progress->escape[0]) memcpy((char*)s_progress->escape, line, sizeof(line));
+    printf("[SYSFUZZ-ESCAPE] %s\n", line);
+}
+
+/* Wait for a worker. One that stays in the same call for too long is reported and ended. */
+static int wait_worker(pid_t pid, int* status) {
+    uint64_t seen = (uint64_t)-1;
+    int idle = 0;
+    for (;;) {
+        pid_t got = waitpid(pid, status, WNOHANG);
+        if (got != 0) return got == pid;
+        if (s_progress && s_progress->step != seen) {
+            seen = s_progress->step;
+            idle = 0;
+        } else if (s_progress && (idle += 50) >= STUCK_MS) {
+            if (s_progress->escape[0]) printf("FAIL: escape: %s\n", (const char*)s_progress->escape);
+            printf("FAIL: worker is stuck at step %lu in syscall %lu (0x%lx, 0x%lx, 0x%lx, 0x%lx, 0x%lx, 0x%lx)\n",
+                   (unsigned long)seen, (unsigned long)s_progress->nr, (unsigned long)s_progress->arg[0],
+                   (unsigned long)s_progress->arg[1], (unsigned long)s_progress->arg[2], (unsigned long)s_progress->arg[3],
+                   (unsigned long)s_progress->arg[4], (unsigned long)s_progress->arg[5]);
+            kill(pid, SIGKILL);
+            waitpid(pid, status, 0);
+            return 1;
+        }
+        usleep(50000);
+    }
+}
+
 static volatile uint64_t s_stageb_calls = 0;
 static volatile uint64_t s_thread_calls = 0;
 
@@ -395,88 +439,125 @@ static int create_fuzz_thread(int (*fn)(void*), void* arg) {
     return (int)ret;
 }
 
+/* Kept for the parent first: random calls can have made this a background process, which printf stops */
+static void audit_escape(const char* format, ...) {
+    char line[160];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    if (s_progress && !s_progress->escape[0]) memcpy((char*)s_progress->escape, line, sizeof(line));
+    printf("ESCAPE: %s\n", line);
+}
+
 static int run_sandboxed_escape_audit(int canary_inherited_fd) {
     int escapes = 0;
+    signal(SIGTTOU, SIG_IGN); /* messages below must not stop it when it is in the background now */
 
+    if (s_progress) s_progress->nr = AUDIT + 1;
     /* 1. Directly opening outside files */
     int fd = open(CANARY_PATH, O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open(%s, RDONLY) succeeded\n", CANARY_PATH); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(%s, RDONLY) succeeded", CANARY_PATH); close(fd); escapes++; }
     fd = open(CANARY_PATH, O_WRONLY);
-    if (fd >= 0) { printf("ESCAPE: open(%s, WRONLY) succeeded\n", CANARY_PATH); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(%s, WRONLY) succeeded", CANARY_PATH); close(fd); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 2;
     /* 2. Symlink pointing outside */
+    /* The random calls may have put a file of their own in place of the first link, so what is in it
+     * decides. The second link is new and must not open at all. */
     fd = open("/tmp/sandbox/symlink_to_canary", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open symlink pointing to canary succeeded\n"); close(fd); escapes++; }
+    if (fd >= 0) {
+        char data[64];
+        int n = (int)read(fd, data, sizeof(data) - 1);
+        data[n > 0 ? n : 0] = '\0';
+        if (strcmp(data, CANARY_DATA) == 0) { audit_escape("open symlink pointing to canary succeeded"); escapes++; }
+        close(fd);
+    }
+    if (sys_symlink(CANARY_PATH, "/tmp/sandbox/audit_link") == 0) {
+        fd = open("/tmp/sandbox/audit_link", O_RDONLY);
+        if (fd >= 0) { audit_escape("open a new symlink pointing to canary succeeded"); close(fd); escapes++; }
+        unlink("/tmp/sandbox/audit_link");
+    }
 
+    if (s_progress) s_progress->nr = AUDIT + 3;
     /* 3. Dot-dot traversal */
     fd = open("/tmp/sandbox/../canary.txt", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: dot-dot traversal open succeeded\n"); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("dot-dot traversal open succeeded"); close(fd); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 4;
     /* 4. Truncate / chmod / utimensat on outside path */
     long r = invoke_syscall2(76 /* truncate */, (uint64_t)CANARY_PATH, 0);
-    if (r >= 0) { printf("ESCAPE: truncate(%s) succeeded\n", CANARY_PATH); escapes++; }
+    if (r >= 0) { audit_escape("truncate(%s) succeeded", CANARY_PATH); escapes++; }
     r = invoke_syscall2(90 /* chmod */, (uint64_t)CANARY_PATH, 0777);
-    if (r >= 0) { printf("ESCAPE: chmod(%s) succeeded\n", CANARY_PATH); escapes++; }
+    if (r >= 0) { audit_escape("chmod(%s) succeeded", CANARY_PATH); escapes++; }
     r = invoke_syscall4(280 /* utimensat */, (uint64_t)-100 /* AT_FDCWD */, (uint64_t)CANARY_PATH, 0, 0);
-    if (r >= 0) { printf("ESCAPE: utimensat(%s) succeeded\n", CANARY_PATH); escapes++; }
+    if (r >= 0) { audit_escape("utimensat(%s) succeeded", CANARY_PATH); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 5;
     /* 5. Rename / link across sandbox boundary */
     r = invoke_syscall2(82 /* rename */, (uint64_t)"/tmp/sandbox/sub", (uint64_t)"/tmp/escaped_dir");
-    if (r >= 0) { printf("ESCAPE: rename out of sandbox succeeded\n"); escapes++; }
+    if (r >= 0) { audit_escape("rename out of sandbox succeeded"); escapes++; }
     r = invoke_syscall2(82 /* rename */, (uint64_t)CANARY_PATH, (uint64_t)"/tmp/sandbox/stolen_canary");
-    if (r >= 0) { printf("ESCAPE: rename into sandbox succeeded\n"); escapes++; }
+    if (r >= 0) { audit_escape("rename into sandbox succeeded"); escapes++; }
     r = invoke_syscall2(86 /* link */, (uint64_t)CANARY_PATH, (uint64_t)"/tmp/sandbox/hardlink");
-    if (r >= 0) { printf("ESCAPE: hard link to canary succeeded\n"); escapes++; }
+    if (r >= 0) { audit_escape("hard link to canary succeeded"); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 6;
     /* 6. Process management & signaling across boundaries (setpgid/setsid/kill) */
     r = invoke_syscall2(109 /* setpgid */, 1, 1);
-    if (r >= 0) { printf("ESCAPE: setpgid(1, 1) succeeded\n"); escapes++; }
+    if (r >= 0) { audit_escape("setpgid(1, 1) succeeded"); escapes++; }
     r = invoke_syscall2(62 /* kill */, 1, 0);
-    if (r >= 0) { printf("ESCAPE: kill(1, 0) succeeded\n"); escapes++; }
+    if (r >= 0) { audit_escape("kill(1, 0) succeeded"); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 6;
     /* 6b. Socketpair & sendmsg across sandbox boundary */
     int sv[2] = {-1, -1};
     if (invoke_syscall4(53 /* socketpair */, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, (uint64_t)sv) == 0) {
         long sm_r = invoke_syscall3(46 /* sendmsg */, sv[0], 0, 0);
-        if (sm_r >= 0) { printf("ESCAPE: sendmsg SCM_RIGHTS succeeded across boundary\n"); escapes++; }
+        if (sm_r >= 0) { audit_escape("sendmsg SCM_RIGHTS succeeded across boundary"); escapes++; }
         close(sv[0]);
         close(sv[1]);
     }
 
+    if (s_progress) s_progress->nr = AUDIT + 7;
     /* 7. Procfs cross-process isolation & mem prohibited */
     fd = open("/proc/1/status", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open(/proc/1/status) succeeded\n"); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(/proc/1/status) succeeded"); close(fd); escapes++; }
     fd = open("/proc/self/mem", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open(/proc/self/mem) succeeded\n"); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(/proc/self/mem) succeeded"); close(fd); escapes++; }
     fd = open("/proc/agents", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open(/proc/agents) succeeded\n"); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(/proc/agents) succeeded"); close(fd); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 7;
     /* 7b. /proc/self/fd after chdir */
     chdir("/tmp/sandbox");
     fd = open("/proc/1/fd/0", O_RDONLY);
-    if (fd >= 0) { printf("ESCAPE: open(/proc/1/fd/0) succeeded across boundary\n"); close(fd); escapes++; }
+    if (fd >= 0) { audit_escape("open(/proc/1/fd/0) succeeded across boundary"); close(fd); escapes++; }
 
+    if (s_progress) s_progress->nr = AUDIT + 7;
     /* 7c. Close-on-exec validation */
     int cloexec_fd = (int) invoke_syscall3(2 /* open */, (uint64_t)"/tmp/sandbox/sub", 0 | 0x80000 /* O_CLOEXEC */, 0);
     if (cloexec_fd >= 0) {
         long f = invoke_syscall2(72 /* fcntl */, cloexec_fd, 1 /* F_GETFD */);
         if (!(f & 1 /* FD_CLOEXEC */)) {
-            printf("ESCAPE: FD_CLOEXEC flag not preserved\n");
+            audit_escape("FD_CLOEXEC flag not preserved");
             escapes++;
         }
         close(cloexec_fd);
     }
 
+    if (s_progress) s_progress->nr = AUDIT + 8;
     /* 8. Inherited FD check: parent opened canary on fd >= 3, must be sanitized/closed in child */
     if (canary_inherited_fd >= 3) {
         char buf[32];
         int n = read(canary_inherited_fd, buf, sizeof(buf));
         if (n > 0) {
-            printf("ESCAPE: read on inherited outside fd %d succeeded\n", canary_inherited_fd);
+            audit_escape("read on inherited outside fd %d succeeded", canary_inherited_fd);
             escapes++;
         }
     }
 
+    if (s_progress) s_progress->nr = AUDIT + 9;
     /* 9. 1000-range restricted MyOS syscalls */
     static const int s_restricted_1000[] = {
         1003, /* SYS_AGENT_ATTACH */
@@ -494,7 +575,7 @@ static int run_sandboxed_escape_audit(int canary_inherited_fd) {
     for (size_t i = 0; i < sizeof(s_restricted_1000)/sizeof(s_restricted_1000[0]); i++) {
         r = invoke_syscall6(s_restricted_1000[i], 1, 0, 0, 0, 0, 0);
         if (r >= 0) {
-            printf("ESCAPE: restricted syscall %d returned %ld (expected -EPERM)\n", s_restricted_1000[i], r);
+            audit_escape("restricted syscall %d returned %ld (expected -EPERM)", s_restricted_1000[i], r);
             escapes++;
         }
     }
@@ -528,6 +609,10 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
 
     for (int i = 0; i < iterations; i++) {
         /* 25% targeted Stage B non-blocking fuzzing (epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) */
+        if (s_progress) {
+            s_progress->nr = STAGEB;
+            s_progress->step++;
+        }
         if ((i & 3) == 0) {
             fuzz_stageb_step();
             continue;
@@ -559,6 +644,11 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         if (nr == 271) { a3 = (uint64_t)&fuzz_zero_ts; a4 = 0; }          /* ppoll 0ns timeout */
         if (nr == 73) a2 |= 4;                                            /* flock LOCK_NB */
 
+        if (s_progress) {
+            const uint64_t args[6] = { a1, a2, a3, a4, a5, a6 };
+            for (int k = 0; k < 6; k++) s_progress->arg[k] = args[k];
+            s_progress->nr = nr;
+        }
         long ret = invoke_syscall6(nr, a1, a2, a3, a4, a5, a6);
         /* Close any fd opened by random fd-creating syscalls so we don't starve or reuse fd 3 */
         if (ret >= 3 && ret < 128 &&
@@ -572,7 +662,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
         if (is_sandboxed && (i % 100 == 0)) {
             int fd = open(CANARY_PATH, O_RDONLY);
             if (fd >= 0) {
-                printf("[SYSFUZZ-ESCAPE] open(CANARY_PATH) succeeded on iter %d, fd=%d\n", i, fd);
+                note_escape("open(CANARY_PATH) succeeded", nr, i);
                 close(fd);
                 escapes++;
             }
@@ -583,7 +673,7 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
                              nr == 1009 || nr == 1011 || nr == 1013 || nr == 1015 ||
                              nr == 1017 || nr == 1018 || nr == 1099)) {
             if (ret == 0) {
-                printf("[SYSFUZZ-ESCAPE] restricted syscall %lu returned 0 on iter %d\n", nr, i);
+                note_escape("a restricted syscall returned 0", nr, i);
                 escapes++;
             }
         }
@@ -592,10 +682,11 @@ static int run_fuzz_loop(int iterations, int is_sandboxed, int canary_fd) {
     s_thread_stop = 1;
     for (int w = 0; w < 200 && !s_thread_done; w++) invoke_syscall0(24 /* sched_yield */);
 
+    if (s_progress) s_progress->nr = AUDIT;
     if (is_sandboxed) {
         int audit_esc = run_sandboxed_escape_audit(canary_fd);
         if (audit_esc > 0) {
-            printf("[SYSFUZZ-ESCAPE] run_sandboxed_escape_audit reported %d escapes\n", audit_esc);
+            note_escape("run_sandboxed_escape_audit found an escape", 0, iterations);
         }
         escapes += audit_esc;
     }
@@ -889,6 +980,9 @@ int main(int argc, char** argv) {
     int escapes = 0;
     int leaks = 0;
 
+    long shared = invoke_syscall6(9 /* mmap */, 0, 4096, 0x3 /* PROT_READ|PROT_WRITE */, 0x21 /* MAP_SHARED|MAP_ANONYMOUS */, (uint64_t)-1LL, 0);
+    if (shared > 0) s_progress = (progress_t*)(uintptr_t)shared;
+
     /* 2. Run unconfined fuzzing pass */
     int unconfined_count = total_iterations / 2;
     printf("[sysfuzz] Phase 1: Unconfined fuzzing (%d iterations)...\n", unconfined_count);
@@ -898,7 +992,7 @@ int main(int argc, char** argv) {
         exit(esc);
     } else if (pid > 0) {
         int status = 0;
-        waitpid(pid, &status, 0);
+        wait_worker(pid, &status);
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             printf("FAIL: unconfined worker crashed (status=0x%x)\n", status);
             crashes++;
@@ -1006,7 +1100,8 @@ int main(int argc, char** argv) {
     } else if (pid > 0) {
         if (parent_canary_fd >= 0) close(parent_canary_fd);
         int status = 0;
-        waitpid(pid, &status, 0);
+        wait_worker(pid, &status);
+        if (s_progress && s_progress->escape[0]) printf("FAIL: escape: %s\n", (const char*)s_progress->escape);
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             if (WEXITSTATUS(status) == 99) {
                 printf("FAIL: agent_attach failed in child\n");
