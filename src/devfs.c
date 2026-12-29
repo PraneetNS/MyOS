@@ -12,6 +12,7 @@
 #include "input.h"
 #include "keyboard.h"
 #include "random.h"
+#include "block.h"
 #include <string.h>
 
 /* Flat device count (console, tty, null, zero, serial0, fb0, input_dir, mice, mouse0, kbd0, serial1, urandom, random) */
@@ -788,6 +789,43 @@ static const struct fs_ops random_dev_ops = {
     .stat = dev_chr_stat
 };
 
+/* /dev/<disk>: raw access to a block device */
+static int blockdev_io(vnode_t* vn, uint32_t offset, uint8_t* rbuf, const uint8_t* wbuf, uint32_t count) {
+    block_device_t* d = vn->fs_data;
+    uint64_t size = d->sectors * BLOCK_SECTOR;
+    if (offset >= size) return wbuf ? -ENOSPC : 0;
+    if (count > size - offset) count = (uint32_t)(size - offset);
+    int rc = rbuf ? block_read(d, offset, rbuf, count) : block_write(d, offset, wbuf, count);
+    return rc != 0 ? rc : (int)count;
+}
+
+static int blockdev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+    return blockdev_io(vn, offset, buf, 0, count);
+}
+
+static int blockdev_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+    return blockdev_io(vn, offset, 0, buf, count);
+}
+
+static int blockdev_stat(vnode_t* vn, struct stat* st) {
+    memset(st, 0, sizeof(*st));
+    st->st_ino = (uint32_t)(uintptr_t) vn->fs_data;
+    st->st_mode = S_IFBLK | 0600;
+    st->st_nlink = 1;
+    st->st_size = vn->size;
+    st->st_blksize = BLOCK_PAGE;
+    return 0;
+}
+
+static int blockdev_cleanup(vnode_t* vn) {
+    block_release(vn->fs_data);
+    return 0;
+}
+
+static const struct fs_ops blockdev_ops = {
+    .read = blockdev_read, .write = blockdev_write, .stat = blockdev_stat, .cleanup = blockdev_cleanup,
+};
+
 static int devfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     if (!name || !out) return -EINVAL;
     if (name[0] == '.' && name[1] == '\0') {
@@ -852,6 +890,15 @@ static int devfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
             return 0;
         }
     }
+    block_device_t* disk = block_find(name);
+    if (disk) {
+        vnode_t* vn = vnode_alloc(VNODE_FILE, &blockdev_ops, disk);
+        if (!vn) return -ENFILE;
+        block_claim(disk);
+        vn->size = disk->sectors > 0x7FFFFF ? 0xFFFFFE00U : (uint32_t)(disk->sectors * 512);
+        *out = vn;
+        return 0;
+    }
     return -ENOENT;
 }
 
@@ -888,6 +935,15 @@ static int devfs_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
         return 1;
     }
 
+    block_device_t* disk = block_at(dev_idx - (int) NUM_ROOT_DEV_ENTRIES);
+    if (disk) {
+        entry->d_ino = 100 + (uint32_t) dev_idx;
+        entry->d_type = 1;
+        entry->d_size = 0;
+        strncpy(entry->d_name, disk->name, NAME_MAX);
+        entry->d_name[NAME_MAX] = '\0';
+        return 1;
+    }
     return 0;
 }
 

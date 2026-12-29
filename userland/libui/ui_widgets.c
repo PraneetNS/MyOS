@@ -49,7 +49,7 @@ ui_widget_t* ui_label_create(ui_window_t* win, int x, int y, int w, int h, const
     lbl->x = x; lbl->y = y; lbl->w = w; lbl->h = h;
     lbl->win = win;
     if (win) lbl->a11y_id = win->next_a11y_id++;
-    lbl->label.color = 0xFF0F172A;
+    lbl->label.color = ui_theme_get_default()->text_color;
     lbl->label.align = 0; /* Left */
     if (text) strncpy(lbl->label.text, text, sizeof(lbl->label.text) - 1);
     return lbl;
@@ -213,12 +213,11 @@ void ui_draw_standard_widgets(ui_window_t* win, ui_widget_t* w, gfx_surface_t* s
             if (w->flags & UI_STATE_PRESSED) bg = theme->primary_active;
             else if (w->flags & UI_STATE_HOVERED) bg = theme->primary_hover;
 
-            gfx_fill_rect(s, ax, ay, w->w, w->h, bg);
-            gfx_draw_rect(s, ax, ay, w->w, w->h, theme->border_color);
+            gfx_fill_round_rect(s, ax, ay, w->w, w->h, 7, bg);
 
             /* Focus indicator */
             if (w->flags & UI_STATE_FOCUSED) {
-                gfx_draw_rect(s, ax + 2, ay + 2, w->w - 4, w->h - 4, theme->focus_ring);
+                gfx_draw_round_rect(s, ax, ay, w->w, w->h, 7, theme->focus_ring);
             }
 
             int text_w = strlen(w->button.text) * 8;
@@ -275,7 +274,7 @@ void ui_draw_standard_widgets(ui_window_t* win, ui_widget_t* w, gfx_surface_t* s
             if (fill_w > w->w - 2) fill_w = w->w - 2;
 
             /* Trough */
-            gfx_fill_rect(s, ax, ay, w->w, w->h, 0xFFE2E8F0);
+            gfx_fill_rect(s, ax, ay, w->w, w->h, 0xFF1F2940);
             gfx_draw_rect(s, ax, ay, w->w, w->h, theme->border_color);
 
             /* Fill */

@@ -586,11 +586,11 @@ int main(int argc, char** argv) {
 
     /* 1. Header Bar */
     ui_widget_t* lbl_title = ui_label_create(win, 20, 15, 200, 24, "MyOS Agent Panel");
-    ui_label_set_color(lbl_title, 0xFF1E293B);
+    ui_label_set_color(lbl_title, 0xFFE6EBF5);
     ui_widget_add_child(root, lbl_title);
 
     g_lbl_stats = ui_label_create(win, 220, 15, 270, 24, "Active: 0 | Total Spend: 0 tokens");
-    ui_label_set_color(g_lbl_stats, 0xFF475569);
+    ui_label_set_color(g_lbl_stats, 0xFF93A0BA);
     ui_widget_add_child(root, g_lbl_stats);
 
     g_btn_killswitch = ui_button_create(win, 500, 12, 160, 28, "Killswitch: OFF", on_killswitch_click);
@@ -654,7 +654,7 @@ int main(int argc, char** argv) {
     ui_widget_add_child(root, g_ta_reply);
 
     g_lbl_index = ui_label_create(win, 20, 512, 640, 16, "Index: not running");
-    ui_label_set_color(g_lbl_index, 0xFF475569);
+    ui_label_set_color(g_lbl_index, 0xFF93A0BA);
     ui_widget_add_child(root, g_lbl_index);
 
     ui_window_show(win);

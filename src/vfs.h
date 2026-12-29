@@ -175,6 +175,9 @@ struct fs_ops {
     int (*ioctl)(struct vnode* node, unsigned long req, void* argp);
     short (*poll)(struct vnode* node, short events, void** chan_out);
     int (*cleanup)(struct vnode* node);
+    int (*symlink)(struct vnode* dir, const char* name, const char* target); /* optional; else a MYOSLNK file */
+    int (*link)(struct vnode* dir, const char* name, struct vnode* node);    /* optional hard link */
+    int (*chmod)(struct vnode* node, uint32_t mode);                         /* optional */
 };
 
 typedef struct vnode {
@@ -205,6 +208,10 @@ int vfs_get_active_vnodes(void);
 void vfs_init(void);
 int vfs_mount(const char* path, vnode_t* root_vnode);
 int vfs_mount_type(const char* dev, const char* path, const char* fstype, vnode_t* root_vnode);
+/* Take a mount out of the tree. -EBUSY while files are open below it or it is a working directory. */
+int vfs_detach_mount(const char* path);
+void vfs_set_mount_flags(const char* path, int read_only);
+int vfs_mount_is_read_only(int idx);
 int vfs_get_mount_info(int idx, char* dev_out, char* path_out, char* fstype_out);
 vnode_t* vfs_get_root(void);
 int vfs_truncate(vnode_t* vn, uint32_t length);

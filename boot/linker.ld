@@ -25,6 +25,16 @@ SECTIONS
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
         *(.rodata .rodata.*)
+        . = ALIGN(8);
+        __drivers_early_start = .;
+        KEEP(*(.drivers.early))
+        __drivers_early_end = .;
+        __drivers_late_start = .;
+        KEEP(*(.drivers.late))
+        __drivers_late_end = .;
+        __filesystems_start = .;
+        KEEP(*(.filesystems))
+        __filesystems_end = .;
     }
 
     .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) {

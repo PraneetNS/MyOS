@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
 
     /* 3. Bottom Status Bar */
     g_status_lbl = ui_label_create(win, 20, 400, 580, 24, "Status: Ready");
-    ui_label_set_color(g_status_lbl, 0xFF475569);
+    ui_label_set_color(g_status_lbl, 0xFF93A0BA);
     ui_widget_add_child(root, g_status_lbl);
 
     ui_window_show(win);

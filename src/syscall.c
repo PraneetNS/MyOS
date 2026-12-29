@@ -1,3 +1,5 @@
+#include "filesystem.h"
+#include "uaccess.h"
 #include "syscall.h"
 #include "syscall_table.h"
 #include "idt.h"
@@ -663,6 +665,20 @@ static int do_sys_symlinkat(const char* target, int newdirfd, const char* linkpa
         vfs_path_canonical(child_name, parent_canon, target_canon, sizeof(target_canon));
         int aerr = agent_check_access(me, CAP_FS_WRITE, target_canon, "symlink");
         if (aerr < 0) { vnode_unref(parent); return aerr; }
+    }
+
+    if (parent->ops && parent->ops->symlink) {
+        char* text = (char*) kmalloc(PATH_MAX);
+        if (!text) {
+            vnode_unref(parent);
+            return -ENOMEM;
+        }
+        strncpy(text, target, PATH_MAX - 1);
+        text[PATH_MAX - 1] = '\0';
+        ret = parent->ops->symlink(parent, child_name, text);
+        kfree(text);
+        vnode_unref(parent);
+        return ret;
     }
 
     if (!parent->ops || !parent->ops->create) {
@@ -1734,7 +1750,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_SYNC:
         case __NR_fdatasync:
         case 162: /* __NR_sync */ {
-            regs->eax = (uint32_t) bcache_sync();
+            int src = filesystem_sync_all(); /* first: loop devices write into the root file system */
+            int brc = bcache_sync();
+            regs->eax = (uint32_t) (brc != 0 ? brc : src);
             break;
         }
 
@@ -4193,6 +4211,50 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (me->nice < -20) me->nice = -20;
             if (me->nice > 19) me->nice = 19;
             regs->eax = (uint32_t) me->nice;
+            break;
+        }
+
+        case __NR_mount:
+        case __NR_umount2: {
+            process_t* me = scheduler_current();
+            if (me && me->agent_id > 0) {
+                agent_audit_log(me->agent_id, AUDIT_EVENT_DENIED, "mount denied inside agent sandbox");
+                regs->eax = (uint32_t) -EPERM;
+                break;
+            }
+            int is_mount = regs->eax == __NR_mount;
+            const char* user[4] = { (const char*) regs->ebx, (const char*) regs->ecx, (const char*) regs->edx, (const char*) regs->edi };
+            char* text[4] = { 0, 0, 0, 0 };
+            int err = 0;
+            for (int i = 0; i < (is_mount ? 4 : 1) && err == 0; i++) {
+                if (!user[i] && i != (is_mount ? 1 : 0)) continue;
+                err = validate_user_string(user[i]);
+                if (err != 0) break;
+                text[i] = kmalloc(PATH_MAX);
+                if (!text[i]) { err = -ENOMEM; break; }
+                strncpy(text[i], user[i], PATH_MAX - 1);
+                text[i][PATH_MAX - 1] = '\0';
+            }
+            if (err == 0) {
+                char* full = kmalloc(PATH_MAX);
+                if (!full) {
+                    err = -ENOMEM;
+                } else {
+                    vfs_path_canonical(text[is_mount ? 1 : 0], me ? me->cwd : "/", full, PATH_MAX);
+                    if (is_mount) {
+                        /* A relative image path also starts at the caller's directory */
+                        char* source = text[0] ? kmalloc(PATH_MAX) : 0;
+                        if (source) vfs_path_canonical(text[0], me ? me->cwd : "/", source, PATH_MAX);
+                        err = filesystem_mount(source, full, text[2], (int) (regs->esi & 1), text[3]); /* MS_RDONLY */
+                        if (source) kfree(source);
+                    } else {
+                        err = filesystem_unmount(full);
+                    }
+                    kfree(full);
+                }
+            }
+            for (int i = 0; i < 4; i++) if (text[i]) kfree(text[i]);
+            regs->eax = (uint32_t) err;
             break;
         }
 

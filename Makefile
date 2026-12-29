@@ -11,7 +11,7 @@ endif
 
 MYOS_COMPILER_NAME ?= $(notdir $(CC))
 
-CFLAGS  = -m64 -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
+CFLAGS  = -m64 -fno-tree-loop-distribute-patterns -std=gnu11 -ffreestanding -mcmodel=kernel -mno-red-zone \
           -mno-sse -mno-mmx -mno-avx -fno-pie -fno-pic -fno-stack-protector \
           -fno-strict-aliasing -O2 -Wall -Wextra -nostdlib -MMD -MP \
           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DMYOS_TESTING=1 \
@@ -36,12 +36,16 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/pmm.o src/paging.o src/kheap.o src/kstack.o src/tss.o src/syscall.o src/futex.o \
        src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
        src/process.o src/scheduler.o src/kmutex.o src/stress.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
+       src/kstring.o src/block.o src/filesystem.o src/driver.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
        src/syscall_table.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
        src/sha256.o src/flow.o src/agent.o src/pci.o src/random.o \
        src/net/pbuf.o src/net/netdev.o src/net/virtio_net.o src/net/ethernet.o \
        src/net/arp.o src/net/ipv4.o src/net/icmp.o src/net/udp.o src/net/tcp.o
+
+# Drivers and file systems register themselves, see src/driver.h
+OBJS += $(patsubst %.c,%.o,$(sort $(wildcard src/drivers/*.c src/fs/*.c)))
 
 DEPS = $(OBJS:.o=.d)
 
@@ -58,6 +62,12 @@ boot/%.o: boot/%.s
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+src/drivers/%.o: src/drivers/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/fs/%.o: src/fs/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 src/net/%.o: src/net/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -72,6 +82,17 @@ isodir/boot/grub/grub.cfg: boot/grub.cfg
 	mkdir -p isodir/boot/grub
 	cp boot/grub.cfg isodir/boot/grub/grub.cfg
 
+# The same system, booting straight into the desktop
+myos-desktop.iso: $(ISO)
+	rm -rf isodir-desktop
+	cp -r isodir isodir-desktop
+	sed -i 's/^set default=0/set default=3/' isodir-desktop/boot/grub/grub.cfg
+	grub-mkrescue -o $@ isodir-desktop 2>/dev/null
+	rm -rf isodir-desktop
+
+run-desktop: myos-desktop.iso disk.img
+	bash tools/run_desktop.sh
+
 run: $(ISO) disk.img
 	qemu-system-x86_64 -vga std -m 256 -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 -cdrom $(ISO) -boot d -serial stdio -display none -no-reboot
 
@@ -81,22 +102,23 @@ test: $(ISO) disk.img
 disk.img: $(wildcard userland/*.c) tools/build_disk.sh
 	bash tools/build_disk.sh
 
-release: $(ISO) disk.img
+release: $(ISO) myos-desktop.iso disk.img
 	mkdir -p dist
 	cp $(ISO) dist/myos.iso
+	cp myos-desktop.iso dist/myos-desktop.iso
 	gzip -c -6 disk.img > dist/disk.img.gz
 	@if [ -d /opt/myos-thirdparty/mpkg-repo ]; then \
 		tar -czf dist/mpkg-repo.tar.gz -C /opt/myos-thirdparty mpkg-repo; \
-		cd dist && sha256sum myos.iso disk.img.gz mpkg-repo.tar.gz > SHA256SUMS; \
+		cd dist && sha256sum myos.iso myos-desktop.iso disk.img.gz mpkg-repo.tar.gz > SHA256SUMS; \
 	else \
-		cd dist && sha256sum myos.iso disk.img.gz > SHA256SUMS; \
+		cd dist && sha256sum myos.iso myos-desktop.iso disk.img.gz > SHA256SUMS; \
 	fi
 
 clean:
-	rm -f boot/*.o src/*.o src/net/*.o boot/*.d src/*.d src/net/*.d $(KERNEL_BIN) $(ISO)
+	rm -f boot/*.o src/*.o src/*/*.o boot/*.d src/*.d src/*/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
 	rm -rf isodir dist
 
-.PHONY: all run test clean release
+.PHONY: all run run-desktop test clean release
 
 demo: demo-redteam
 

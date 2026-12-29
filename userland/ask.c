@@ -148,7 +148,7 @@ static pid_t start_agent(char** extra, int num_extra) {
         "agentrun", "assistant", "--session", in_s, out_s,
         "--fs-read", "/home", "--fs-read", "/proc", "--fs-read", "/share", "--fs-read", "/tmp",
         "--fs-write", "/home/out",
-        "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.",
+        "--bus-call", "fs.", "--bus-call", "sys.", "--bus-call", "mem.", "--bus-call", "app.",
     };
     int n = 0;
     while (argv[n]) n++;

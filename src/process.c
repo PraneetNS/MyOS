@@ -322,7 +322,7 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
         "HOME=/",
         "PWD=/",
         "USER=root",
-        "PATH=/bin:/",
+        "PATH=/bin:/usr/bin:/",
         0
     };
     p->aslr_mmap_offset  = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;

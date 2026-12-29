@@ -31,6 +31,7 @@ enum {
     WIN_MSG_CLIPBOARD_GET    = 11,
     WIN_MSG_REQUEST_MOVE     = 12,
     WIN_MSG_SET_STATE        = 13,
+    WIN_MSG_SET_POSITION     = 14, /* refused for agent processes */
 
     /* Control Client -> Server */
     WIN_MSG_CTRL_HELLO       = 50,
@@ -84,6 +85,9 @@ enum {
 #define WIN_FLAG_RESIZABLE   (1 << 1)
 #define WIN_FLAG_POPUP       (1 << 2)
 #define WIN_FLAG_ALWAYS_TOP  (1 << 3)
+#define WIN_FLAG_DESKTOP     (1 << 4) /* below all other windows */
+/* Layer and decoration flags could imitate system UI, so agents may not use them */
+#define WIN_FLAGS_TRUSTED    (WIN_FLAG_BORDERLESS | WIN_FLAG_POPUP | WIN_FLAG_ALWAYS_TOP | WIN_FLAG_DESKTOP)
 
 /* Key Actions */
 #define WIN_KEY_PRESS        1
@@ -141,6 +145,11 @@ struct win_msg_commit {
 
 struct win_msg_set_state {
     uint32_t state;
+};
+
+struct win_msg_set_position {
+    int32_t x;
+    int32_t y;
 };
 
 struct win_msg_configure {

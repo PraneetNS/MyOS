@@ -32,6 +32,7 @@ typedef struct {
     char dev[32];
     vnode_t* root;
     int in_use;
+    int read_only;
 } mount_point_t;
 
 static mount_point_t mount_table[MAX_MOUNTS];
@@ -93,6 +94,7 @@ int vfs_mount_type(const char* dev, const char* path, const char* fstype, vnode_
             mount_table[i].fstype[j] = '\0';
 
             mount_table[i].root = root_vnode;
+            mount_table[i].read_only = 0;
             mount_table[i].in_use = 1;
             vnode_ref(root_vnode);
             return 0;
@@ -103,6 +105,67 @@ int vfs_mount_type(const char* dev, const char* path, const char* fstype, vnode_
 
 int vfs_mount(const char* path, vnode_t* root_vnode) {
     return vfs_mount_type("none", path, "vfs", root_vnode);
+}
+
+/* Path walks in progress. They use mount roots without a reference. */
+static int s_walks;
+
+static int path_is_below(const char* path, const char* top) {
+    int n = 0;
+    while (top[n]) {
+        if (path[n] != top[n]) return 0;
+        n++;
+    }
+    return path[n] == '\0' || path[n] == '/';
+}
+
+static int find_mount(const char* path) {
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mount_table[i].in_use) continue;
+        const char *a = mount_table[i].path, *b = path;
+        while (*a && *a == *b) { a++; b++; }
+        if (*a == *b) return i;
+    }
+    return -1;
+}
+
+int vfs_detach_mount(const char* path) {
+    for (int tries = 0; ; tries++) {
+        uint64_t f = irq_save();
+        int idx = find_mount(path), busy = 0;
+        if (idx <= 0) { /* never the root */
+            irq_restore(f);
+            return -EINVAL;
+        }
+        for (int i = 0; i < MAX_MOUNTS; i++)
+            if (i != idx && mount_table[i].in_use && path_is_below(mount_table[i].path, path)) busy = 1;
+        for (int i = 0; i < OPEN_FILE_POOL_SIZE; i++)
+            if (of_pool[i].refcount > 0 && of_pool[i].type == OPEN_FILE_VNODE && path_is_below(of_pool[i].path, path)) busy = 1;
+        for (int i = 0; i < MAX_PROCESSES; i++) {
+            process_t* p = process_table_entry(i);
+            if (p && p->state != PROC_UNUSED && p->state != PROC_ZOMBIE && p->cwd && path_is_below(p->cwd, path)) busy = 1;
+        }
+        if (!busy && s_walks == 0) {
+            vnode_t* root = mount_table[idx].root;
+            mount_table[idx].in_use = 0;
+            mount_table[idx].root = 0;
+            irq_restore(f);
+            vnode_unref(root);
+            return 0;
+        }
+        irq_restore(f);
+        if (busy || tries > 100) return -EBUSY;
+        scheduler_yield(); /* let the walks finish */
+    }
+}
+
+void vfs_set_mount_flags(const char* path, int read_only) {
+    int i = find_mount(path);
+    if (i >= 0) mount_table[i].read_only = read_only;
+}
+
+int vfs_mount_is_read_only(int idx) {
+    return idx >= 0 && idx < MAX_MOUNTS && mount_table[idx].read_only;
 }
 
 int vfs_get_mount_info(int idx, char* dev_out, char* path_out, char* fstype_out) {
@@ -368,18 +431,10 @@ static int streq(const char* a, const char* b) {
 int vfs_is_symlink(vnode_t* vn, char* target_out, int max_len) {
     if (!vn || vn->type != VNODE_FILE || !vn->ops || !vn->ops->read) return 0;
 
-    int is_proc_lnk = 0;
-    if (vn->size == 0) {
-        if (!vn->ops->stat) return 0;
-        struct stat st;
-        if (vn->ops->stat(vn, &st) != 0 || !S_ISLNK(st.st_mode)) return 0;
-        is_proc_lnk = 1;
-    } else if (vn->size < 9 || vn->size > 1040) {
-        if (!vn->ops->stat) return 0;
-        struct stat st;
-        if (vn->ops->stat(vn, &st) != 0 || !S_ISLNK(st.st_mode)) return 0;
-        is_proc_lnk = 1;
-    }
+    /* A real link says so in its mode. On FAT, a link is a small file that starts with MYOSLNK. */
+    struct stat st;
+    int is_proc_lnk = vn->ops->stat && vn->ops->stat(vn, &st) == 0 && S_ISLNK(st.st_mode);
+    if (!is_proc_lnk && (vn->size < 9 || vn->size > 1040)) return 0;
 
     uint8_t* buf = (uint8_t*) kmalloc(520);
     if (!buf) return 0;
@@ -415,7 +470,7 @@ int vfs_is_symlink(vnode_t* vn, char* target_out, int max_len) {
     return len;
 }
 
-int vfs_resolve_path_ex(const char* path, const char* cwd, vnode_t** out, int follow_last, char* canon_out, int canon_max) {
+static int resolve_path_walk(const char* path, const char* cwd, vnode_t** out, int follow_last, char* canon_out, int canon_max) {
     if (!path || !*path || !out) return -EINVAL;
     if (kstrlen(path) >= PATH_MAX) return -ENAMETOOLONG;
 
@@ -582,6 +637,13 @@ restart_walk:
 
     *out = curr;
     return 0;
+}
+
+int vfs_resolve_path_ex(const char* path, const char* cwd, vnode_t** out, int follow_last, char* canon_out, int canon_max) {
+    __sync_fetch_and_add(&s_walks, 1);
+    int rc = resolve_path_walk(path, cwd, out, follow_last, canon_out, canon_max);
+    __sync_fetch_and_sub(&s_walks, 1);
+    return rc;
 }
 
 int vfs_resolve_path(const char* path, const char* cwd, vnode_t** out) {

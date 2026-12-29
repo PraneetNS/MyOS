@@ -276,3 +276,76 @@ void gfx_blit_alpha(gfx_surface_t *dst, int dx, int dy, const gfx_surface_t *src
         }
     }
 }
+
+/* Coverage 0..255 of pixel (px,py) by a w x h box at the origin with corner radius r */
+static int round_cover(int px, int py, int w, int h, int r) {
+    int cx = px < r ? r - 1 - px : (px >= w - r ? px - (w - r) : -1);
+    int cy = py < r ? r - 1 - py : (py >= h - r ? py - (h - r) : -1);
+    if (cx < 0 || cy < 0) return 255;
+    /* 4x4 samples in eighth-pixel units */
+    int hit = 0, rr = 64 * r * r;
+    for (int j = 1; j < 8; j += 2)
+        for (int i = 1; i < 8; i += 2) {
+            int dx = cx * 8 + i, dy = cy * 8 + j;
+            if (dx * dx + dy * dy <= rr) hit++;
+        }
+    return hit * 255 / 16;
+}
+
+static uint32_t scale_alpha(uint32_t color, int cover) {
+    return (color & 0x00FFFFFF) | ((GFX_GET_A(color) * (uint32_t)cover / 255) << 24);
+}
+
+static int clamp_radius(int w, int h, int r) {
+    int most = (w < h ? w : h) / 2;
+    return r < 0 ? 0 : (r > most ? most : r);
+}
+
+void gfx_fill_round_rect(gfx_surface_t *s, int x, int y, int w, int h, int r, uint32_t color) {
+    if (!s || !s->pixels || w <= 0 || h <= 0) return;
+    r = clamp_radius(w, h, r);
+    for (int row = 0; row < h; row++) {
+        int edge = (row < r || row >= h - r) ? r : 0;
+        if (y + row < s->clip.y0 || y + row >= s->clip.y1) continue;
+        for (int col = 0; col < edge; col++) {
+            uint32_t c = scale_alpha(color, round_cover(col, row, w, h, r));
+            gfx_putpixel_alpha(s, x + col, y + row, c);
+            gfx_putpixel_alpha(s, x + w - 1 - col, y + row, c);
+        }
+        gfx_fill_rect_alpha(s, x + edge, y + row, w - 2 * edge, 1, color);
+    }
+}
+
+void gfx_draw_round_rect(gfx_surface_t *s, int x, int y, int w, int h, int r, uint32_t color) {
+    if (!s || !s->pixels || w <= 2 || h <= 2) return;
+    r = clamp_radius(w, h, r);
+    gfx_fill_rect_alpha(s, x + r, y, w - 2 * r, 1, color);
+    gfx_fill_rect_alpha(s, x + r, y + h - 1, w - 2 * r, 1, color);
+    gfx_fill_rect_alpha(s, x, y + r, 1, h - 2 * r, color);
+    gfx_fill_rect_alpha(s, x + w - 1, y + r, 1, h - 2 * r, color);
+    int ir = r > 0 ? r - 1 : 0;
+    for (int row = 0; row < r; row++)
+        for (int col = 0; col < r; col++) {
+            int inner = (row > 0 && col > 0) ? round_cover(col - 1, row - 1, w - 2, h - 2, ir) : 0;
+            int cover = round_cover(col, row, w, h, r) - inner;
+            if (cover <= 0) continue;
+            uint32_t c = scale_alpha(color, cover);
+            gfx_putpixel_alpha(s, x + col, y + row, c);
+            gfx_putpixel_alpha(s, x + w - 1 - col, y + row, c);
+            gfx_putpixel_alpha(s, x + col, y + h - 1 - row, c);
+            gfx_putpixel_alpha(s, x + w - 1 - col, y + h - 1 - row, c);
+        }
+}
+
+void gfx_fill_gradient(gfx_surface_t *s, int x, int y, int w, int h, uint32_t top, uint32_t bottom) {
+    if (!s || h <= 0) return;
+    int span = h > 1 ? h - 1 : 1;
+    for (int row = 0; row < h; row++) {
+        uint32_t c = 0xFF000000;
+        for (int sh = 0; sh <= 16; sh += 8) {
+            int a = (int)((top >> sh) & 0xFF), b = (int)((bottom >> sh) & 0xFF);
+            c |= (uint32_t)(a + (b - a) * row / span) << sh;
+        }
+        gfx_fill_rect(s, x, y + row, w, 1, c);
+    }
+}

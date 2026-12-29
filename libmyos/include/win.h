@@ -74,6 +74,7 @@ void        win_set_title(win_t* win, const char* title);
 void        win_set_min_max_size(win_t* win, int min_w, int min_h, int max_w, int max_h);
 void        win_set_state(win_t* win, uint32_t state);
 void        win_request_move(win_t* win);
+void        win_set_position(win_t* win, int x, int y);
 int         win_width(win_t* win);
 int         win_height(win_t* win);
 

@@ -185,6 +185,7 @@ jobs:
         with:
           files: |
             dist/myos.iso
+            dist/myos-desktop.iso
             dist/disk.img.gz
             dist/mpkg-repo.tar.gz
             dist/SHA256SUMS

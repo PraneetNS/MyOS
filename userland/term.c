@@ -25,6 +25,8 @@
 #include <gfx.h>
 #include <win.h>
 #include <json.h>
+#include <linux/input.h>
+#include <linux/kd.h>
 
 #define TERM_COLS 80
 #define TERM_ROWS 25
@@ -447,7 +449,17 @@ static void term_a11y_action(win_t* win, uint32_t node_id, const char* action, c
 }
 
 int main(int argc, char** argv) {
-    (void) argc; (void) argv;
+    /* term [-T title] [-e program args...] */
+    const char* title = "Terminal";
+    char** run = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-T") == 0 && i + 1 < argc) {
+            title = argv[++i];
+        } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
+            run = &argv[i + 1];
+            break;
+        }
+    }
 
     printf("[term] Starting MyOS Terminal Emulator...\n");
     fflush(stdout);
@@ -461,7 +473,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    win_t* win = win_create(conn, win_w, win_h, 0, "Terminal (xterm-256color)");
+    win_t* win = win_create(conn, win_w, win_h, 0, title);
     if (!win) {
         fprintf(stderr, "[term] Error: cannot create window\n");
         win_disconnect(conn);
@@ -495,6 +507,11 @@ int main(int argc, char** argv) {
             close(fd);
         }
         setenv("TERM", "xterm-256color", 1);
+        if (run) {
+            execvp(run[0], run);
+            fprintf(stderr, "Cannot start %s: %s\n", run[0], strerror(errno));
+            _exit(127);
+        }
         char* sh_argv[] = { "/bin/sh.elf", NULL };
         execv("/bin/sh.elf", sh_argv);
         execv("/bin/sh", sh_argv);
@@ -514,7 +531,7 @@ int main(int argc, char** argv) {
     win_damage(win, 0, 0, win_w, win_h);
     win_commit(win);
 
-    int running = 1;
+    int running = 1, ended = 0;
     int win_sock_fd = win_fd(conn);
 
     while (running) {
@@ -549,16 +566,20 @@ int main(int argc, char** argv) {
                     term_put_char(pty_buf[i]);
                 }
                 dirty = 1;
-            } else if (n == 0) {
-                /* Shell exited */
-                running = 0;
-                break;
+            } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                ended = 1;
             }
+        } else if (pfds[1].revents & (POLLHUP | POLLERR)) {
+            ended = 1;
         }
-
-        if (pfds[1].revents & (POLLHUP | POLLERR)) {
-            running = 0;
-            break;
+        if (ended && pty_master >= 0) {
+            if (!run) break; /* the shell was closed on purpose */
+            /* Keep a program's last output on screen until a key is pressed */
+            for (const char* m = "\r\n[Finished. Press a key to close.]"; *m; m++) term_put_char(*m);
+            close(pty_master);
+            pty_master = -1;
+            s_pty_master = -1;
+            dirty = 1;
         }
 
         /* Check Window Events */
@@ -568,6 +589,10 @@ int main(int argc, char** argv) {
                 running = 0;
                 break;
             } else if (ev.type == WIN_EVENT_KEY && (ev.key.action == WIN_KEY_PRESS || ev.key.action == WIN_KEY_REPEAT)) {
+                if (ended) {
+                    running = 0;
+                    break;
+                }
                 uint32_t kc = ev.key.keycode;
                 uint32_t uc = ev.key.unicode;
 
@@ -598,6 +623,16 @@ int main(int argc, char** argv) {
                     s_scroll_offset -= 10;
                     if (s_scroll_offset < 0) s_scroll_offset = 0;
                     dirty = 1;
+                } else if (kc == 15) { /* Tab */
+                    write(pty_master, "\t", 1);
+                } else if (kc == 1) { /* Esc */
+                    write(pty_master, "\033", 1);
+                } else if (kc == 111) { /* Delete */
+                    write(pty_master, "\033[3~", 4);
+                } else if ((ev.key.modifiers & (KBD_MOD_LCTRL | KBD_MOD_RCTRL)) &&
+                           ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= '_'))) {
+                    char ch = (char)(uc & 0x1F);
+                    write(pty_master, &ch, 1);
                 } else if (uc >= 32 && uc < 127) {
                     char ch = (char)uc;
                     write(pty_master, &ch, 1);

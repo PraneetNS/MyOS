@@ -752,22 +752,10 @@ static void handle_msg_call(int cslot, const struct intent_header* hdr, const ch
             a_req.approval_id = as->id;
             a_req.agent_id = cli->agent_id;
 
-            char proc_path[64];
-            snprintf(proc_path, sizeof(proc_path), "/proc/agents/%u/name", (unsigned int)cli->agent_id);
-            int pfd = open(proc_path, O_RDONLY);
-            if (pfd >= 0) {
-                int rn = read(pfd, a_req.agent_name, sizeof(a_req.agent_name) - 1);
-                if (rn > 0) {
-                    while (rn > 0 && (a_req.agent_name[rn-1] == '\n' || a_req.agent_name[rn-1] == ' ' || a_req.agent_name[rn-1] == '\r')) {
-                        a_req.agent_name[--rn] = '\0';
-                    }
-                }
-                close(pfd);
-            }
-            if (!a_req.agent_name[0]) {
-                snprintf(a_req.agent_name, sizeof(a_req.agent_name), "Agent #%u", (unsigned int)cli->agent_id);
-            }
-
+            agent_info_t caller;
+            if (cli->agent_id == 0) snprintf(a_req.agent_name, sizeof(a_req.agent_name), "you");
+            else if (agent_info((int)cli->agent_id, &caller) == 0) snprintf(a_req.agent_name, sizeof(a_req.agent_name), "%s", caller.name);
+            else snprintf(a_req.agent_name, sizeof(a_req.agent_name), "unknown");
             strncpy(a_req.skill, skill_name, sizeof(a_req.skill) - 1);
             strncpy(a_req.args_summary, cs->pending_body, sizeof(a_req.args_summary) - 1);
             strncpy(a_req.args_hash, cs->args_hash_hex, sizeof(a_req.args_hash) - 1);

@@ -1,3 +1,5 @@
+#include "filesystem.h"
+#include "driver.h"
 #include "vga.h"
 #include "gdt.h"
 #include "idt.h"
@@ -89,8 +91,10 @@ static void save_cmdline(uint64_t mb_info_addr) {
             const char* s = cmd->string;
             /* If string starts with the binary path, skip to arguments */
             const char* p = s;
-            while (*p && *p != ' ') p++;
-            while (*p == ' ') p++;
+            if (*p == '/') { /* GRUB leaves the path out, other loaders may not */
+                while (*p && *p != ' ') p++;
+                while (*p == ' ') p++;
+            }
             if (*p) {
                 s = p;
             } else {
@@ -172,6 +176,7 @@ void kernel_reboot(uint32_t cmd) {
 
     /* 4. Save CSPRNG seed and flush buffer cache twice to ensure clean quiesce */
     random_save_seed();
+    filesystem_sync_all();
     bcache_sync();
     bcache_sync();
 
@@ -309,6 +314,9 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
 
     vfs_init();
     kprintf("[ok] VFS initialized\n");
+    block_init();
+    filesystem_init();
+    drivers_init_early();
 
     if (fat16_init() == 0) {
         const char* ftype = fat16_is_fat32() ? "fat32" : "fat16";
@@ -386,6 +394,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     tcp_init();
     virtio_net_init();
     kprintf("[ok] Network stack initialized\n");
+    drivers_init_late();
 
     random_init();
     kprintf("[ok] CSPRNG initialized\n");

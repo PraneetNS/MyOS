@@ -20,7 +20,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc fonts-dejavu-core
 
       - name: Cache Cross Toolchain
         id: cache-cross
@@ -78,6 +78,14 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 tools/test_ai_loop.py
+
+      - name: Desktop Test (shell, apps, sandbox, assistant)
+        timeout-minutes: 15
+        run: |
+          export MYOS_PREFIX=/opt/myos-cross
+          export PATH=/opt/myos-cross/bin:$PATH
+          make myos-desktop.iso
+          python3 tools/test_desktop.py
 
       - name: Fast Smoke Test (Boot & Init under QEMU)
         timeout-minutes: 5

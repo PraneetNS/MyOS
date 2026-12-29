@@ -7,6 +7,8 @@ ask what is using the most memory?      one question
 ask                                     a conversation; leave with exit or Ctrl-D
 ```
 
+On the desktop, the Assistant app shows the same agent in a chat window, and approvals appear in the window manager's own dialog.
+
 | Option | Effect |
 |:---|:---|
 | `--read <dir>` | Also allow reading here (up to 4 times) |
@@ -24,7 +26,7 @@ you -> ask (unconfined, owns the terminal)
 ```
 
 1. `ask` checks `model.status` and explains what to do when no model is connected.
-2. It starts `agentrun` as a kernel agent. The agent reads `/home`, `/proc`, `/share` and `/tmp`, writes `/home/out`, and calls `fs.`, `sys.`, `mem.` and `model.` skills. `/etc` is left out because it can hold secrets that a cloud model has no need to see.
+2. It starts `agentrun` as a kernel agent. The agent reads `/home`, `/proc`, `/share` and `/tmp`, writes `/home/out`, and calls `fs.`, `sys.`, `mem.`, `app.` and `model.` skills. `/etc` is left out because it can hold secrets that a cloud model has no need to see.
 3. The model gets only the skills this agent may call, with their schemas.
 4. A sensitive call such as `fs.delete` stops at the bus. `ask` shows the call with its arguments and waits for `y`. No answer within 30 seconds means no.
 5. The full trace is in `/home/out/agent-<id>.log`. Every call is in the audit log.
