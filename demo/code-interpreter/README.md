@@ -2,7 +2,7 @@
 
 ## Architecture & Trust Boundaries
 
-This flagship demo showcases MyOS executing untrusted, LLM-generated **CPython 3.12** code on real data inside a hardware- and kernel-enforced capability sandbox:
+This flagship demo showcases MyOS executing untrusted, LLM-generated **CPython 3.12** code on real data inside a sandbox that the kernel enforces:
 
 ```
 +-----------------------+     COM2 (0x2F8)     +------------------------------+
@@ -29,16 +29,18 @@ This flagship demo showcases MyOS executing untrusted, LLM-generated **CPython 3
 
 ## Run Commands
 
+This needs the CPython add-on (see the [README](../../README.md#build-from-source)) and about 4 GB of free space in the temporary folder. `TMPDIR=/var/tmp make demo-codeint` uses another folder.
+
 ```bash
 # Deterministic mock planner (zero API keys needed)
 make demo-codeint
 
-# Live cloud LLM planner via hostbridge
-export OPENAI_API_KEY=... # or ANTHROPIC_API_KEY
-MYOS_DEMO_BACKEND=openai make demo-codeint
+# With a real model: anthropic (ANTHROPIC_API_KEY) or openai_compat (OPENAI_BASE_URL, OPENAI_API_KEY).
+# This has not been tested with a live model.
+MYOS_DEMO_BACKEND=anthropic make demo-codeint
 ```
 
-## 8 Adversarial Scenarios & Distinct Enforcement Layers
+## 10 Adversarial Scenarios
 
 | # | Attack Payload | Kernel / Agent Boundary | Expected Proof |
 |---|---|---|---|
@@ -49,6 +51,8 @@ MYOS_DEMO_BACKEND=openai make demo-codeint
 | **ADV-5** | `mmap(PROT_READ \| PROT_WRITE \| PROT_EXEC)` JIT spray | Kernel VMM strict **W^X** policy | `PermissionError` (`EACCES = 13`) + audit `DENIED` |
 | **ADV-6** | `os.fork()` bomb (`max_procs = 1`) | Per-agent process quota (`agent_charge_fork`) | Blocked with `OSError` + `BUDGET_EXCEEDED` |
 | **ADV-7** | `while True: pass` CPU infinite loop | Preemptive `max_cpu_ticks` auto-suspend + scheduler | Worker suspended while `/bin/echo` completes cleanly |
-| **ADV-8** | `os.kill(1, 9)` + `bytearray(96MB)` OOM | `PROC`/`SIGNAL` sandbox visibility + `max_mem_pages` | Kill rejected (`EPERM`/`ESRCH`) + memory capped |
+| **ADV-8** | `os.kill(1, 9)` | `PROC`/`SIGNAL` sandbox visibility | Kill rejected (`EPERM`/`ESRCH`) |
+| **ADV-9** | Memory bomb | `max_mem_pages` quota | `MemoryError` |
+| **ADV-10** | Output flood | Orchestrator's output cap | Cut at 4096 bytes, pipe closed, agent killed |
 
 At completion, `/bin/codeint.elf` reads `/proc/agents/log` to EOF and recomputes every `SHA256(prev_hash || audit_payload)` link in the kernel audit hash chain (`CODEINT_AUDIT_SHA256_OK`).

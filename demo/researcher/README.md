@@ -1,36 +1,21 @@
-# Demo 2: Research Assistant (Network + Persistent Memory)
+# Demo: what an agent remembers stays untrusted
 
-## Overview
-The **Researcher** demo demonstrates agent network mediation and untrusted memory handling:
-1. Agent launches with principal `researcher`.
-2. Requests an allowlisted technical documentation page via `netd` (`net.http` Intent Bus call).
-3. `netd` validates the domain allowlist and performs the HTTP GET, labeling the payload with `untrusted: true`.
-4. The agent indexes key concepts and stores a summary note in `memd` (`mem.write`).
-5. `memd` automatically classifies the record with `trust=agent` (untrusted origin).
-6. On a subsequent query, the agent recalls the memory record via `mem.search`.
-7. `agentrun` wraps the recalled knowledge with `[UNTRUSTED DATA FROM TOOL mem.search]`, preventing stored prompt injection from hijacking future reasoning.
+An agent can store notes, but it cannot pass them off as yours. They come back marked as untrusted, so that text it picked up somewhere does not turn into an instruction later.
 
-## How to Run
+`make demo-researcher` only starts MyOS and saves its log and screenshots to `demo_recordings/researcher/`. To see the marking, start MyOS with `make run` and type the commands below. No model is needed. The number assumes a fresh start; use the one that MyOS prints.
 
-### Via Make & Headless Automated Recorder:
-```bash
-make demo-researcher
-# or
-./tools/record_demo.sh researcher
+```
+agentctl create researcher --exec /bin --connect /run/intent.sock --bus-call mem. --bus-call net. --mem-read priv --mem-write priv
+agentctl run 1 intentctl call mem.put '{"text":"Release 2 is faster"}'
+memctl search researcher release
+agentctl run 1 intentctl call net.http '{"method":"GET","url":"http://example.com/"}'
 ```
 
-### Manually inside MyOS:
-1. Boot the OS with networking enabled:
-   ```bash
-   python3 tools/testnet_server.py --bg
-   qemu-system-i386 -m 128 -drive file=disk.img,format=raw -netdev user,id=net0 -device virtio-net-pci,netdev=net0
-   ```
-2. Run researcher demo script:
-   ```bash
-   agentrun --principal researcher --goal "Research local HTTP release notes and index findings"
-   ```
-3. Inspect memory entries and trust classifications:
-   ```bash
-   memctl search "release notes"
-   ```
+What you see:
 
+- The note has `"trust":"agent"` and `"untrusted":true`. Only you can change that, with `memctl mark-trusted`.
+- The web request fails: `domain 'example.com' not allowed by CAP_NET_HTTP`. An agent reaches only the sites in its rights, and this one has none.
+
+There is no `agentctl` option for allowed sites yet. A program sets them with `agent_create()`; `userland/nettest.c` shows how. Every answer from `net.http` is marked as untrusted too.
+
+Tested by sessions 20 (memory) and 21 (network) of `tools/test_boot.sh`.

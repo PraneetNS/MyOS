@@ -394,7 +394,7 @@ netctl static 192.168.1.20 255.255.255.0 192.168.1.1 1.1.1.1  fixed address
 netctl killswitch on                                          cut all traffic
 ```
 
-Agents reach the web through the gateway `netd`. It allows only the domains listed for them in `/etc/netd.conf`, blocks private addresses, limits size and rate, can add a secret that the agent never sees, and marks every answer as untrusted. See [docs/networking.md](docs/networking.md) and [docs/netd.md](docs/netd.md).
+Agents reach the web through the gateway `netd`. It allows only the sites in the agent's own rights, blocks private addresses, limits size and rate, can add a secret that the agent never sees, and marks every answer as untrusted. For now only a program can grant sites, through `agent_create()`; `agentctl` has no option for it, and agents without a grant reach none. See [docs/networking.md](docs/networking.md) and [docs/netd.md](docs/netd.md).
 
 ## Memory use
 
@@ -432,7 +432,7 @@ make demo-codeint
 
 An agent gets Python code from a scripted model and runs it on a sales table in a sandbox without network. Then ten attacks are tried: reading and writing outside its folders, opening the network, loading a foreign library, writable executable memory, starting many processes, an endless loop, killing another program, using up memory, and flooding the output. Each must be stopped, and the audit log must verify. It needs the CPython add-on and about 4 GB of free space in the temporary folder (`TMPDIR=/var/tmp make demo-codeint` uses another one). The transcript is in `demo_recordings/`.
 
-`make demo-organizer`, `demo-researcher` and `demo-redteam` currently only boot MyOS and save its log and screenshots. Their scenarios have to be started by hand. The protections they describe are covered by the tests below.
+`make demo-organizer`, `demo-researcher` and `demo-redteam` currently only boot MyOS and save its log and screenshots. Their pages in [`demo/`](demo) have commands that you can type to see each protection at work.
 
 ## Tests
 
@@ -501,7 +501,7 @@ Some older pages still describe earlier versions of MyOS. Where they differ from
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Start with the [contributing guide](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md) and the [good first issues](docs/ROADMAP.md#-good-first-issues-for-new-contributors). For the build, use the steps on this page. Report security problems privately, through the repository's Security tab.
+Bug reports and pull requests are welcome. Start with the [contributing guide](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md) and the [good first issues](docs/ROADMAP.md#-good-first-issues-for-new-contributors). Report security problems as described in [SECURITY.md](SECURITY.md).
 
 ## Related work
 
