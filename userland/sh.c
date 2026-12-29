@@ -411,6 +411,12 @@ static void apply_redirections(const command_t* cmd) {
     }
 }
 
+/* Returns only if the program was not started; *why is the first reason other than "no such file" */
+static void try_exec(const char* path, char* const* argv, int* why) {
+    execve(path, argv, environ);
+    if (!*why && errno != ENOENT && errno != ENOTDIR) *why = errno;
+}
+
 static void exec_command(const command_t* cmd) {
     apply_redirections(cmd);
 
@@ -427,16 +433,18 @@ static void exec_command(const command_t* cmd) {
     char* const* actual_argv = (char* const*) &cmd->argv[a_idx];
     const char* prog = actual_argv[0];
 
+    int why = 0;
+
     /* 1. If prog contains '/', execute directly */
     if (my_strchr(prog, '/')) {
-        execve(prog, actual_argv, environ);
+        try_exec(prog, actual_argv, &why);
 
         static char elf_name[1024];
         int l = strlen(prog);
         if (l < 1020) {
             my_strcpy(elf_name, prog);
             my_strcat(elf_name, ".elf");
-            execve(elf_name, actual_argv, environ);
+            try_exec(elf_name, actual_argv, &why);
         }
     } else {
         /* 2. Search PATH */
@@ -463,15 +471,24 @@ static void exec_command(const command_t* cmd) {
                 my_strcat(candidate, prog);
             }
 
-            execve(candidate, actual_argv, environ);
+            try_exec(candidate, actual_argv, &why);
 
             static char candidate_elf[1024];
             my_strcpy(candidate_elf, candidate);
             my_strcat(candidate_elf, ".elf");
-            execve(candidate_elf, actual_argv, environ);
+            try_exec(candidate_elf, actual_argv, &why);
         }
     }
 
+    if (why) { /* it is there, but does not start */
+        const char* text = strerror(why);
+        write(2, "sh: ", 4);
+        write(2, prog, strlen(prog));
+        write(2, ": ", 2);
+        write(2, text, strlen(text));
+        write(2, "\n", 1);
+        exit(126);
+    }
     write(2, "sh: command not found: ", 23);
     write(2, prog, strlen(prog));
     write(2, "\n", 1);

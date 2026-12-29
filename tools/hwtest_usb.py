@@ -89,8 +89,14 @@ def healthy(vm):
 def events(vm, qmp, device, act, seconds=2):
     """(type, code, value) of all input events while act() runs, read by a program in the VM"""
     qmp_start = len(vm.console)
-    vm.vm.send_line(f"timeout {seconds} cat /dev/input/{device} > /tmp/ev ; /usr/bin/od -An -v -tx1 /tmp/ev ; echo 'E'V-END")
-    time.sleep(0.5 * SLOW)
+    # The device is open before it says so, and keeps the events until cat reads them
+    vm.vm.send_line(f"/bin/ash -c 'exec 3< /dev/input/{device} ; echo EV-\"\"OPEN ; timeout {seconds} cat <&3 > /tmp/ev' ; "
+                    "/usr/bin/od -An -v -tx1 /tmp/ev ; echo 'E'V-END")
+    end = time.monotonic() + 30 * SLOW
+    while "EV-OPEN" not in vm.console[qmp_start:]:
+        vm.vm.drain(0.05)
+        if time.monotonic() > end:
+            raise AssertionError(f"cannot open {device}; tail:\n" + vm.console[-2000:])
     act()
     end = time.monotonic() + (seconds + 15) * SLOW
     while "EV-END" not in vm.console[qmp_start:]:

@@ -371,6 +371,25 @@ def test_ata(tmp):
         vm.check("cat /proc/partitions", "hda", "nvme0n1p1")
         vm.poweroff()
 
+    # A disk that needs more than a second per sector, as on a busy host: late, but the right data
+    sock = os.path.join(tmp, "monitor")
+    places = (300 * MB, 301 * MB)
+    for n, at in enumerate(places):
+        put(disk, at, pattern(20 + n, 4096))
+    with boot(disk, ["-device", "ide-hd,drive=d0,bus=ide.0,unit=0", "-monitor", f"unix:{sock},server,nowait"]) as vm:
+        read = "/usr/bin/dd if=/dev/hda bs=4096 count=1 skip={} | /usr/bin/md5sum"
+        vm.run(read.format(200 * MB // 4096)) # the programs are in memory now
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(sock)
+            s.sendall(b"block_set_io_throttle d0 400 0 0 0 0 0\n")
+            time.sleep(0.5)
+            for n, at in enumerate(places):
+                vm.check(read.format(at // 4096), md5(pattern(20 + n, 4096)), timeout=60)
+            s.sendall(b"block_set_io_throttle d0 0 0 0 0 0 0\n")
+            time.sleep(0.5)
+        healthy(vm)
+        vm.poweroff()
+
 
 def run(names):
     for name in names:

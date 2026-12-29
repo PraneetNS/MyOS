@@ -316,6 +316,10 @@ def mkfs(path, kbytes, *options, tree=None):
     """An empty or filled image. options as for mke2fs."""
     if os.path.exists(path):
         os.unlink(path)
+    if "revision=0" in options and "-r option has been removed" not in subprocess.run(
+            ["mke2fs", "-r", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False).stdout:
+        at = options.index("revision=0")  # e2fsprogs before 1.47.1 has another name for it
+        options = (*options[:at - 1], "-r", "0", *options[at + 1:])
     cmd = ["mke2fs", "-q", "-F", *options]
     if tree:
         cmd += ["-d", tree]
@@ -330,8 +334,9 @@ def fsck(path):
         raise AssertionError(text)
 
 
-def host_model(top):
-    """The model of a directory on this machine"""
+def host_model(top, unlock=False):
+    """The model of a directory on this machine. unlock: give the owner access after the modes are known,
+    because only root can read what nobody may read."""
     seen = {}
 
     def load(path):
@@ -339,6 +344,8 @@ def host_model(top):
         mode = st.st_mode & 0o7777
         if os.path.islink(path):
             return Node("l", mode, os.readlink(path))
+        if unlock:
+            os.chmod(path, mode | 0o700)
         if os.path.isdir(path):
             n = Node("d", mode)
             n.children = {name: load(os.path.join(path, name)) for name in os.listdir(path)}
@@ -364,9 +371,11 @@ def debugfs_lines(image, workdir):
     sh("rm", "-rf", top)
     os.mkdir(top)
     text = sh("debugfs", "-R", f"rdump / {top}", image)
+    # Only root can give files away. Owners are not compared.
+    text = re.sub(r"(?m)^(rdump|dump_file): Operation not permitted while changing ownership of .*\n", "", text)
     if re.search(r"rdump: .*(corrupt|error|while)", text):
         raise AssertionError(text)
-    m = host_model(top)
+    m = host_model(top, unlock=True)
     return without_links(m.lines(m.root, ""))
 
 
