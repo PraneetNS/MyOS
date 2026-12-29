@@ -2114,10 +2114,11 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 uint8_t dtype = (k_ent.d_type == 2) ? 4 : 8; /* DT_DIR = 4, DT_REG = 8 */
-                if (dtype == 8 && me->fds[fd]->vnode && me->fds[fd]->vnode->ops && me->fds[fd]->vnode->ops->lookup) {
+                if (k_ent.d_link == 1) dtype = 10; /* DT_LNK = 10 */
+                if (dtype == 8 && k_ent.d_link == 0 && me->fds[fd]->vnode && me->fds[fd]->vnode->ops && me->fds[fd]->vnode->ops->lookup) {
                     vnode_t* ch_vn = 0;
                     if (me->fds[fd]->vnode->ops->lookup(me->fds[fd]->vnode, k_ent.d_name, &ch_vn) == 0 && ch_vn) {
-                        if (vfs_is_symlink(ch_vn, 0, 0) > 0) dtype = 10; /* DT_LNK = 10 */
+                        if (vfs_is_symlink(ch_vn, 0, 0) > 0) dtype = 10;
                         vnode_unref(ch_vn);
                     }
                 }
