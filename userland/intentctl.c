@@ -79,7 +79,8 @@ int main(int argc, char** argv) {
         const char* args = (argc >= 4) ? argv[3] : "{}";
 
         static char res[INTENT_MAX_MSG_LEN];
-        int rc = intent_call(fd, skill, args, res, sizeof(res), 15000);
+        /* As long as the bus allows: a model or agent.wait can take that long */
+        int rc = intent_call(fd, skill, args, res, sizeof(res), 60000);
         if (rc == 0) {
             printf("%s\n", res);
         } else {

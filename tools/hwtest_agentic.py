@@ -516,6 +516,7 @@ def test_queue(g, model, traffic):
         traffic.one() # one at a time, so that the order here is the order in which modeld sent them
     traffic.gate.set()
     order = traffic.order
+    check(len(order) == 8, f"only {len(order)} of 8 requests reached the model: {order}")
     # The four of agent a may have reached modeld in any order; the last two of them must wait for the others
     third = [i for i, tag in enumerate(order) if tag[0] == "a"][2]
     check(max(order.index(t) for t in ("b0", "c0", "d0")) < third, f"not in turn: {order}")
