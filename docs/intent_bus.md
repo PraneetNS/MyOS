@@ -62,7 +62,7 @@ All socket messages begin with a 12-byte header matching the `win_protocol.h` fo
 
 ```c
 struct intent_header {
-    uint32_t len;      /* Total message size including this header (max 16384) */
+    uint32_t len;      /* Total message size including this header (max 32768) */
     uint16_t type;     /* INTENT_MSG_* message type identifier */
     uint16_t flags;    /* Reserved flags / protocol version */
     uint32_t call_id;  /* Correlation ID matching request and response */
@@ -79,14 +79,14 @@ Immediately following the 12-byte header is the JSON body encoded in UTF-8.
 | `2` | `INTENT_MSG_REGISTER_ACK`| Daemon -> Client | `{"ok": bool, "error": str}` | Registration result |
 | `3` | `INTENT_MSG_UNREGISTER` | Client -> Daemon | `{"name": str}` | Unregister a skill |
 | `4` | `INTENT_MSG_UNREGISTER_ACK`| Daemon -> Client | `{"ok": bool, "error": str}` | Unregistration result |
-| `5` | `INTENT_MSG_LIST` | Client -> Daemon | `{}` | List registered skills |
+| `5` | `INTENT_MSG_LIST` | Client -> Daemon | `{"callable": bool, "schemas": bool}` (both optional) | List registered skills, or only those the caller may call, with `input_schema` |
 | `6` | `INTENT_MSG_LIST_ACK` | Daemon -> Client | `{"skills": [{"name": str, "description": str, "provider_agent": int, "sensitive": bool}]}` | Active skills listing |
 | `7` | `INTENT_MSG_CALL` | Caller -> Daemon | `{"skill": str, "args": obj}` | Invoke a skill |
 | `8` | `INTENT_MSG_CALL_FORWARD`| Daemon -> Provider| `{"call_id": int, "skill": str, "args": obj, "caller_agent": int, "caller_pid": int}` | Forward call to provider |
 | `9` | `INTENT_MSG_RESULT` | Both directions | `{"call_id": int, "ok": bool, "result": any, "error": str}` | Return execution result |
 | `10` | `INTENT_MSG_LIST_APPROVALS`| Client -> Daemon | `{}` | Query pending approvals |
-| `11` | `INTENT_MSG_LIST_APPROVALS_ACK`| Daemon -> Client| `{"approvals": [{"id": int, "skill": str, "caller_agent": int, "provider_agent": int}]}` | List pending approvals |
-| `12` | `INTENT_MSG_RESOLVE_APPROVAL`| Client -> Daemon| `{"id": int, "approved": bool}` | Approve or deny pending call |
+| `11` | `INTENT_MSG_LIST_APPROVALS_ACK`| Daemon -> Client| `{"approvals": [{"id": int, "skill": str, "caller_agent": int, "provider_agent": int, "args": str, "args_cut": bool}]}` | List pending approvals. `args` (first 200 bytes) is only sent to non-agent callers |
+| `12` | `INTENT_MSG_RESOLVE_APPROVAL`| Client -> Daemon| `{"id": int, "approved": bool}` | Approve or deny pending call. Refused and audited when an agent sends it |
 | `13` | `INTENT_MSG_RESOLVE_APPROVAL_ACK`| Daemon -> Client| `{"ok": bool, "error": str}` | Approval resolution ack |
 | `14` | `INTENT_MSG_STATS` | Client -> Daemon | `{}` | Request daemon statistics |
 | `15` | `INTENT_MSG_STATS_ACK` | Daemon -> Client | `{"calls_total": int, "calls_succeeded": int, "calls_denied": int, ...}` | Bus metrics |
@@ -158,7 +158,10 @@ end)
 intent.serve()
 ```
 
-### 5.4 Management CLI: `intentctl`
+### 5.4 Built-in Skills: `skilld`
+`skilld` starts at boot and provides `fs.list`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.delete` (sensitive), `sys.meminfo`, `sys.processes` and `sys.time`. It runs unconfined, so it does no work under its own identity. Each call runs in a forked child that first attaches to the calling agent, and the kernel then applies that agent's capabilities, syscall profile and audit trail.
+
+### 5.5 Management CLI: `intentctl`
 ```bash
 # List all registered skills, their providers, and sensitivity status
 intentctl list

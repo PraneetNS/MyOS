@@ -21,7 +21,9 @@
 
 #define SERIAL_PORT_PATH "/dev/serial1"
 #define MAX_SERIAL_FRAME 65536
-#define BRIDGE_TIMEOUT_MS 15000
+#define BRIDGE_TIMEOUT_MS 55000   /* below intentd's 60 s ceiling */
+#define BRIDGE_PROBE_MS 1000
+#define BRIDGE_PROBE_TTL_MS 5000
 
 /* CRC32 lookup table */
 static uint32_t s_crc32_table[256];
@@ -140,11 +142,22 @@ static void hash_to_hex(const uint8_t* hash, char* hex_out, size_t hex_len) {
     hex_out[count * 2] = '\0';
 }
 
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+int clock_gettime(clockid_t clk, struct timespec* ts);
+#endif
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 /* Global state */
 static llm_model_t s_local_model;
 static bool s_local_loaded = false;
 static int s_serial_fd = -1;
-static uint32_t s_next_bridge_id = 1;
+static uint32_t s_next_bridge_id = 1; /* reseeded from the clock at start */
 static char s_direct_api_key[128] = {0};
 
 /* llama.cpp persistent worker state (shared model pages counted once system-wide) */
@@ -367,67 +380,87 @@ static int send_bridge_frame(int fd, const char* json_str, size_t len) {
     return 0;
 }
 
-static int recv_bridge_frame(int fd, char* out_buf, size_t cap, int timeout_ms) {
-    if (fd < 0 || !out_buf || cap == 0) return -1;
+/* Bytes read from the bridge that do not form a complete frame yet */
+static uint8_t s_rx[MAX_SERIAL_FRAME + 16];
+static size_t s_rx_len = 0;
 
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = POLLIN;
+static uint32_t be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
 
-    uint8_t rx[MAX_SERIAL_FRAME + 16];
-    size_t rx_len = 0;
-    int elapsed = 0;
-
-    while (elapsed < timeout_ms) {
-        pfd.revents = 0;
-        int prc = poll(&pfd, 1, 50);
-        if (prc > 0 && (pfd.revents & POLLIN)) {
-            ssize_t n = read(fd, rx + rx_len, sizeof(rx) - rx_len);
-            if (n > 0) {
-                rx_len += (size_t)n;
-
-                /* Scan rx for a valid frame */
-                bool found = false;
-                for (size_t offset = 0; offset + 8 <= rx_len; offset++) {
-                    uint32_t flen = ((uint32_t)rx[offset] << 24) | ((uint32_t)rx[offset+1] << 16) |
-                                   ((uint32_t)rx[offset+2] << 8) | (uint32_t)rx[offset+3];
-                    uint32_t fcrc = ((uint32_t)rx[offset+4] << 24) | ((uint32_t)rx[offset+5] << 16) |
-                                   ((uint32_t)rx[offset+6] << 8) | (uint32_t)rx[offset+7];
-
-                    if (flen == 0 || flen > MAX_SERIAL_FRAME) continue;
-                    if (rx_len < offset + 8 + flen) continue;
-
-                    /* Check CRC */
-                    uint32_t actual_crc = calc_crc32(rx + offset + 8, flen);
-                    if (actual_crc == fcrc) {
-                        /* Valid frame found! */
-                        if (flen >= cap) flen = cap - 1;
-                        memcpy(out_buf, rx + offset + 8, flen);
-                        out_buf[flen] = '\0';
-
-                        /* Check if frame is push-key */
-                        static json_doc_t pk_doc;
-                        if (json_parse(&pk_doc, out_buf, flen) == JSON_ERR_OK && pk_doc.root) {
-                            const char* ptype = json_obj_get_str(pk_doc.root, "type");
-                            if (ptype && strcmp(ptype, "push-key") == 0) {
-                                const char* pkey = json_obj_get_str(pk_doc.root, "key");
-                                if (pkey) {
-                                    strncpy(s_direct_api_key, pkey, sizeof(s_direct_api_key) - 1);
-                                    s_direct_api_key[sizeof(s_direct_api_key) - 1] = '\0';
-                                    printf("[modeld] Received direct API key into RAM (never saved to disk)\n");
-                                }
-                            }
-                        }
-                        found = true;
-                        return (int)flen;
-                    }
-                }
-                (void)found;
-            }
+/* Take the next CRC-valid frame out of s_rx, skipping line noise. Returns its length or 0. */
+static size_t take_frame(char* out_buf, size_t cap) {
+    for (size_t off = 0; off + 8 <= s_rx_len; off++) {
+        uint32_t flen = be32(s_rx + off);
+        if (flen == 0 || flen > MAX_SERIAL_FRAME || s_rx_len < off + 8 + flen) continue;
+        if (calc_crc32(s_rx + off + 8, flen) != be32(s_rx + off + 4)) continue;
+        bool fits = flen < cap;
+        if (fits) {
+            memcpy(out_buf, s_rx + off + 8, flen);
+            out_buf[flen] = '\0';
         }
-        elapsed += 50;
+        size_t used = off + 8 + flen;
+        memmove(s_rx, s_rx + used, s_rx_len - used);
+        s_rx_len -= used;
+        if (fits) return flen;
+        off = (size_t)-1; /* too large to use: rescan from the start */
     }
-    return -ETIMEDOUT;
+    return 0;
+}
+
+/* Wait for the reply to req_id. Handles push-key frames and drops replies to requests
+ * that already timed out, so one caller never receives another caller's answer. */
+static int recv_bridge_reply(int fd, uint32_t req_id, char* out_buf, size_t cap, int timeout_ms) {
+    if (fd < 0 || !out_buf || cap == 0) return -1;
+    static json_doc_t fdoc;
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        size_t flen;
+        while ((flen = take_frame(out_buf, cap)) > 0) {
+            if (json_parse(&fdoc, out_buf, flen) != JSON_ERR_OK || !fdoc.root) continue;
+            const char* ptype = json_obj_get_str(fdoc.root, "type");
+            if (ptype && strcmp(ptype, "push-key") == 0) {
+                const char* pkey = json_obj_get_str(fdoc.root, "key");
+                if (pkey) {
+                    snprintf(s_direct_api_key, sizeof(s_direct_api_key), "%s", pkey);
+                    printf("[modeld] Received direct API key into RAM (never saved to disk)\n");
+                }
+                continue;
+            }
+            int id = 0;
+            if (json_obj_get_int(fdoc.root, "id", &id) == 0 && (uint32_t)id == req_id) return (int)flen;
+        }
+
+        uint64_t now = now_ms();
+        if (now >= deadline) return -ETIMEDOUT;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int wait = (int)(deadline - now);
+        if (poll(&pfd, 1, wait > 50 ? 50 : wait) <= 0 || !(pfd.revents & POLLIN)) continue;
+        if (s_rx_len == sizeof(s_rx)) s_rx_len = 0; /* full without one valid frame: noise */
+        ssize_t n = read(fd, s_rx + s_rx_len, sizeof(s_rx) - s_rx_len);
+        if (n > 0) s_rx_len += (size_t)n;
+    }
+}
+
+/* COM2 always opens, so ask whether a bridge is really listening on the other end. */
+static bool bridge_alive(void) {
+    static uint64_t checked = 0;
+    static bool alive = false;
+    uint64_t now = now_ms();
+    if (checked && now - checked < BRIDGE_PROBE_TTL_MS) return alive;
+
+    alive = false;
+    int fd = open_bridge_serial();
+    if (fd >= 0) {
+        char ping[64], pong[1024];
+        uint32_t id = s_next_bridge_id++;
+        int n = snprintf(ping, sizeof(ping), "{\"id\":%u,\"type\":\"ping\"}", (unsigned int)id);
+        alive = send_bridge_frame(fd, ping, (size_t)n) == 0 &&
+                recv_bridge_reply(fd, id, pong, sizeof(pong), BRIDGE_PROBE_MS) > 0;
+    }
+    checked = now_ms();
+    return alive;
 }
 
 /* Local token callback accumulation */
@@ -449,64 +482,13 @@ static void local_token_cb(const char* piece, int token, void* udata) {
     }
 }
 
-static void serialize_json_val(const json_val_t* v, json_buf_t* jb) {
-    if (!v) { json_buf_append_null(jb); return; }
-    switch (v->type) {
-        case JSON_TYPE_NULL:
-            json_buf_append_null(jb);
-            break;
-        case JSON_TYPE_BOOL:
-            json_buf_append_bool(jb, v->u.boolean);
-            break;
-        case JSON_TYPE_NUMBER:
-            if (v->u.num.is_int) {
-                json_buf_append_int(jb, v->u.num.int_val);
-            } else {
-                char s[32];
-                snprintf(s, sizeof(s), "%g", v->u.num.dbl_val);
-                json_buf_append_raw(jb, s, strlen(s));
-            }
-            break;
-        case JSON_TYPE_STRING:
-            json_buf_append_str_n(jb, v->u.str.ptr, v->u.str.len);
-            break;
-        case JSON_TYPE_ARRAY: {
-            json_buf_arr_start(jb);
-            const json_val_t* curr = v->u.arr.head;
-            bool first = true;
-            while (curr) {
-                if (!first) json_buf_append_raw(jb, ",", 1);
-                first = false;
-                serialize_json_val(curr, jb);
-                curr = curr->next;
-            }
-            json_buf_arr_end(jb);
-            break;
-        }
-        case JSON_TYPE_OBJECT: {
-            json_buf_obj_start(jb);
-            const json_val_t* curr = v->u.obj.head;
-            while (curr) {
-                if (curr->key) {
-                    json_buf_obj_key(jb, curr->key);
-                    serialize_json_val(curr, jb);
-                }
-                curr = curr->next;
-            }
-            json_buf_obj_end(jb);
-            break;
-        }
-    }
-}
-
 /* Handler: model.status */
 static int handle_model_status(const char* skill, const char* args_json,
                                char* result_json, size_t result_cap,
                                char* err_buf, size_t err_cap, void* udata) {
     (void)skill; (void)args_json; (void)err_buf; (void)err_cap; (void)udata;
 
-    int sfd = open_bridge_serial();
-    bool host_ok = (sfd >= 0);
+    bool host_ok = bridge_alive();
     char gguf_path[256];
     bool llama_ok = find_gguf_model(gguf_path, sizeof(gguf_path));
 
@@ -599,8 +581,9 @@ static int handle_model_complete(const char* skill, const char* args_json,
     }
 
     static json_doc_t doc;
-    if (json_parse(&doc, args_json, strlen(args_json)) != JSON_ERR_OK || !doc.root) {
-        snprintf(err_buf, err_cap, "Invalid JSON arguments");
+    json_err_t perr = json_parse(&doc, args_json, strlen(args_json));
+    if (perr != JSON_ERR_OK || !doc.root) {
+        snprintf(err_buf, err_cap, "Invalid JSON arguments: %s", json_strerror(perr));
         return -1;
     }
 
@@ -625,21 +608,24 @@ static int handle_model_complete(const char* skill, const char* args_json,
     const char* backend_req = json_obj_get_str(doc.root, "backend");
     if (!backend_req || backend_req[0] == '\0') backend_req = "auto";
 
-    /* Backend permissions check */
+    /* Backend permissions check. It also limits what "auto" may pick below. */
+    uint32_t allowed = MODEL_BACKEND_ALL;
     if (caller_agent > 0) {
         agent_info_t info;
-        if (agent_info(caller_agent, &info) == 0 && info.caps.model_backends != 0) {
-            uint32_t mb = info.caps.model_backends;
-            if (strcmp(backend_req, "host") == 0 && !(mb & MODEL_BACKEND_HOST)) {
-                audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:host");
-                snprintf(err_buf, err_cap, "Agent lacks permission for host backend");
-                return -EACCES;
-            }
-            if ((strcmp(backend_req, "local") == 0 || strcmp(backend_req, "llama") == 0) && !(mb & MODEL_BACKEND_LOCAL)) {
-                audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:local");
-                snprintf(err_buf, err_cap, "Agent lacks permission for local backend");
-                return -EACCES;
-            }
+        if (agent_info(caller_agent, &info) != 0) {
+            snprintf(err_buf, err_cap, "Unknown agent");
+            return -EACCES;
+        }
+        if (info.caps.model_backends != 0) allowed = info.caps.model_backends;
+        if ((strcmp(backend_req, "host") == 0 || strcmp(backend_req, "direct") == 0) && !(allowed & MODEL_BACKEND_HOST)) {
+            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:host");
+            snprintf(err_buf, err_cap, "Agent lacks permission for host backend");
+            return -EACCES;
+        }
+        if ((strcmp(backend_req, "local") == 0 || strcmp(backend_req, "llama") == 0) && !(allowed & MODEL_BACKEND_LOCAL)) {
+            audit_append(caller_agent, AUDIT_EVENT_BUS_DENIED, "denied model backend:local");
+            snprintf(err_buf, err_cap, "Agent lacks permission for local backend");
+            return -EACCES;
         }
     }
 
@@ -653,15 +639,16 @@ static int handle_model_complete(const char* skill, const char* args_json,
     hash_to_hex(phash, prompt_hex, sizeof(prompt_hex));
 
     /* Decide backend */
-    int sfd = open_bridge_serial();
-    bool can_host = (sfd >= 0);
+    bool wants_host = strcmp(backend_req, "host") == 0 || strcmp(backend_req, "auto") == 0;
+    bool can_host = wants_host && (allowed & MODEL_BACKEND_HOST) && bridge_alive();
+    int sfd = can_host ? open_bridge_serial() : -1;
     char gguf_path[256];
-    bool can_llama = find_gguf_model(gguf_path, sizeof(gguf_path));
-    bool can_local = s_local_loaded || can_llama;
+    bool can_llama = (allowed & MODEL_BACKEND_LOCAL) && find_gguf_model(gguf_path, sizeof(gguf_path));
+    bool can_local = (allowed & MODEL_BACKEND_LOCAL) && (s_local_loaded || can_llama);
     bool can_direct = (s_direct_api_key[0] != '\0');
 
     const char* model_override = json_obj_get_str(doc.root, "model");
-    if (model_override && model_override[0]) {
+    if (model_override && model_override[0] && (allowed & MODEL_BACKEND_LOCAL)) {
         if (model_override[0] == '/') {
             snprintf(gguf_path, sizeof(gguf_path), "%s", model_override);
         } else {
@@ -702,9 +689,8 @@ static int handle_model_complete(const char* skill, const char* args_json,
         /* "auto" backend resolution */
         if (can_host) {
             strcpy(backend_selected, "host");
-        } else if (can_direct) {
-            strcpy(backend_selected, "direct");
         } else if (can_llama) {
+            /* "direct" is still a stub, so it only runs when asked for by name */
             strcpy(backend_selected, "llama");
         } else if (can_local) {
             strcpy(backend_selected, "local");
@@ -719,7 +705,9 @@ static int handle_model_complete(const char* skill, const char* args_json,
 
     if (strcmp(backend_selected, "host") == 0) {
         /* Format request for host bridge */
-        char bridge_req[8192];
+        static char bridge_req[INTENT_MAX_MSG_LEN];
+        static char bridge_resp[INTENT_MAX_MSG_LEN];
+        const char* fail = NULL;
         uint32_t req_id = s_next_bridge_id++;
         json_buf_t bjb;
         json_buf_init(&bjb, bridge_req, sizeof(bridge_req));
@@ -733,87 +721,98 @@ static int handle_model_complete(const char* skill, const char* args_json,
         json_buf_obj_key(&bjb, "temperature");
         json_buf_append_raw(&bjb, tbuf, strlen(tbuf));
         json_buf_obj_key(&bjb, "messages");
-        serialize_json_val(msgs_val, &bjb);
+        json_buf_append_val(&bjb, msgs_val);
         const json_val_t* tools_val = json_obj_get_arr(doc.root, "tools");
         if (tools_val) {
             json_buf_obj_key(&bjb, "tools");
-            serialize_json_val(tools_val, &bjb);
+            json_buf_append_val(&bjb, tools_val);
         }
         json_buf_obj_end(&bjb);
+        if (bjb.error) {
+            snprintf(err_buf, err_cap, "Conversation too large for the host bridge");
+            return -1;
+        }
 
-        if (send_bridge_frame(sfd, bridge_req, strlen(bridge_req)) != 0) {
+        int n = -1;
+        if (send_bridge_frame(sfd, bridge_req, bjb.len) != 0) {
+            fail = "Failed to write to host bridge";
+        } else if ((n = recv_bridge_reply(sfd, req_id, bridge_resp, sizeof(bridge_resp), BRIDGE_TIMEOUT_MS)) < 0) {
+            fail = "Host bridge read timed out";
+        }
+        if (fail) {
             close_bridge_serial();
-            if (strcmp(backend_req, "auto") == 0 && can_local) {
-                /* Fallback to local */
-                strcpy(backend_selected, "local");
-            } else {
-                snprintf(err_buf, err_cap, "Failed to write to host bridge");
+            if (strcmp(backend_req, "auto") != 0 || !can_local) {
+                snprintf(err_buf, err_cap, "%s", fail);
                 return -1;
             }
+            strcpy(backend_selected, can_llama ? "llama" : "local");
         } else {
-            char bridge_resp[8192];
-            int n = recv_bridge_frame(sfd, bridge_resp, sizeof(bridge_resp), BRIDGE_TIMEOUT_MS);
-            if (n < 0) {
-                close_bridge_serial();
-                if (strcmp(backend_req, "auto") == 0 && can_local) {
-                    /* Fallback to local */
-                    strcpy(backend_selected, "local");
-                } else {
-                    snprintf(err_buf, err_cap, "Host bridge read timed out");
+            /* Host reply parsed */
+            static json_doc_t hdoc;
+            if (json_parse(&hdoc, bridge_resp, (size_t)n) == JSON_ERR_OK && hdoc.root) {
+                const json_val_t* usage_v = json_obj_get(hdoc.root, "usage");
+                if (usage_v) {
+                    json_obj_get_int(usage_v, "in", &in_tokens);
+                    json_obj_get_int(usage_v, "out", &out_tokens);
+                }
+                const char* herr = json_obj_get_str(hdoc.root, "error");
+                if (herr && herr[0]) {
+                    /* Report it. Falling back to another model would hide the cause. */
+                    if (in_tokens + out_tokens > 0)
+                        agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
+                    char edetail[64];
+                    snprintf(edetail, sizeof(edetail), "model c:%u b:host failed h:%.8s",
+                             (unsigned int)caller_agent, prompt_hex);
+                    audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, edetail);
+                    snprintf(err_buf, err_cap, "Model error: %s", herr);
                     return -1;
                 }
-            } else {
-                /* Host reply parsed */
-                static json_doc_t hdoc;
-                if (json_parse(&hdoc, bridge_resp, (size_t)n) == JSON_ERR_OK && hdoc.root) {
-                    const json_val_t* usage_v = json_obj_get(hdoc.root, "usage");
-                    if (usage_v) {
-                        json_obj_get_int(usage_v, "in", &in_tokens);
-                        json_obj_get_int(usage_v, "out", &out_tokens);
-                    }
-                    if (out_tokens <= 0) out_tokens = 10;
-                    if (in_tokens <= 0) in_tokens = 20;
+                if (out_tokens <= 0) out_tokens = 10;
+                if (in_tokens <= 0) in_tokens = 20;
 
-                    /* Copy host response into result_json with backend_used */
-                    const char* ptext = json_obj_get_str(hdoc.root, "text");
-                    const json_val_t* ptc = json_obj_get(hdoc.root, "tool_calls");
+                /* Copy host response into result_json with backend_used */
+                const char* ptext = json_obj_get_str(hdoc.root, "text");
+                const json_val_t* ptc = json_obj_get(hdoc.root, "tool_calls");
 
-                    json_buf_t jb;
-                    json_buf_init(&jb, result_json, result_cap);
-                    json_buf_obj_start(&jb);
-                    json_buf_obj_key(&jb, "text");
-                    json_buf_append_str(&jb, ptext ? ptext : "");
-                    json_buf_obj_key(&jb, "backend_used");
-                    json_buf_append_str(&jb, "host");
-                    json_buf_obj_key(&jb, "usage");
-                    json_buf_obj_start(&jb);
-                    json_buf_obj_key(&jb, "in");
-                    json_buf_append_int(&jb, in_tokens);
-                    json_buf_obj_key(&jb, "out");
-                    json_buf_append_int(&jb, out_tokens);
-                    json_buf_obj_key(&jb, "total");
-                    json_buf_append_int(&jb, in_tokens + out_tokens);
-                    json_buf_obj_end(&jb);
+                json_buf_t jb;
+                json_buf_init(&jb, result_json, result_cap);
+                json_buf_obj_start(&jb);
+                json_buf_obj_key(&jb, "text");
+                json_buf_append_str(&jb, ptext ? ptext : "");
+                json_buf_obj_key(&jb, "backend_used");
+                json_buf_append_str(&jb, "host");
+                json_buf_obj_key(&jb, "usage");
+                json_buf_obj_start(&jb);
+                json_buf_obj_key(&jb, "in");
+                json_buf_append_int(&jb, in_tokens);
+                json_buf_obj_key(&jb, "out");
+                json_buf_append_int(&jb, out_tokens);
+                json_buf_obj_key(&jb, "total");
+                json_buf_append_int(&jb, in_tokens + out_tokens);
+                json_buf_obj_end(&jb);
 
-                    json_buf_obj_key(&jb, "tool_calls");
-                    if (ptc) {
-                        serialize_json_val(ptc, &jb);
-                    } else {
-                        json_buf_arr_start(&jb);
-                        json_buf_arr_end(&jb);
-                    }
-                    json_buf_obj_end(&jb);
-
-                    /* Charge actual tokens */
-                    agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
-
-                    /* Audit log */
-                    char detail[64];
-                    snprintf(detail, sizeof(detail), "model c:%u b:host in:%u out:%u h:%.8s",
-                             (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
-                    audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
-                    return 0;
+                json_buf_obj_key(&jb, "tool_calls");
+                if (ptc) {
+                    json_buf_append_val(&jb, ptc);
+                } else {
+                    json_buf_arr_start(&jb);
+                    json_buf_arr_end(&jb);
                 }
+                json_buf_obj_end(&jb);
+
+                /* Charge actual tokens */
+                agent_charge_tokens(caller_agent, (uint32_t)(in_tokens + out_tokens));
+                if (jb.error) {
+                    snprintf(err_buf, err_cap, "Model reply too large");
+                    return -1;
+                }
+
+                /* Audit log */
+                char detail[64];
+                snprintf(detail, sizeof(detail), "model c:%u b:host in:%u out:%u h:%.8s",
+                         (unsigned int)caller_agent, (unsigned int)in_tokens, (unsigned int)out_tokens, prompt_hex);
+                audit_append(caller_agent, AUDIT_EVENT_BUS_CALL, detail);
+                return 0;
             }
         }
     }
@@ -906,7 +905,7 @@ static int handle_model_complete(const char* skill, const char* args_json,
             const json_val_t* jschema = json_obj_get(doc.root, "json_schema");
             if (jschema && jschema->type == JSON_TYPE_OBJECT) {
                 json_buf_obj_key(&wjb, "json_schema");
-                serialize_json_val(jschema, &wjb);
+                json_buf_append_val(&wjb, jschema);
             }
         }
         json_buf_obj_end(&wjb);
@@ -1062,6 +1061,9 @@ int main(int argc, char** argv) {
     }
 
     load_modeld_conf();
+
+    /* A restarted daemon must not accept replies meant for the previous one */
+    s_next_bridge_id = ((uint32_t)time(NULL) << 8 ^ (uint32_t)getpid()) & 0x3FFFFFFF;
 
     /* Load local model */
     if (llm_load(&s_local_model, "/share/stories.bin", "/share/tokenizer.bin") == 0) {

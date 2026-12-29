@@ -73,6 +73,9 @@ In MyOS:
 | **Killswitch Lockdown** | **Kernel** (`src/agent.c`, `virtio_net.c`) | PS/2 ISR sets atomic flag; timer tick & scheduler enforce immediate `SUSPENDED` state. | Agents blocked from execution within $\le 2$ PIT ticks. Hardware packets dropped. |
 | **Domain Allowlist** | **Gateway Daemon** (`netd`) | Strict URL parsing, port matching, label boundary check, DNS rebinding re-resolution. | Blocks connection with HTTP `403 Forbidden` and logs `AUDIT_EVENT_NET_DENIED`. |
 | **Human Approval Gate**| **Window Manager** (`wm`) | Server-side dialog intercepting destructive actions (`fs.delete`, privilege elevation). | Agent input dropped; agent cannot synthesize clicks on confirmation dialog. |
+| **Approval Resolution** | **Bus Daemon** (`intentd`) | Approve and deny messages are refused from any process the kernel reports as an agent. | Returns an error and logs `AUDIT_EVENT_BUS_DENIED`. An agent cannot approve its own call. |
+| **Built-in Skills** | **Kernel**, via `skilld` | Each call runs in a child attached to the calling agent before it touches a file. | The kernel applies the caller's own path rules, so `skilld` cannot act as a confused deputy. |
+| **Model Backend Allowlist** | **Model Daemon** (`modeld`) | `model_backends` limits explicit requests and what `auto` may select. | A local-only agent cannot send its prompt to the host bridge. |
 | **Memory Trust Labels**| **Memory Daemon** (`memd`) | Ignores client `from_tool` flags; automatically tags agent writes with `trust=agent`. | Agents cannot spoof `trust=user` to elevate prompt authority. |
 
 ---

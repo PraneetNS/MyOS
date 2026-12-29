@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
     const char* cmd = argv[1];
 
     if (strcmp(cmd, "list") == 0) {
-        char buf[8192];
+        static char buf[INTENT_MAX_MSG_LEN];
         if (intent_list_skills(fd, buf, sizeof(buf)) != 0) {
             fprintf(stderr, "intentctl: failed to list skills\n");
             intent_close(fd);
@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
         const char* skill = argv[2];
         const char* args = (argc >= 4) ? argv[3] : "{}";
 
-        char res[8192];
+        static char res[INTENT_MAX_MSG_LEN];
         int rc = intent_call(fd, skill, args, res, sizeof(res), 15000);
         if (rc == 0) {
             printf("%s\n", res);
@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     } else if (strcmp(cmd, "approvals") == 0) {
-        char buf[8192];
+        static char buf[INTENT_MAX_MSG_LEN];
         if (intent_list_approvals(fd, buf, sizeof(buf)) != 0) {
             fprintf(stderr, "intentctl: failed to list approvals\n");
             intent_close(fd);

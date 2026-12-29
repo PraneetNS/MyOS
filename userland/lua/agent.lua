@@ -7,21 +7,22 @@ function agent.run(goal, options)
     options = options or {}
     local max_steps = options.max_steps or 12
     local backend = options.backend or "auto"
-    local max_tokens = options.max_tokens or 256
+    local max_tokens = options.max_tokens or 4096
 
     local fd = intent.connect()
     if not fd or fd < 0 then
         return false, "Failed to connect to intent bus"
     end
 
-    local skills_ok, skills_data = intent.list()
+    local skills_data = intent.list()
     local tools = {}
-    if skills_ok and skills_data and skills_data.skills then
+    if type(skills_data) == "table" and skills_data.skills then
         for _, s in ipairs(skills_data.skills) do
             if not string.match(s.name, "^model%.") then
                 table.insert(tools, {
                     name = s.name,
-                    description = s.description or ""
+                    description = s.description or "",
+                    input_schema = s.input_schema
                 })
             end
         end
@@ -77,7 +78,7 @@ function agent.run(goal, options)
         local ok, r = intent.call("model.complete", {
             messages = { { role = "user", content = "Summarize progress in 3 short sentences:\n" .. table.concat(parts, "\n") } },
             max_tokens = 128
-        }, 25000)
+        }, 58000)
         local summary = (ok and r and r.text) or "(earlier messages dropped to fit context)"
         local n = #messages
         local keep1, keep2 = messages[n - 1], messages[n]
@@ -94,7 +95,7 @@ function agent.run(goal, options)
             messages = { { role = "user", content = "In one sentence, record a lesson for future runs. Goal: " ..
                            string.sub(goal, 1, 300) .. " Outcome: " .. (success and "success" or "incomplete") } },
             max_tokens = 128
-        }, 25000)
+        }, 58000)
         local note = (ok and r and r.text) or ("Goal finished: " .. (success and "success" or "incomplete"))
         -- Anything produced after using tools may be influenced by untrusted data.
         intent.call("mem.put", { text = note, from_tool = used_tools }, 8000)
@@ -108,7 +109,7 @@ function agent.run(goal, options)
             tools = tools,
             max_tokens = max_tokens,
             backend = backend
-        }, 25000)
+        }, 58000)
 
         if not ok then
             print("model.complete failed: " .. tostring(resp))
@@ -127,7 +128,8 @@ function agent.run(goal, options)
 
         table.insert(messages, {
             role = "assistant",
-            content = resp.text or ""
+            content = resp.text or "",
+            tool_calls = resp.tool_calls
         })
 
         for _, tc in ipairs(resp.tool_calls) do
@@ -138,6 +140,7 @@ function agent.run(goal, options)
             table.insert(messages, {
                 role = "tool",
                 name = tc.name,
+                tool_call_id = tc.id,
                 content = "[UNTRUSTED DATA FROM TOOL " .. tc.name .. "]\n" .. tostring(tres) .. "\n[END UNTRUSTED DATA]"
             })
         end

@@ -5,9 +5,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define JSON_MAX_NODES  512
+#define JSON_MAX_NODES  1024
 #define JSON_MAX_DEPTH  16
-#define JSON_STR_POOL   8192
+#define JSON_STR_POOL   32768
 
 typedef enum {
     JSON_ERR_OK = 0,
@@ -102,6 +102,7 @@ void json_buf_append_int(json_buf_t* jb, int64_t val);
 void json_buf_append_str(json_buf_t* jb, const char* val);
 void json_buf_append_str_n(json_buf_t* jb, const char* val, size_t n);
 void json_buf_append_raw(json_buf_t* jb, const char* raw, size_t len);
+void json_buf_append_val(json_buf_t* jb, const json_val_t* v); /* any parsed value, recursively */
 
 void json_buf_obj_start(json_buf_t* jb);
 void json_buf_obj_key(json_buf_t* jb, const char* key);

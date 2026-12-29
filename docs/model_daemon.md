@@ -140,7 +140,7 @@ MyOS Phase 3 resolves these challenges through five core layers:
 | **Default Toy** | stories260K (int8/fp32, ~390 KB) | **< 2 MB** (runs in -m 64) | **~35 tok/s** | None (predicts random story syllables/grammar) | Deterministic smoke tests, boot tests, zero-network environments. |
 | **Offline Demo** | stories15M (	ools/fetch_models.sh, ~60 MB) | **~75 MB** (requires -m 256) | **~4.5 tok/s** (QEMU single-core) | Incompetent / Unreliable (cannot emit strict JSON or parse schemas) | Offline interactive prompt demo, prose generation; **NOT** viable for multi-step agent tool calling. |
 | **Mock Host Bridge** | 	ools/hostbridge.py (mock mode) | **< 1 MB** guest RAM | **~140 tok/s** over COM2 serial | Deterministic scripted responses matching test schemas | Fast offline CI testing, session tests 1..21, reproducible test harness. |
-| **Frontier Cloud** | nthropic (Claude 3.5 Sonnet) / openai_compat via Host Bridge or Direct | **< 1 MB** guest RAM | Bound by host network (~50–100 tok/s) | **Production grade** (strict JSON tool calling, complex reasoning, file indexing) | Real autonomous desktop operation, organizer, semantic search, coding assistants. |
+| **Frontier Cloud** | `anthropic` (default `claude-opus-5-6`) or `openai_compat` via Host Bridge | **< 1 MB** guest RAM | Bound by the provider and network | Tool calls with schemas through [`tools/model_adapters.py`](../tools/model_adapters.py). Tested against a strict fake API, not yet benchmarked with a live model | Desktop assistant (`ask`), organizer, file work |
 
 > [!IMPORTANT]
 > **Honest Engineering Reality**: Local on-device LLMs running inside a 32-bit single-core x86 virtual machine under software TCG emulation are strictly demonstration and smoke-test fallbacks. Small 15M parameter models hallucinate JSON schemas and cannot reliably perform tool-calling loops. Real autonomous agent operations in MyOS are designed to be offloaded securely to the Host Bridge or direct HTTPS backend where credentials remain safely isolated outside the guest VM.
@@ -192,3 +192,25 @@ Run either set with `bash tools/run_llama_eval.sh MODEL_NAME GGUF_FILE TASK_COUN
 | Qwen2.5-0.5B | GBNF off | 19/100 | 3/100 | 11.17 | 492 MiB |
 
 The unconstrained 0.5B result is too low for reliable tool selection on this held-out set. Exact plans require every tool, argument, and step to match. [Raw held-out prompts and outputs, GBNF off](evals/qwen-0.5b-100-grammar-off.jsonl)
+
+---
+
+## 9. Host Bridge Protocol for Tool Use
+
+Frames are `[length][CRC32][JSON]`. The guest and bridge exchange a provider-neutral format. `tools/model_adapters.py` translates it for each API.
+
+| Field | Direction | Meaning |
+|:---|:---|:---|
+| `id` | both | `modeld` only accepts the reply that carries its request's `id`. Late replies to timed-out requests are dropped |
+| `type: "ping"` / `"pong"` | both | COM2 always opens, so `modeld` probes for a listening bridge (1 s, cached for 5 s). `model.status` reports the result as `host` |
+| `tools[]` | to host | `name`, `description`, `input_schema` |
+| `messages[].tool_calls[]` | to host | On assistant turns: `id`, `name`, `args` |
+| `messages[].tool_call_id` | to host | On `tool` turns: the call that the result answers |
+| `tool_calls[]` | to guest | `id`, `name`, `args` |
+| `error` | to guest | `model.complete` fails with this text. It is never returned as an empty answer |
+
+The adapters rename skills such as `fs.read` to `fs_read` and back, because model APIs reject dots. Claude's thinking blocks are replayed unchanged while the history before them is unchanged, and left out once the guest has compacted its history.
+
+An agent's `model_backends` allowlist also limits what `"backend": "auto"` may choose. The `direct` backend is still a stub that returns a fixed sentence, so `auto` never selects it.
+
+**Limits**: bus messages 32 KiB, one model answer 16 KB, one tool result 8.4 KB in the conversation, one `model.complete` call 55 s. The local `llama` backend answers in text and does not make tool calls.

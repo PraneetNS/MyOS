@@ -270,7 +270,7 @@ static int test_round_trip_and_schema(void) {
         return 0;
     }
 
-    /* Bad schema call */
+    /* Bad schema call: intentd itself must reject it, before the provider sees it */
     int bad_rc = intent_call(cfd, "test.echo", "{\"wrong_arg\": 123}", res, sizeof(res), 3000);
     if (bad_rc == 0) {
         printf("FAILED: Schema rejection failed (call succeeded unexpectedly)\n");
@@ -583,6 +583,41 @@ static int test_sensitive_approval(void) {
 
     int app_id = 0;
     json_obj_get_int(json_arr_get(arr, 0), "id", &app_id);
+
+    /* The human sees the arguments, and an agent must not be able to approve */
+    const char* shown = json_obj_get_str(json_arr_get(arr, 0), "args");
+    if (!shown || !strstr(shown, "test_del.txt")) {
+        printf("FAILED: Pending approval does not show its arguments: %s\n", app_buf);
+        kill(call_pid, SIGKILL);
+        kill(prov_pid, SIGTERM);
+        return 0;
+    }
+    pid_t rogue = fork();
+    if (rogue == 0) {
+        agent_caps_t rc;
+        memset(&rc, 0, sizeof(rc));
+        rc.mask = CAP_SOCKET_CONNECT | CAP_BUS_CALL;
+        strcpy(rc.bus_call[0].prefix, "fs.");
+        rc.num_bus_call = 1;
+        strcpy(rc.connect[0].prefix, "/run");
+        rc.num_connect = 1;
+        agent_budget_t rb;
+        memset(&rb, 0, sizeof(rb));
+        int rid = agent_create("self_approver", &rc, &rb);
+        if (rid <= 0 || agent_attach(rid) != 0) exit(1);
+        int rfd = intent_connect();
+        if (rfd < 0) exit(2);
+        char re[128];
+        exit(intent_resolve_approval(rfd, (uint32_t)app_id, true, re, sizeof(re)) != 0 ? 0 : 3);
+    }
+    int rstatus = 0;
+    waitpid(rogue, &rstatus, 0);
+    if (!WIFEXITED(rstatus) || WEXITSTATUS(rstatus) != 0) {
+        printf("FAILED: Agent resolved an approval (code %d)\n", WEXITSTATUS(rstatus));
+        kill(call_pid, SIGKILL);
+        kill(prov_pid, SIGTERM);
+        return 0;
+    }
 
     char err_buf[128];
     if (intent_resolve_approval(ctl_fd, (uint32_t)app_id, true, err_buf, sizeof(err_buf)) != 0) {

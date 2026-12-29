@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdint.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -185,6 +187,30 @@ static int recv_frame(int fd, struct intent_header* out_hdr, char* body_buf, siz
     return 0;
 }
 
+/* Newlib only declares these when _POSIX_TIMERS is set; libmyos provides them */
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+int clock_gettime(clockid_t clk, struct timespec* ts);
+#endif
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* Receive the reply to call_id. A late reply to an earlier call that timed out is dropped. */
+static int recv_reply(int fd, uint32_t call_id, struct intent_header* hdr, char* buf, size_t cap, int timeout_ms) {
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint64_t now = now_ms();
+        hdr->call_id = 0; /* stays 0 when no header arrives */
+        int rc = recv_frame(fd, hdr, buf, cap, now >= deadline ? 0 : (int)(deadline - now));
+        if (rc == -ETIMEDOUT || hdr->call_id == call_id) return rc;
+        if (rc < 0 && hdr->call_id == 0) return rc;
+    }
+}
+
 int intent_register_skill(int fd, const char* name, const char* description,
                           const char* input_schema_json, const char* output_schema_json,
                           bool sensitive, intent_skill_handler_t handler, void* udata) {
@@ -298,7 +324,13 @@ int intent_serve(int fd) {
 
         if (hdr.type == INTENT_MSG_CALL_FORWARD) {
             static json_doc_t doc;
-            if (json_parse(&doc, body, strlen(body)) != JSON_ERR_OK) {
+            json_err_t perr = json_parse(&doc, body, strlen(body));
+            if (perr != JSON_ERR_OK) {
+                /* Answer, so the caller does not wait for its timeout */
+                char fail[160];
+                int fl = snprintf(fail, sizeof(fail), "{\"call_id\":%u,\"ok\":false,\"error\":\"Request rejected: %s\"}",
+                                  (unsigned int)hdr.call_id, json_strerror(perr));
+                send_frame(fd, INTENT_MSG_RESULT, hdr.call_id, fail, (size_t)fl);
                 continue;
             }
 
@@ -332,7 +364,7 @@ int intent_serve(int fd) {
                 }
             }
 
-            static char result_buf[8192];
+            static char result_buf[INTENT_MAX_MSG_LEN - 256];
             static char err_buf[256];
             result_buf[0] = '\0';
             err_buf[0] = '\0';
@@ -340,7 +372,7 @@ int intent_serve(int fd) {
             int handler_rc = -1;
             if (sk && sk->handler) {
                 /* Format args as JSON string */
-                static char args_str[4096];
+                static char args_str[INTENT_MAX_MSG_LEN];
                 if (args_val && args_val->type == JSON_TYPE_STRING) {
                     strncpy(args_str, args_val->u.str.ptr, sizeof(args_str) - 1);
                     args_str[sizeof(args_str) - 1] = '\0';
@@ -386,6 +418,17 @@ int intent_serve(int fd) {
             }
             json_buf_obj_end(&jb);
 
+            if (jb.error) {
+                json_buf_init(&jb, resp_body, sizeof(resp_body));
+                json_buf_obj_start(&jb);
+                json_buf_obj_key(&jb, "call_id");
+                json_buf_append_int(&jb, call_id);
+                json_buf_obj_key(&jb, "ok");
+                json_buf_append_bool(&jb, false);
+                json_buf_obj_key(&jb, "error");
+                json_buf_append_str(&jb, "Result too large");
+                json_buf_obj_end(&jb);
+            }
             send_frame(fd, INTENT_MSG_RESULT, (uint32_t)call_id, resp_body, jb.len);
         }
     }
@@ -431,7 +474,7 @@ int intent_call(int fd, const char* skill, const char* json_args,
 
     struct intent_header rh;
     static char resp[INTENT_MAX_MSG_LEN];
-    int rc = recv_frame(fd, &rh, resp, sizeof(resp), timeout_ms);
+    int rc = recv_reply(fd, cid, &rh, resp, sizeof(resp), timeout_ms);
     if (rc < 0) {
         if (json_result && result_cap > 0) {
             snprintf(json_result, result_cap, "%s", (rc == -ETIMEDOUT) ? "Timed out" : "Call failed");
@@ -473,16 +516,24 @@ int intent_call(int fd, const char* skill, const char* json_args,
     return -1;
 }
 
-int intent_list_skills(int fd, char* out_json, size_t cap) {
+static int list_skills(int fd, const char* query, char* out_json, size_t cap) {
     if (fd < 0 || !out_json || cap == 0) return -1;
 
     uint32_t cid = s_next_call_id++;
-    if (send_frame(fd, INTENT_MSG_LIST, cid, "{}", 2) < 0) return -1;
+    if (send_frame(fd, INTENT_MSG_LIST, cid, query, strlen(query)) < 0) return -1;
 
     struct intent_header rh;
-    int rc = recv_frame(fd, &rh, out_json, cap, INTENT_DEFAULT_TIMEOUT);
+    int rc = recv_reply(fd, cid, &rh, out_json, cap, INTENT_DEFAULT_TIMEOUT);
     if (rc < 0 || rh.type != INTENT_MSG_LIST_ACK) return -1;
     return 0;
+}
+
+int intent_list_skills(int fd, char* out_json, size_t cap) {
+    return list_skills(fd, "{}", out_json, cap);
+}
+
+int intent_list_callable(int fd, char* out_json, size_t cap) {
+    return list_skills(fd, "{\"callable\":true,\"schemas\":true}", out_json, cap);
 }
 
 int intent_list_approvals(int fd, char* out_json, size_t cap) {

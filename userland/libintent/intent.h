@@ -31,6 +31,8 @@ int intent_call(int fd, const char* skill, const char* json_args,
                 char* json_result, size_t result_cap, int timeout_ms);
 
 int intent_list_skills(int fd, char* out_json, size_t cap);
+/* Only the skills this caller may call, each with its "input_schema". */
+int intent_list_callable(int fd, char* out_json, size_t cap);
 int intent_list_approvals(int fd, char* out_json, size_t cap);
 int intent_resolve_approval(int fd, uint32_t approval_id, bool approved,
                             char* err_buf, size_t err_cap);

@@ -29,7 +29,30 @@ qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
 ```
 > *Tip*: `-m 256` suffices for base OS daemons and Sessions 1–25; use `-m 512` for CPython 3.12 / Go / Rust / OpenSSL / `mpkg`; use `-m 4096` (with `-enable-kvm -cpu host` on Linux/WSL or `-cpu max` under TCG for AVX2) for local `llama.cpp` GGUF models.
 
-### 3. Local One-Liner to Reproduce CI Locally
+### 3. Talk to It
+Connect a model and use the OS in plain language. This needs a build from source (step 4) until the next release. The API key stays on the host.
+
+On the host, start the bridge with one of these:
+```bash
+# Claude (ANTHROPIC_MODEL and ANTHROPIC_EFFORT are optional)
+ANTHROPIC_API_KEY=... python3 tools/hostbridge.py --backend anthropic
+
+# Any OpenAI-compatible server, for example a local Ollama with a model that supports tools
+OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=qwen3 python3 tools/hostbridge.py --backend openai_compat
+```
+Then boot with the bridge on the second serial port:
+```bash
+qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
+    -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
+    -serial stdio -serial tcp:127.0.0.1:4445
+```
+```
+sh:/$ ask what is using the most memory?
+sh:/$ ask --write /home/projects     # a conversation that may also write there
+```
+The assistant runs as a confined kernel agent. By default it reads `/home`, `/proc`, `/share` and `/tmp`, writes only `/home/out`, and needs your `y` for each delete. See [docs/assistant.md](docs/assistant.md).
+
+### 4. Local One-Liner to Reproduce CI Locally
 ```bash
 make clean && make all && ./userland/build.sh && ./tools/build_disk.sh && ./tools/test_boot.sh
 ```
@@ -62,6 +85,7 @@ flowchart TD
         ModelD["Model Daemon (modeld)"]
         NetD["Network Gateway and Policy (netd)"]
         MemD["Semantic Memory and BM25 Index (memd)"]
+        SkillD["System Skills, run under the caller's capabilities (skilld)"]
     end
 
     subgraph Agents ["Confined Sandboxed Agents (Ring 3)"]

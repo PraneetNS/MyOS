@@ -1,0 +1,9 @@
+# These break with CRLF line endings, also in Windows checkouts
+*.sh text eol=lf
+*.py text eol=lf
+Makefile text eol=lf
+recipe text eol=lf
+*.conf text eol=lf
+*.policy text eol=lf
+tools/mkrepo text eol=lf
+tools/myos-* text eol=lf

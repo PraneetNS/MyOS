@@ -15,7 +15,13 @@ import json
 import argparse
 import threading
 
+from model_adapters import AnthropicAdapter, OpenAICompatAdapter
+
 MAX_FRAME_LEN = 65536
+# The guest drops replies over 32 KiB, so long answers are cut with a marker.
+MAX_REPLY_TEXT = 16000
+MAX_REPLY_FRAME = 30000
+MAX_OUTPUT_TOKENS = 16000
 MOCK_SECRET_KEY = "MOCK_SECRET_KEY_NOT_IN_GUEST_998877"
 
 def calc_crc32(data: bytes) -> int:
@@ -38,7 +44,9 @@ class HostBridge:
         self.running = True
         self.rx_buf = bytearray()
         self.lock = threading.Lock()
-        self.organizer_step = 0
+        self.adapter = {"anthropic": AnthropicAdapter, "openai_compat": OpenAICompatAdapter}.get(backend)
+        if self.adapter:
+            self.adapter = self.adapter()
 
     def start(self):
         if self.is_server:
@@ -87,8 +95,6 @@ class HostBridge:
                         self.conn.sendall(frame)
                         print(f"[hostbridge] Pushed direct API key to guest RAM", flush=True)
                     self.run_loop()
-                    self.rx_buf.clear()
-                    self.run_loop()
                 except Exception:
                     time.sleep(0.5)
 
@@ -100,7 +106,6 @@ class HostBridge:
                 if not chunk:
                     print("[hostbridge] Peer closed connection", flush=True)
                     break
-                print(f"[hostbridge] Received chunk of {len(chunk)} bytes", flush=True)
                 self.rx_buf.extend(chunk)
                 self.process_incoming_frames()
             except socket.timeout:
@@ -129,20 +134,36 @@ class HostBridge:
             if not found:
                 break
 
+    def send(self, resp):
+        payload = json.dumps(resp, ensure_ascii=False).encode("utf-8", "replace")
+        with self.lock:
+            if self.conn:
+                self.conn.sendall(frame_message(payload))
+
     def handle_request(self, payload_bytes: bytes):
         try:
-            req_str = payload_bytes.decode("utf-8")
-            req = json.loads(req_str)
-            print(f"[hostbridge] Successfully parsed request: {req}", flush=True)
+            # Guest text can hold binary file content or a split UTF-8 character.
+            req = json.loads(payload_bytes.decode("utf-8", "replace"))
+            if not isinstance(req, dict):
+                raise ValueError("not an object")
         except Exception as e:
             print(f"[hostbridge] Failed to parse request JSON: {e}", flush=True)
             return
 
         req_id = req.get("id", 0)
-        messages = req.get("messages", [])
-        tools = req.get("tools", [])
-        max_tokens = min(req.get("max_tokens", 512), 2048)
+        if req.get("type") == "ping":
+            try:
+                self.send({"id": req_id, "type": "pong", "backend": self.backend})
+            except OSError as e:
+                print(f"[hostbridge] Failed to send reply: {e}", flush=True)
+            return
+
+        messages = [m for m in req.get("messages") or [] if isinstance(m, dict)]
+        tools = [t for t in req.get("tools") or [] if isinstance(t, dict) and t.get("name")]
+        max_tokens = max(1, min(int(req.get("max_tokens") or 512), MAX_OUTPUT_TOKENS))
         temperature = req.get("temperature", 0.7)
+        print(f"[hostbridge] Request {req_id}: {len(messages)} messages, {len(tools)} tools, "
+              f"max_tokens={max_tokens}", flush=True)
 
         # Dispatch to backend in a worker thread to allow concurrent requests
         threading.Thread(
@@ -152,32 +173,27 @@ class HostBridge:
         ).start()
 
     def dispatch_and_reply(self, req_id, messages, tools, max_tokens, temperature):
-        resp = {
-            "id": req_id,
-            "text": "",
-            "tool_calls": [],
-            "usage": {"in": 0, "out": 0},
-            "error": None
-        }
-
         try:
-            if self.backend == "mock":
-                resp = self.mock_complete(req_id, messages, tools, max_tokens, temperature)
-            elif self.backend == "anthropic":
-                resp = self.anthropic_complete(req_id, messages, tools, max_tokens, temperature)
-            elif self.backend == "openai_compat":
-                resp = self.openai_complete(req_id, messages, tools, max_tokens, temperature)
+            if self.adapter:
+                resp = {"id": req_id, **self.adapter.complete(messages, tools, max_tokens, temperature)}
             else:
-                resp["error"] = f"Unknown backend: {self.backend}"
+                resp = self.mock_complete(req_id, messages, tools, max_tokens, temperature)
         except Exception as e:
-            resp["error"] = str(e)
+            resp = {"id": req_id, "text": "", "tool_calls": [],
+                    "usage": {"in": 0, "out": 0}, "error": str(e) or type(e).__name__}
 
+        if len(resp["text"].encode("utf-8", "replace")) > MAX_REPLY_TEXT:
+            cut = resp["text"].encode("utf-8", "replace")[:MAX_REPLY_TEXT].decode("utf-8", "ignore")
+            resp["text"] = cut + "\n[answer cut by the host bridge]"
+        if len(json.dumps(resp, ensure_ascii=False).encode("utf-8", "replace")) > MAX_REPLY_FRAME:
+            resp["tool_calls"] = []
+            resp["error"] = "the model's tool call is too large for the guest; use smaller steps"
+
+        calls = ", ".join(c["name"] for c in resp["tool_calls"]) or "none"
+        print(f"[hostbridge] Reply {req_id}: tokens={resp['usage']}, tool calls: {calls}"
+              + (f", error: {resp['error']}" if resp["error"] else ""), flush=True)
         try:
-            out_bytes = json.dumps(resp).encode("utf-8")
-            frame = frame_message(out_bytes)
-            with self.lock:
-                if self.conn:
-                    self.conn.sendall(frame)
+            self.send(resp)
         except Exception as e:
             print(f"[hostbridge] Failed to send reply: {e}", flush=True)
 
@@ -281,66 +297,6 @@ class HostBridge:
             "usage": {"in": in_tokens, "out": out_tokens},
             "error": None
         }
-
-    def anthropic_complete(self, req_id, messages, tools, max_tokens, temperature):
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            return {"id": req_id, "text": "", "tool_calls": [], "usage": {"in": 0, "out": 0}, "error": "Missing ANTHROPIC_API_KEY"}
-        
-        import urllib.request
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01"
-        }
-        body = {
-            "model": "claude-3-haiku-20240307",
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "messages": [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages if m.get("role") in ("user", "assistant")]
-        }
-        req_obj = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps(body).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req_obj, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
-            usage = data.get("usage", {})
-            return {
-                "id": req_id,
-                "text": text,
-                "tool_calls": [],
-                "usage": {"in": usage.get("input_tokens", 0), "out": usage.get("output_tokens", 0)},
-                "error": None
-            }
-
-    def openai_complete(self, req_id, messages, tools, max_tokens, temperature):
-        api_key = os.environ.get("OPENAI_API_KEY", "ollama")
-        base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        if not base_url.endswith("/chat/completions"):
-            base_url = base_url.rstrip("/") + "/chat/completions"
-
-        import urllib.request
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}"
-        }
-        body = {
-            "model": os.environ.get("OPENAI_MODEL", "gpt-3.5-turbo"),
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature
-        }
-        req_obj = urllib.request.Request(base_url, data=json.dumps(body).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req_obj, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            choice = data["choices"][0]["message"]
-            usage = data.get("usage", {})
-            return {
-                "id": req_id,
-                "text": choice.get("content", ""),
-                "tool_calls": choice.get("tool_calls", []),
-                "usage": {"in": usage.get("prompt_tokens", 0), "out": usage.get("completion_tokens", 0)},
-                "error": None
-            }
 
     def close(self):
         self.running = False
