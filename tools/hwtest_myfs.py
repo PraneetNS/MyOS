@@ -34,6 +34,7 @@ def run(tool, args, bug=0):
 
 def main():
     full, only_bugs = "--full" in sys.argv, "--bugs" in sys.argv
+    os.nice(19)     # other sessions run at the same time, and some of them measure how long something takes
     with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
         checked, fast = f"{work}/checked", f"{work}/fast"
         for out, kind in ((checked, []), (fast, ["fast"])):
@@ -52,7 +53,7 @@ def main():
                 jobs += [(checked, ("rot", seed)), (checked, ("space", seed))]
         bad = 0
         states = changes = 0
-        with concurrent.futures.ThreadPoolExecutor(max(2, min(8, (os.cpu_count() or 2) // 2))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max(2, min(8, (os.cpu_count() or 2) // 2)) if full else 2) as pool:
             normal = [(args, pool.submit(run, tool, args)) for tool, args in jobs]
             mutants = [(b, pool.submit(run, checked, b[2], b[0])) for b in BUGS]
             for args, job in normal:
