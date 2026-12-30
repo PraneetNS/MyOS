@@ -32,7 +32,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso python3 musl-tools tcc fonts-dejavu-core bzip2 zip curl xz-utils cmake
+          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-efi-amd64-bin grub-common xorriso python3 musl-tools tcc fonts-dejavu-core bzip2 zip curl xz-utils cmake
 
       - name: Cache Cross Toolchain
         id: cache-cross
@@ -169,6 +169,7 @@ jobs:
             echo "### Quickstart Verification"
             echo '```bash'
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/myos.iso"
+            echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/myos-desktop.iso"
             echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/disk.img.gz"
             if [ -f dist/mpkg-repo.tar.gz ]; then
               echo "curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${TAG}/mpkg-repo.tar.gz"
