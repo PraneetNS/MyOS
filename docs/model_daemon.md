@@ -1,5 +1,7 @@
 # Model Daemon: Host Bridge, Token Budgets, Local Inference & Autonomous Agent Loop
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## 1. Executive Summary & Design Goals
 
 In an AI-Native Operating System, AI models must be available to agents as standard, governed system facilities rather than external, unmanaged ad-hoc network calls. Introducing LLM generation directly into the OS presents unique architectural challenges:
@@ -31,7 +33,7 @@ MyOS Phase 3 resolves these challenges through five core layers:
                                    | TCP / Socket Chardev
                                    | (QEMU -serial tcp:127.0.0.1:4445)
 ===================================v===================================
-   GUEST KERNEL (MyOS Protected Mode)
+   GUEST KERNEL (MyOS)
    +--------------------------------------------------------------+
    | /dev/serial1 (COM2 0x2F8, IRQ3, raw byte ring buffer, poll)  |
    | Token Budgets: SYS_AGENT_CHARGE_TOKENS, SYS_AGENT_TOKENS_LEFT|
@@ -73,13 +75,13 @@ MyOS Phase 3 resolves these challenges through five core layers:
 - **Isolation**: Completely decoupled from COM1 (`serial0`), which serves as the interactive text console.
 
 ### 3.2 Token Budgets & System Calls
-- **`SYS_AGENT_CHARGE_TOKENS` (Syscall 179)**:
+- **`SYS_AGENT_CHARGE_TOKENS` (Syscall 1011)**:
   `int agent_charge_tokens(int agent_id, uint32_t n)`
-  Only callable by a registered model daemon process. Charges `n` tokens against the agent's budget. If `usage.tokens + n > budget.max_tokens`, charges up to the limit, returns `-EDQUOT` (132), and logs `AUDIT_EVENT_BUDGET_EXCEEDED` into the kernel audit log.
-- **`SYS_AGENT_TOKENS_LEFT` (Syscall 180)**:
+  Only callable by a registered model daemon process. Charges `n` tokens against the agent's budget. If `usage.tokens + n > budget.max_tokens`, charges up to the limit, returns `-EDQUOT`, and logs `AUDIT_EVENT_BUDGET_EXCEEDED` into the kernel audit log.
+- **`SYS_AGENT_TOKENS_LEFT` (Syscall 1012)**:
   `int agent_tokens_left(int agent_id)`
   Returns the remaining tokens available before hitting `budget.max_tokens`.
-- **`SYS_MODEL_DAEMON_REGISTER` (Syscall 181)**:
+- **`SYS_MODEL_DAEMON_REGISTER` (Syscall 1013)**:
   `int model_daemon_register(void)`
   Restricted to processes in the PID-tree of init without an active agent attachment. Enables token charging privileges.
 
@@ -110,7 +112,7 @@ MyOS Phase 3 resolves these challenges through five core layers:
 `userland/llm/` provides a pure C transformer inference engine capable of loading INT8 quantized checkpoints (`runq` format) and FP32 weights:
 - **Memory Footprint**: Memory-mapped or sbrk-allocated; the default `stories-260k` model occupies < 400KB on disk and runs smoothly even under constrained `-m 64` memory environments.
 - **Performance under QEMU TCG**:
-  - Tiny checkpoint (`stories-260k`, 260K params): **~35 tokens/sec** under pure QEMU i386 TCG software emulation.
+  - Tiny checkpoint (`stories-260k`, 260K params): **~35 tokens/sec** under software emulation, measured with the old 32-bit kernel.
   - Mock host bridge (`tools/hostbridge.py`): **~140 tokens/sec** round-trip over COM2 serial channel.
   - Production host bridge (Anthropic/OpenAI): constrained only by remote API latency and host network speed.
 
@@ -138,12 +140,12 @@ MyOS Phase 3 resolves these challenges through five core layers:
 | Model Tier | Checkpoint / Source | Typical RAM Needed | Measured Inference Speed (QEMU TCG) | Agent / Tool-Calling Capability | Honest Intended Use Case |
 |:---|:---|:---|:---|:---|:---|
 | **Default Toy** | stories260K (int8/fp32, ~390 KB) | **< 2 MB** (runs in -m 64) | **~35 tok/s** | None (predicts random story syllables/grammar) | Deterministic smoke tests, boot tests, zero-network environments. |
-| **Offline Demo** | stories15M (	ools/fetch_models.sh, ~60 MB) | **~75 MB** (requires -m 256) | **~4.5 tok/s** (QEMU single-core) | Incompetent / Unreliable (cannot emit strict JSON or parse schemas) | Offline interactive prompt demo, prose generation; **NOT** viable for multi-step agent tool calling. |
-| **Mock Host Bridge** | 	ools/hostbridge.py (mock mode) | **< 1 MB** guest RAM | **~140 tok/s** over COM2 serial | Deterministic scripted responses matching test schemas | Fast offline CI testing, session tests 1..21, reproducible test harness. |
+| **Offline Demo** | stories15M (`tools/fetch_models.sh`, ~60 MB) | **~75 MB** (requires -m 256) | **~4.5 tok/s** (QEMU single-core) | Incompetent / Unreliable (cannot emit strict JSON or parse schemas) | Offline interactive prompt demo, prose generation; **NOT** viable for multi-step agent tool calling. |
+| **Mock Host Bridge** | `tools/hostbridge.py` (mock mode) | **< 1 MB** guest RAM | **~140 tok/s** over COM2 serial | Deterministic scripted responses matching test schemas | Fast offline CI testing, session tests 1..21, reproducible test harness. |
 | **Frontier Cloud** | `anthropic` (default `claude-opus-5-6`) or `openai_compat` via Host Bridge | **< 1 MB** guest RAM | Bound by the provider and network | Tool calls with schemas through [`tools/model_adapters.py`](../tools/model_adapters.py). Tested against a strict fake API, not yet benchmarked with a live model | Desktop assistant (`ask`), organizer, file work |
 
 > [!IMPORTANT]
-> **Honest Engineering Reality**: Local on-device LLMs running inside a 32-bit single-core x86 virtual machine under software TCG emulation are strictly demonstration and smoke-test fallbacks. Small 15M parameter models hallucinate JSON schemas and cannot reliably perform tool-calling loops. Real autonomous agent operations in MyOS are designed to be offloaded securely to the Host Bridge or direct HTTPS backend where credentials remain safely isolated outside the guest VM.
+> **Honest Engineering Reality**: The built-in 260K and 15M parameter models are only for demonstrations and smoke tests. Small 15M parameter models hallucinate JSON schemas and cannot reliably perform tool-calling loops. Real autonomous agent operations in MyOS are designed to be offloaded securely to the Host Bridge or direct HTTPS backend where credentials remain safely isolated outside the guest VM.
 
 ---
 

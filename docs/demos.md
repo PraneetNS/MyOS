@@ -1,5 +1,7 @@
 # Demos
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 | Demo | Shows | Runs by itself |
 |:---|:---|:---|
 | [Code interpreter](../demo/code-interpreter/README.md), `make demo-codeint` | Python code from a model in a sandbox, ten attacks that are stopped, and a check of the audit log's hash chain | Yes |

@@ -1,5 +1,7 @@
 # The Agent Desktop: Autonomous GUI Operation, Structured Accessibility, and Trust Architecture
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## 1. Executive Summary & Design Principles
 
 In traditional graphical environments, autonomous agents interact with user interfaces by streaming raw framebuffers (screenshots) to multimodal vision-language models and synthesizing mouse clicks and keyboard scancodes. While flexible, this approach suffers from severe limitations:
@@ -188,20 +190,20 @@ Human control strictly preempts autonomous actions. Whenever physical hardware m
 
 ## 7. Unblockable Human Killswitch
 
-The ultimate safety mechanism in MyOS is the **Hardware-Level Agent Killswitch**.
+The emergency stop is part of the kernel.
 
 ```
 +------------------------------------------------------------------------------------------------------+
-| [EMERGENCY STOP: ALL AGENTS SUSPENDED - Press Ctrl+Alt+Esc to resume]                                |
+| Emergency stop: all agents are paused. Press Ctrl+Alt+Esc to resume.                                 |
 +------------------------------------------------------------------------------------------------------+
 ```
 
 ### 7.1 Kernel Interrupt Handling
-- **Trigger**: `Ctrl + Alt + Esc` intercepted directly within the PS/2 keyboard interrupt service routine (`src/keyboard.c`).
+- **Trigger**: `Ctrl + Alt + Esc` seen in the keyboard code of the kernel (`src/keyboard.c`), for PS/2 and USB keyboards.
 - **Interrupt Precedence**: Executed at IRQ1 level before scancodes reach TTY layers, PTY buffers, or userland message queues.
-- **Kernel State Transition**: Calls `agent_killswitch_toggle()`:
+- **Kernel State Transition**: `agent_killswitch_request()` notes the request, and the next timer tick or system call carries it out:
   - Transitions all running agents to `AGENT_STATE_SUSPENDED`.
-  - Rejects any agent creation or skill invocation attempts with `-EBUSY`.
+  - An agent that is made during the stop is suspended too, and no process can join it (`-EBUSY`) until the stop is lifted. Undo still works: the user asks for it, not an agent.
   - Logs `AUDIT_EVENT_KILLSWITCH` to the cryptographic audit chain.
   - Emits serial notification: `[KILLSWITCH] Agents paused, press Ctrl+Alt+Esc again to resume`.
 

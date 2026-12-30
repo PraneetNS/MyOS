@@ -1,5 +1,7 @@
 # netd - Agent Network Gateway Daemon
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 `netd` is the privileged, sandboxed network gateway daemon in MyOS. It connects to the Intent Bus (`/run/intent.sock`) and exposes controlled network capabilities to sandboxed agents while enforcing strict domain allowlists, SSRF protections, secret injection, DNS rebinding mitigation, and BearSSL-based TLS verification.
 
 ---

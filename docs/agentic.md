@@ -1,5 +1,7 @@
 # The agentic layer
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 Undo, teams of agents, agents that work on a schedule, and fair access to the model. It builds on [kernel agents](agents.md), the [intent bus](intent_bus.md), the [model daemon](model_daemon.md) and the [assistant](assistant.md).
 
 ## What you can do

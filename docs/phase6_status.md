@@ -1,5 +1,7 @@
 # Phase 6 & Phase 6.5 Network, TLS, & Gateway Status
 
+> **Historical:** the state of networking at v0.9.0. For the present state see [networking.md](networking.md).
+
 This status table documents the implementation and verification status of all Phase 6 & 6.5 networking, security gateway, and TLS components in MyOS. Each item indicates its status (`DONE`, `PARTIAL`, or `MISSING`), primary implementation files, and the automated test name proving the capability.
 
 | Component / Subsystem | Status | Implementation File(s) | Test / Verification Reference |

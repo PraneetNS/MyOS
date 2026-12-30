@@ -1,5 +1,7 @@
 # The Assistant: `ask`
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 `ask` lets a person use MyOS in plain language. Setup is in the [README](../README.md).
 
 ```

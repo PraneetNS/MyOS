@@ -1,10 +1,12 @@
 # Stage 18A: Graphics Foundation Architecture & Reference
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## Overview
 Stage 18A introduces the complete graphics and input subsystem for MyOS:
 1. **Multiboot2 Framebuffer & PAT Mapping**: 1024x768 32bpp direct-RGB linear framebuffer boot with Page Attribute Table (PAT) write-combining caching, with automatic fallback to VGA text mode.
 2. **Graphical Text Console**: Shadow-buffered 128x48 cell console with embedded PSF2 Terminus 8x16 font, ANSI color & cursor escape sequences, and `KDSETMODE` ioctl support.
-3. **Input Subsystem**: PS/2 keyboard and IntelliMouse driver exposing Linux-compatible `/dev/input/mice`, `/dev/input/mouse0`, and `/dev/input/kbd0` nodes delivering `struct input_event` streams.
+3. **Input Subsystem**: PS/2 keyboard and IntelliMouse driver with `/dev/input/mice`, `/dev/input/mouse0` and `/dev/input/kbd0`. USB keyboards and mice feed the same queues.
 4. **Framebuffer Device & Memory Mapping**: `/dev/fb0` character device supporting `FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, and page-level `mmap()` with PAT write-combining.
 5. **Non-blocking I/O & Event Multiplexing**: `poll()` and `select()` syscalls across pipes, TTY, and input devices.
 6. **2D Graphics Library (`libgfx`)**: Primitives, Bresenham drawing, anti-aliased TrueType font rendering (`stb_truetype`), multi-format image loading (`stb_image`), and BMP file export.
@@ -30,13 +32,13 @@ Stage 18A introduces the complete graphics and input subsystem for MyOS:
     - `KD_GRAPHICS` (1): Suspends console output, yields framebuffer access to userland graphics.
   - `KDSKBMODE`:
     - `K_XLATE` (1): TTY interprets keys into ASCII characters and sends them to terminal stdin.
-    - `K_OFF` (0): TTY suppresses key input so raw events can be consumed from `/dev/input/kbd0`.
+    - `K_OFF` (4): TTY suppresses key input so raw events can be consumed from `/dev/input/kbd0`.
   - `KDGKBMODE`: Queries current keyboard mode.
 
 ### `/dev/input/` Subsystem
 - `/dev/input/mice`: 3-byte ImPS/2 relative packet stream compatible with standard mouse tools.
-- `/dev/input/mouse0`: Linux-compatible `struct input_event` stream (`EV_REL` `REL_X`, `REL_Y`, `REL_WHEEL`, and `EV_KEY` `BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`).
-- `/dev/input/kbd0`: Linux-compatible `struct input_event` stream (`EV_KEY` keycode events for press/release).
+- `/dev/input/mouse0`: `struct input_event` stream. Key and button codes are those of Linux, but the struct is not: 12 bytes with a time in milliseconds, see `libmyos/include/linux/input.h` (`EV_REL` `REL_X`, `REL_Y`, `REL_WHEEL`, and `EV_KEY` `BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`).
+- `/dev/input/kbd0`: the same struct with `EV_KEY` for press and release. Programs that need Shift or Ctrl should read with `kbd_read_event()` of `libgfx`, which keeps them with the key they were pressed with.
 
 ---
 

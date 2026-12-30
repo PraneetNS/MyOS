@@ -1,5 +1,7 @@
 # Third-Party Software and Licenses
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 This document tracks third-party components included in or distributed with MyOS.
 
 ## Terminus Font
@@ -32,7 +34,7 @@ This document tracks third-party components included in or distributed with MyOS
 
 ## Newlib
 - **Source**: Red Hat Newlib C Library
-- **License**: Various BSD/MIT-style licenses (see `COPYING.NEWLIB`)
+- **License**: Various BSD/MIT-style licenses, listed in the Newlib sources (`COPYING.NEWLIB`)
 
 ## stb_truetype and stb_image
 - **Source**: Sean Barrett (https://github.com/nothings/stb)

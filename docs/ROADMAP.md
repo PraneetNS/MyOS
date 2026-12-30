@@ -1,60 +1,31 @@
-# MyOS Future Roadmap & Good First Issues
+# Roadmap
 
-Welcome to the MyOS project roadmap! This document outlines upcoming milestones and areas where external contributors can make high-impact contributions.
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
 
----
+What comes next, in this order. Each stage is finished and tested before the next one starts.
 
-## Research milestones
+## Now
 
-- **R1 - Information-flow control and MyOS-Dojo**. Extend the kernel label foundation to persistent sources, delegated sensitive sinks, approval-aware declassification, planner/quarantined agents, and a measured adversarial benchmark. See [current IFC coverage](flow_control.md) and [benchmark assessment](benchmark.md).
-- **R2 - MCP and A2A compatibility**. Expose existing skill semantics through interoperable protocols with explicit permission manifests.
-- **R3 - Agent-aware LLM scheduler**. Coordinate model work with agent budgets, KV-cache management, and generation snapshot/restore.
-- **R4 - Native copy-on-write filesystem**. Support undoable actions and a replayable flight recorder.
+- **A. MyFS**: a file system of our own for the system disk. Copy-on-write, checksums on everything, snapshots, owners and permissions, and no damage after a power cut. FAT stays for the boot partition and for sticks. With an installer.
+- **B. Users**: accounts, permissions, login and lock screen, `doas`, a key store for passwords and API keys, and a user of its own for each agent.
+- **C. Updates and transactions**: system updates that go back by themselves when they fail, snapshots of your files, and agent runs that work on a copy which you review before it becomes real.
 
----
+## Later
 
-## 🎯 Short-Term Milestones (Phase 7: Developer Experience & Multi-Agent Collaboration)
+- **H1. Real hardware and more than one processor**: boot on real computers, APIC, one run queue per processor, spinlocks.
+- **E1. More programs**: glibc programs, a web browser, an online package repository.
+- **A2. Agents**: MCP and A2A with permission manifests, a scheduler that knows agents and their caches, and a small model tuned for the tools of MyOS.
+- **V1. Assurance**: information-flow control from end to end (see [the present state](flow_control.md)), and a measured benchmark with attacks (see [the assessment](benchmark.md)).
+- **U1. Everyday use**: languages and keyboard layouts, accessibility for people, a better first start.
+- **M1. MicroVM guest**: MyOS as a small, fast-starting sandbox for agents on other systems.
 
-- **Hierarchical Agent IPC**: Enable child agents to establish private IPC channels back to parent agents with strict capability delegation.
-- **Dynamic Port Forwarding GUI**: Visual network connection inspector in `agentpanel` displaying active TCP/UDP sockets and bytes transferred in real time.
-- **Enhanced FAT16 Performance**: Multi-sector read/write batching in ATA PIO driver to boost disk throughput.
-- **Local Model Int4 Support**: Port 4-bit integer quantization to `userland/llm/` for reduced memory usage.
+## Done
 
----
-
-## 🚀 Completed: Phase 8 (x86-64 Long Mode & Modern Hardening)
-
-- **x86-64 Transition**: Booted in 64-bit long mode with 4-level paging, fast `syscall` path, 64-bit GDT/IDT/TSS, and unified SysV AMD64 ABI.
-- **UEFI Boot**: Hybrid ISO with GRUB-EFI and El Torito boot images running seamlessly with Tianocore OVMF and legacy BIOS.
-- **>4GB Memory Support**: Dynamic physical memory manager supporting up to 64GB+ RAM with early memory-mapped refcount arrays (verified at 6GB and 8GB).
-- **Modern CPU Hardening**: Hardware NX enforcement, SMEP, SMAP with strict `stac`/`clac` bracketing, and userland mmap ASLR.
-
----
-
-## ✅ Completed: Stage B & Stabilization Sprint
-
-- **Storage, I/O & Console Performance**: IRQ-driven `virtio-blk` PCI DMA driver (up to 128 KB multi-sector chaining + flush, ATA PIO fallback), configurable 2 MB `bcache` + read-ahead, shadow-RAM deferred framebuffer console flush, and BusyBox 1.36.1 upstream testsuite triaged in-VM (**892/936 PASS**).
-- **Dynamic Linking & Stage B Multiplexing**: `PT_INTERP` + `dlopen`/`GNU_RELRO`/W^X sandbox enforcement, `epoll`/`eventfd`/`timerfd`/`signalfd`/`flock`, per-agent FD/event resource caps, and 500-cycle zero-leak verification.
-- **Syscall Policy Table & Allowlists**: Fail-closed central syscall table (**192/192** entries audited via `tools/syscall_policy_audit.py`), 5 narrowing-only `seccomp`-like allowlist profiles (`standard`, `readonly-research`, `no-network`, `no-exec`, `strict`), and mutation checks.
-- **Concurrency & Zero-Flake Verification**: Event-driven parallel harness (`tools/test_boot.sh`, `MYOS_JOBS=4`), **20/20** `MYOS_STRESS=1` campaign (`inversions=0`, `slept_cond_true=0`), **3/3** consecutive full 1–25 release suite runs (~40s/run), and honest `UP PREEMPT` single-CPU reporting.
-
----
-
-## 🔮 Future Milestones (Phase 9: Hardware Realism & SMP)
-
-- **Symmetric Multiprocessing (SMP)**:
-  - **SMP Spinlock Architecture**:
-    - Multi-core CPU synchronization replacing uni-processor `irq_save()`/`irq_restore()` critical sections with fine-grained spinlocks.
-    - Ticket spinlocks (`ticket_lock_t` with `owner` and `next` counters) or MCS list-based locks to guarantee FIFO fairness and avoid cache-line bouncing.
-    - IRQ-safe spinlock primitives: `spin_lock_irqsave(&lock, &flags)` and `spin_unlock_irqrestore(&lock, flags)` ensuring ISRs cannot preempt and deadlock while holding spinlocks.
-    - Deadlock mitigation: bounded spin timeout with lockdep / NMI backtrace reporting if lock acquisition exceeds cycle thresholds.
-    - Per-CPU runqueues and load balancing: scheduler queues protected by individual per-CPU runqueue locks, eliminating global scheduler lock contention.
-- **NVMe / AHCI Storage**: Native PCIe NVMe block storage driver replacing legacy ATA PIO.
-- **Hardware Virtualization Hypervisor Support**: Hardware-assisted ring virtualization (VT-x / AMD-V) for strict agent isolation.
-- **Phase 10: Native Filesystem with Real Permissions and Snapshots**:
-  - **Undoable Agent Actions**: Transactional CoW (copy-on-write) filesystem enabling instant atomic rollback for every mutating agent action.
-  - **POSIX Inode Model & Permissions**: Real UID/GID ownership, permission bitmasks (`rwxrwxrwx`), file extended attributes.
-  - **Hard Link Cross-Boundary Re-testing**: **Re-test hard links when native FS lands**; verify that hard links across agent sandbox boundary cannot bypass path prefix capability rules or leak inode access (FAT16 currently rejects `sys_link`/`sys_linkat` with `-EPERM`).
+| Version | |
+|:---|:---|
+| v0.11.0 | Desktop, assistant, sandboxed apps, USB, SATA, NVMe, SD, more network cards, sound, ext2 to ext4 and seven more file systems, undo, teams and standing agents, a build for 1.25 MB of RAM |
+| v0.10.0 | FAT32, AVX2, C++17, llama.cpp, OpenSSL, signed packages |
+| v0.9.x | 64-bit mode, UEFI, Linux system calls, dynamic linking, CPython, Go, Rust, Git |
 
 ---
 
@@ -63,9 +34,9 @@ Welcome to the MyOS project roadmap! This document outlines upcoming milestones 
 Looking to get involved? Here are several beginner-friendly tasks:
 
 1. **Add new shell built-ins (`userland/sh.c`)**:
-   - Implement `alias`, `unalias`, or `history` command support.
+   - Implement `alias`, `unalias`, or `history` command support, or `for` loops.
 2. **Additional POSIX utilities (`userland/`)**:
-   - Port or implement lightweight versions of `strings`, `basename`, `dirname`, or `fold`.
+   - Implement lightweight versions of `strings`, `fold`, `rev` or `comm`.
 3. **TrueType Font Rendering Enhancements (`userland/libgfx/`)**:
    - Add text drop-shadow support or kerning adjustment.
 4. **GUI App Improvements (`userland/paint.c`, `userland/view.c`)**:

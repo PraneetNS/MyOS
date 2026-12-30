@@ -1,5 +1,7 @@
 # MyOS Package Manager (`mpkg`) & Ports
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 MyOS ships a minimal, security-hardened userland package manager (`mpkg`), static **OpenSSL 3.4.0** with the Mozilla root CA bundle (`/etc/ssl/certs/ca-bundle.crt`), and a declarative `ports/` repository builder (`tools/mkrepo`).
 
 ## 1. Security Model & Signing

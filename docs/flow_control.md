@@ -1,5 +1,7 @@
 # Information-flow control (R1 development)
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 This document describes the initial kernel label and direct-network enforcement implementation. R1 is still in development. The covered channels and limitations below define the current security boundary.
 
 ## Label model and rules

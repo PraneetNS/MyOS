@@ -19,6 +19,8 @@ mkdir -p docs
 cat << 'EOF' > docs/testing.md
 # MyOS Automated Test Matrix
 
+VERIFIED_LINE
+
 > **Source of Truth**: This document is generated automatically by `tools/gen_test_matrix.sh` directly from execution of `tools/test_boot.sh`. Do not edit by hand.
 
 ## Test Sessions Execution Matrix
@@ -44,6 +46,9 @@ cat << 'EOF' >> docs/testing.md
 - Filesystem consistency is checked with host-side `fsck.fat -v -n disk.img` after dirty reboots and poweroffs.
 - Capability violations, CPU time budget overruns, and token budget limits are strictly audited against cryptographic SHA-256 hash chains.
 EOF
+
+COMMIT=$(git rev-parse --short HEAD)
+sed -i "s|^VERIFIED_LINE$|> **Verified against:** $(git describe --tags --match 'v[0-9]*' || echo "$COMMIT") ($COMMIT)|" docs/testing.md
 
 echo "Successfully generated docs/testing.md:"
 cat docs/testing.md
