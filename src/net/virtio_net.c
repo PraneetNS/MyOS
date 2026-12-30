@@ -9,7 +9,8 @@
 #include "io.h"
 #include "console.h"
 #include "serial.h"
-#include "kmutex.h"
+#include "scheduler.h"
+#include "timer.h"
 #include <string.h>
 
 #define VIRTIO_VENDOR_ID 0x1AF4
@@ -56,6 +57,8 @@ struct virtio_net_hdr {
 
 #define RX_BUFFER_COUNT 16
 #define RX_BUF_SIZE     1524
+#define TX_BUFFER_COUNT 16
+#define TX_BUF_SIZE     2048 /* two in a page */
 
 static netdev_t s_eth0;
 static uint16_t s_io_base = 0;
@@ -78,7 +81,8 @@ static struct vring_used*  s_tx_used = NULL;
 static uint16_t s_tx_last_used = 0;
 static uint8_t* s_tx_buf_virt = NULL;
 static uint64_t s_tx_buf_phys = 0;
-static kmutex_t s_tx_lock;
+static int      s_tx_count = 0;
+static uint32_t s_tx_busy = 0;  /* a bit for each buffer that the device has */
 
 extern int net_killswitch_active(void);
 
@@ -125,50 +129,49 @@ static int virtio_net_send(netdev_t* dev, pbuf_t* pbuf) {
         return -1;
     }
 
-    int is_isr = in_interrupt();
-    if (!is_isr) kmutex_lock(&s_tx_lock);
-    uint64_t irq_f = irq_save();
-
-    /* Zero header */
-    memset(s_tx_buf_virt, 0, sizeof(struct virtio_net_hdr));
-    /* Copy packet data */
-    memcpy(s_tx_buf_virt + sizeof(struct virtio_net_hdr), pbuf->payload + pbuf->offset, pbuf->len);
-
-    uint32_t total_len = sizeof(struct virtio_net_hdr) + pbuf->len;
-    s_tx_desc[0].addr = s_tx_buf_phys;
-    s_tx_desc[0].len = total_len;
-    s_tx_desc[0].flags = 0;
-    s_tx_desc[0].next = 0;
-
-    uint16_t expected_used = s_tx_used->idx;
-    s_tx_avail->ring[s_tx_avail->idx % s_tx_qsize] = 0;
-    asm volatile ("sfence" ::: "memory");
-    s_tx_avail->idx++;
-    asm volatile ("mfence" ::: "memory");
-
-    outw(s_io_base + 0x10, 1); /* Notify TX queue */
-
-    /* Poll for completion with bounded timeout (IRQs disabled to prevent RX->ACK re-entrancy on s_tx_desc[0]) */
-    uint32_t timeout = 500000;
-    while (*(volatile uint16_t*)&s_tx_used->idx == expected_used && timeout > 0) {
-        timeout--;
+    /*
+     * Queue it and return: the device takes it when the host has time. A buffer is used again only
+     * after the device has given it back, so a slow host can neither lose nor mix up packets.
+     */
+    uint32_t start = timer_get_ticks(), spins = 0;
+    for (;;) {
+        uint64_t irq_f = irq_save();
+        while (s_tx_last_used != *(volatile uint16_t*)&s_tx_used->idx) {
+            asm volatile ("lfence" ::: "memory");
+            uint32_t done = s_tx_used->ring[s_tx_last_used % s_tx_qsize].id;
+            if (done < TX_BUFFER_COUNT) s_tx_busy &= ~(1U << done);
+            s_tx_last_used++;
+        }
+        int id = 0;
+        while (id < s_tx_count && (s_tx_busy & (1U << id))) id++;
+        if (id < s_tx_count) {
+            uint8_t* buf = s_tx_buf_virt + id * TX_BUF_SIZE;
+            memset(buf, 0, sizeof(struct virtio_net_hdr));
+            memcpy(buf + sizeof(struct virtio_net_hdr), pbuf->payload + pbuf->offset, pbuf->len);
+            s_tx_busy |= 1U << id;
+            s_tx_desc[id].addr = s_tx_buf_phys + (uint32_t)id * TX_BUF_SIZE;
+            s_tx_desc[id].len = sizeof(struct virtio_net_hdr) + pbuf->len;
+            s_tx_desc[id].flags = 0;
+            s_tx_desc[id].next = 0;
+            s_tx_avail->ring[s_tx_avail->idx % s_tx_qsize] = (uint16_t)id;
+            asm volatile ("sfence" ::: "memory");
+            s_tx_avail->idx++;
+            asm volatile ("mfence" ::: "memory");
+            outw(s_io_base + 0x10, 1); /* Notify TX queue */
+            dev->tx_packets++;
+            dev->tx_bytes += pbuf->len;
+            irq_restore(irq_f);
+            return 0;
+        }
+        irq_restore(irq_f);
+        /* All are on their way. An interrupt handler cannot wait; others do, for up to 2 seconds. */
+        if (in_interrupt() || timer_get_ticks() - start > 200) break;
+        if (scheduler_is_started()) scheduler_yield();
+        else if (++spins > 50000000U) break;
         asm volatile ("pause");
     }
-
-    int ret;
-    if (timeout > 0) {
-        s_tx_last_used = *(volatile uint16_t*)&s_tx_used->idx;
-        dev->tx_packets++;
-        dev->tx_bytes += pbuf->len;
-        ret = 0;
-    } else {
-        dev->tx_errors++;
-        ret = -1;
-    }
-
-    irq_restore(irq_f);
-    if (!is_isr) kmutex_unlock(&s_tx_lock);
-    return ret;
+    dev->tx_dropped++;
+    return -1;
 }
 
 int virtio_net_init(void) {
@@ -253,12 +256,11 @@ int virtio_net_init(void) {
     s_rx_buf_virt = (uint8_t*) P2V(s_rx_buf_phys);
     memset(s_rx_buf_virt, 0, 8 * FRAME_SIZE);
 
-    s_tx_buf_phys = pmm_alloc_frame();
+    s_tx_count = s_tx_qsize < TX_BUFFER_COUNT ? s_tx_qsize : TX_BUFFER_COUNT;
+    s_tx_buf_phys = pmm_alloc_contiguous_frames(TX_BUFFER_COUNT * TX_BUF_SIZE / FRAME_SIZE);
     if (!s_tx_buf_phys) return -1;
     s_tx_buf_virt = (uint8_t*) P2V(s_tx_buf_phys);
-    memset(s_tx_buf_virt, 0, FRAME_SIZE);
-
-    kmutex_init(&s_tx_lock, "virtio_tx");
+    s_tx_avail->flags = 1; /* no interrupt for a sent packet: the next one looks */
 
     /* Populate RX buffers */
     int fill_count = (s_rx_qsize < RX_BUFFER_COUNT) ? s_rx_qsize : RX_BUFFER_COUNT;
