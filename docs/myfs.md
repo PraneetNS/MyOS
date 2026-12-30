@@ -1,6 +1,6 @@
 # MyFS: design
 
-> **Design:** not built yet. This page is the plan for stage A of the [roadmap](ROADMAP.md).
+> **Design:** the core (`src/myfs`) exists and passes its tests on the build machine. The kernel does not use it yet: there is no driver, no `mkfs.myfs` and no installer.
 
 The file system for the system disk. FAT stays for the boot partition and for sticks.
 
@@ -43,11 +43,11 @@ Feature flags come in three groups. An older driver may ignore an unknown *compa
 
 ### Pointer
 
-`{ block: 8 bytes, generation: 4, crc32c: 4 }`. Each node and each data block is reached only through a pointer or an extent that has its checksum. The superblock therefore vouches for the whole tree.
+`{ block: 48 bits, generation: 48 bits, crc32c: 32 bits }`, 16 bytes. With 32 bits, the generation would run out after 50 days of 1,000 commits per second. Each node and each data block is reached only through a pointer or an extent that has its checksum. The superblock therefore vouches for the whole tree.
 
 ### Tree node
 
-One block with a header: magic, UUID, its own block number, generation, owner, level, number of items, and the end of the free space. A key has 16 bytes: `{ object: 8, type: 1, offset: 7 }`, compared in that order. Inner nodes hold up to 126 keys with pointers. Leaves hold items of any size up to 2000 bytes. Every number is checked before use.
+One block with a header: magic, UUID, its own block number, generation, owner, level, number of items, and the end of the free space. A key has 16 bytes: `{ object: 8, type: 1, offset: 7 }`, compared in that order. Inner nodes hold up to 126 keys with pointers. Leaves hold items of any size up to 1990 bytes, so that two always fit. Every number is checked before use.
 
 ### Root tree
 
@@ -62,14 +62,14 @@ One item per subvolume: pointer to its tree, parent, generation, flags (read-onl
 | Target | 0 | of a symbolic link |
 | Attribute | hash of the name | `{ name, value }`, up to 1900 bytes: access lists, flow labels |
 | Small file | 0 | contents up to 1900 bytes, right in the leaf |
-| Extent | position in the file | `{ first block, count up to 128, count × crc32c }`. A gap between extents is a hole |
+| Extent | position in the file | `{ first block, generation, count up to 128, count × crc32c }`. A gap between extents is a hole |
 | Orphan | inode | deleted but still open; removed at the next mount |
 
 The hash of a name is its position in a listing. It does not change when other names come or go, so `rm -r` and long listings do not skip or repeat anything.
 
 ### Reference table
 
-One 32-bit count per block, 1022 in a block with a checksum in the pointer above it. The shape depends only on the size of the disk, with 252 pointers in each block above: three levels up to 240 GB, four up to 60 TB. Free means 0. It is copy-on-write like everything else.
+One 32-bit count per block, 1020 in a block with a checksum in the pointer above it. The shape depends only on the size of the disk, with 255 pointers in each block above: two levels up to 1 GB, three up to 253 GB, four up to the limit of 16 TB. Free means 0. It is copy-on-write like everything else.
 
 Writing a block of this table moves it, which changes counts, possibly in further blocks of the table. Each block of the table moves at most once per commit, so this ends.
 
@@ -94,7 +94,7 @@ A commit happens on `fsync` and `sync`, after 5 seconds, and when too much unwri
 
 *Claim: after a power cut at any moment, mounting gives exactly the state of the last commit that returned, or of the one that was running.*
 
-- A commit writes only to blocks whose count was 0 in the two last committed states. A block freed in generation G is given out again only after generation G+1 is on the disk. So neither the newest nor the second newest state on the disk is ever overwritten.
+- A commit writes only to blocks whose count is 0 now and was 0 in the two last committed states. Their tables are still on the disk, and the search for space reads all three. So neither the newest nor the second newest state is ever overwritten, also right after a restart, and there is no list of freed blocks that could be lost.
 - Before the flush in step 3, no superblock points to the new blocks. Whichever of them arrived, and in whatever order, the old superblock is the newest valid one.
 - After that flush, all blocks of the new state are on the disk.
 - The superblock is one block. If only a part of it arrived, its checksum is wrong and the previous one counts. If all of it arrived, the new state is complete.
@@ -144,7 +144,7 @@ Data gets its place at commit time, so a file that is written in one go lies in 
 | | |
 |:---|:---|
 | Disk | 16 TB (tested up to what QEMU gives us) |
-| File | 8 EB in the format; by the VFS 16 TB |
+| File | 16 TB, holes included |
 | Name, link target | 255 bytes, 1900 bytes |
 | Hard links | 2³² per file, not across subvolumes |
 | Attribute | 1900 bytes each |
@@ -153,6 +153,8 @@ Data gets its place at commit time, so a file that is written in one go lies in 
 ## What has to change first
 
 The kernel's own interfaces are too narrow. `struct vnode`, `fs_ops`, `struct stat` and `open_file_t` in `src/vfs.h` have **32-bit** sizes, offsets and inode numbers, folders are read by an index instead of a cookie, and there are no owners. All file systems use them. So the first step does not touch MyFS at all:
+
+Done: 1, 2, and in 3 the room in `stat`.
 
 1. Sizes, offsets and inode numbers with 64 bits in the VFS, the system calls and every driver. FAT, ext and the others keep their own limits and return `EFBIG`.
 2. `readdir` with a 64-bit cookie.
@@ -166,9 +168,10 @@ The core (trees, table, commit) is plain C without kernel calls, so that the sam
 
 | Part | Files |
 |:---|:---|
-| Format, shared by all | `myfs_format.h` |
-| Nodes and trees, table, commit, files and folders, check | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c` |
-| Kernel side | `myfs.c`, `pagecache.c` |
+| Format, shared by all | `src/myfs/myfs_format.h` |
+| Nodes and trees, table, commit, files and folders, check | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c` in the same folder |
+| Tests on the build machine | `tools/myfstest.cpp`, `tools/hwtest_myfs.py` |
+| Kernel side, still to come | `myfs.c`, `pagecache.c` |
 
 ## Tests
 
@@ -185,6 +188,9 @@ The numbers are the least that has to pass.
 | **Mutants** | No checksum check, no flush before the superblock, overwriting in place, blocks given out again too early. Each must be caught by a test of its own |
 
 ## Open questions
+
+- **Speed of the search for space** on a large, almost full disk: it reads the table from the start each time. It needs a note in memory of which parts are full.
+- **No memory in the middle of a change** makes the file system read-only today. The driver needs a small reserve for this.
 
 - **Encryption** (stage B) needs a place for keys and, against tampering, a 16-byte tag per block instead of the crc32c. A feature flag and 64 reserved bytes in the superblock are there for it.
 - **Boot loader**: GRUB cannot read MyFS. The kernel and its boot entries live on the FAT boot partition, and stage C keeps two kernels there.
