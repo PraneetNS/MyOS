@@ -28,6 +28,13 @@ fi
 
 for src in *.c; do
     name="${src%.c}"
+    if [ "$name" = "myfs" ]; then # together with the core that the kernel uses
+        if [ -x "$PREFIX/bin/x86_64-elf-gcc" ] && { [ ! -f myfs.elf ] || [ -n "$(find myfs.c ../src/myfs ../libmyos/libmyos.a -newer myfs.elf)" ]; }; then
+            "$MYOS_GCC" -O2 -DMYFS_HOST myfs.c ../src/myfs/*.c -o myfs.elf
+            echo "Built userland/myfs.elf"
+        fi
+        continue
+    fi
     if [ "$name" = "mpkg" ] || [ "$name" = "ssltest" ] || [ "$name" = "llama_dispatch" ]; then
         continue
     fi

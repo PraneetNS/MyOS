@@ -262,6 +262,12 @@ void kprintf(const char* fmt, ...) {
     irq_restore(saved_eflags);
 }
 
+void kvprintf_all(const char* fmt, va_list args) {
+    uint64_t flags = irq_save();
+    kvprintf(kprint_char, fmt, args);
+    irq_restore(flags);
+}
+
 static char* s_ksnprintf_ptr = NULL;
 static size_t s_ksnprintf_rem = 0;
 static size_t s_ksnprintf_written = 0;

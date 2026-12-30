@@ -17,6 +17,7 @@ void serial_printf(const char* fmt, ...);
 #define serial_printf(...) do { if (0) (serial_printf)(__VA_ARGS__); } while (0)
 #endif
 void kprintf(const char* fmt, ...); /* serial port and screen, in every build */
+void kvprintf_all(const char* fmt, __builtin_va_list args); /* kprintf for functions with "..." */
 int ksnprintf(char* buf, size_t size, const char* fmt, ...);
 
 int serial_received(void);

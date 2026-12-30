@@ -23,6 +23,7 @@ Everything here was written for MyOS and tested in QEMU. **None of it has run on
 | Type | Access | Notes |
 |:---|:---|:---|
 | FAT16, FAT32 | read, write | The root file system |
+| MyFS | read, write | Copy-on-write with checksums and snapshots, see [myfs.md](myfs.md). Not for the system disk yet. `myfs mkfs /dev/sdb` makes one |
 | ext2 | read, write | A clean ext3 disk can also be mounted for writing with `-t ext2` |
 | ext3, ext4 | read | The journal is not replayed; the disk is shown as it is |
 | exFAT | read, write | |

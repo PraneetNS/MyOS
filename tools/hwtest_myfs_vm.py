@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""MyFS inside MyOS: the kernel driver and the myfs program.
+
+    hwtest_myfs_vm.py             random operations against a model, ordinary programs, 8 power cuts
+    hwtest_myfs_vm.py --kills N   only the power cuts, N of them
+
+A power cut is a QEMU that gets killed while operations run. Afterwards the disk must pass the check
+without repair, and hold exactly what the model has after one of the operations: one that is not older
+than the last sync that returned.
+"""
+
+import concurrent.futures
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from ext_model import Model, compare, random_ops, sh  # noqa: E402
+from kernel_vm import SLOW, KernelVM  # noqa: E402
+
+BAD_WORDS = ("PAGE FAULT", "PANIC", "ASSERTION", "wrong checksum", "Nothing more is written", "could not be written", "WARNING: mutex 'myfs'")
+
+
+def nvme(path):
+    return ["-drive", f"if=none,id=n1,file={path},format=raw", "-device", "nvme,drive=n1,serial=1"]
+
+
+def new_model():
+    m = Model()
+    m.root.children.clear()     # MyFS has no lost+found
+    return m
+
+
+def write_lines(path, lines):
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+class Tools:
+    def __init__(self, work):
+        self.work, self.host = work, f"{work}/myfs"
+        sh("bash", f"{HERE}/build_myfs_tool.sh", self.host)
+        sh(f"{HERE}/myos-gcc", "-O2", f"{HERE}/ext_ops.c", "-o", f"{work}/ops.elf")
+
+    def image(self, name, mb):
+        path = f"{self.work}/{name}.img"
+        sh("truncate", "-s", f"{mb}M", path)
+        sh(self.host, "mkfs", path)
+        return path
+
+    def tree(self, image, sub="root"):
+        out = sh(self.host, "tree", image, sub).splitlines()
+        return sorted(out, key=lambda x: os.fsencode(x.split(" ")[1]).split(b"/"))
+
+    def check(self, image):
+        sh(self.host, "check", image)
+
+
+def healthy(vm):
+    for word in BAD_WORDS:
+        if word in vm.console:
+            at = vm.console.index(word)
+            raise AssertionError("in the log:\n" + vm.console[max(0, at - 1000):at + 2000])
+
+
+def model_tree(m):
+    return sorted(m.lines(m.root, ""), key=lambda x: os.fsencode(x.split(" ")[1]).split(b"/"))
+
+
+def operations(t):
+    """Results of each operation and the contents afterwards, read by the driver and by the program on this machine"""
+    image = t.image("ops", 100)
+    files, want, m = {"/home/ops.elf": f"{t.work}/ops.elf"}, [], new_model()
+    for k in range(6):
+        script = random_ops(random.Random(500 + k), 500, 4096, m)
+        # The model has run the script already, so a fresh one repeats all of them for the results
+        files[f"/home/s{k}.in"] = write_lines(f"{t.work}/s{k}.in", script + ["tree /"])
+        want.append(script + ["tree /"])
+    again = new_model()
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e")
+        for k in range(6):
+            vm.check("mount /dev/nvme0n1 /mnt/e ; mount", "/mnt/e myfs rw")
+            vm.run(f"/home/ops.elf /home/s{k}.in /home/s{k}.out /mnt/e", timeout=90)
+            vm.check("umount /mnt/e", absent=("umount: /",))
+        healthy(vm)
+        vm.poweroff()
+        for k in range(6):
+            out = f"{t.work}/s{k}.out"
+            sh("mcopy", "-o", "-i", vm.disk, f"::/home/s{k}.out", out)
+            with open(out, errors="replace") as f:
+                compare(f.read().splitlines(), again.expect(want[k]), f"script {k}")
+    t.check(image)
+    compare(t.tree(image), model_tree(m), "read on the build machine")
+    return f"{sum(map(len, want))} operations"
+
+
+def programs(t):
+    """The myfs program in MyOS, ordinary programs on a mounted disk, a file above 4 GB, snapshots, damage"""
+    image = f"{t.work}/prog.img"
+    sh("truncate", "-s", "6G", image)
+    with KernelVM({}, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mkdir /mnt/s")
+        vm.check("mount /dev/nvme0n1 /mnt/e", "unknown or damaged")
+        vm.check("myfs mkfs /dev/nvme0n1", "6144 MB")
+        vm.check("myfs mkfs /dev/nvme0n1", "is not empty")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; mount", "/dev/nvme0n1 /mnt/e myfs rw")
+        vm.check("myfs check /dev/nvme0n1", "is mounted")
+        vm.run("echo hello > /mnt/e/f ; /usr/bin/ln /mnt/e/f /mnt/e/hard ; /usr/bin/ln -s f /mnt/e/soft ; echo more >> /mnt/e/hard")
+        vm.check("cat /mnt/e/soft", "hello", "more")
+        vm.run("/usr/bin/chmod 750 /mnt/e/f")
+        vm.check("/usr/bin/stat -c 'L%h-%a' /mnt/e/hard", "L2-750")
+        vm.check("/usr/bin/ls --color=never -l /mnt/e", "soft -> f")
+        vm.run("/usr/bin/cp /bin/echo.elf /mnt/e/prog")
+        vm.check("/mnt/e/prog run from myfs", "run from myfs")
+        vm.check("/usr/bin/cmp /bin/echo.elf /mnt/e/prog ; echo RC=$?", "RC=0")
+        vm.check("/usr/bin/ln /mnt/e/f /home/other ; echo RC=$?", "RC=1")
+        vm.run("/usr/bin/mkdir -p /mnt/e/t/u/v ; echo 1 > /mnt/e/t/u/v/w ; /usr/bin/cp -r /mnt/e/t /mnt/e/t2 ; /usr/bin/rm -r /mnt/e/t")
+        vm.check("cat /mnt/e/t2/u/v/w ; /usr/bin/ls /mnt/e", "1", "t2")
+        vm.check("cd /mnt/e/t2 ; umount /mnt/e ; cd /", "busy")
+        # Behind 4 GB: a wrong 32-bit number anywhere would hit the start of the file
+        vm.run("/usr/bin/cp /bin/echo.elf /mnt/e/big ; /usr/bin/dd if=/bin/sh.elf of=/mnt/e/big bs=1M seek=5000 conv=notrunc")
+        vm.check("/usr/bin/cmp -n 4096 /bin/echo.elf /mnt/e/big ; echo RC=$?", "RC=0")
+        vm.check("/usr/bin/dd if=/mnt/e/big of=/home/part bs=1M skip=5000 ; /usr/bin/cmp /home/part /bin/sh.elf ; echo RC=$?", "RC=0")
+        vm.check("umount /mnt/e ; myfs check /dev/nvme0n1", "no problems", timeout=60)
+        # A snapshot keeps what was there; a clone can be changed without changing the original
+        vm.check("myfs snapshot /dev/nvme0n1 root before ; myfs clone /dev/nvme0n1 root work ; myfs info /dev/nvme0n1", "before", "read-only", "work")
+        vm.run("mount /dev/nvme0n1 /mnt/e ; echo changed > /mnt/e/f ; /usr/bin/rm /mnt/e/prog ; umount /mnt/e")
+        vm.check("mount -o subvol=before /dev/nvme0n1 /mnt/s ; cat /mnt/s/hard ; echo x > /mnt/s/new ; echo RC=$?", "more", absent=("changed", "RC=0"))
+        vm.check("/usr/bin/cmp /bin/echo.elf /mnt/s/prog ; echo RC=$? ; umount /mnt/s", "RC=0")
+        vm.run("mount -o subvol=work /dev/nvme0n1 /mnt/s ; echo inclone > /mnt/s/f ; umount /mnt/s")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; cat /mnt/e/f ; umount /mnt/e", "changed", absent=("inclone",))
+        vm.check("mount -o subvol=none /dev/nvme0n1 /mnt/s", "mount: ")
+        vm.check("myfs delete /dev/nvme0n1 before ; myfs delete /dev/nvme0n1 work ; myfs check /dev/nvme0n1", "no problems", timeout=60)
+        healthy(vm)
+        vm.poweroff()
+    t.check(image)
+    return "programs"
+
+
+def damage(t):
+    """A damaged block gives an error for that file and nothing else"""
+    image = t.image("rot", 40)
+    marker = b"FINDME-" * 3000
+    with open(f"{t.work}/marker", "wb") as f:
+        f.write(marker)
+    with KernelVM({"/home/marker": f"{t.work}/marker"}, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e ; /usr/bin/cp /home/marker /mnt/e/bad ; echo fine > /mnt/e/good ; umount /mnt/e")
+        with open(image, "r+b") as f:       # the cache of the kernel is dropped with the restart below
+            data = f.read()
+            at = data.index(marker[:4096])  # a whole block of the file, not remains in a tree node
+            f.seek(at + 100)
+            f.write(bytes([data[at + 100] ^ 4]))
+    with KernelVM({}, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /usr/bin/cat /mnt/e/bad > /dev/null ; echo RC=$?", "wrong checksum", absent=("RC=0",))
+        vm.check("cat /mnt/e/good ; echo still > /mnt/e/new ; cat /mnt/e/new ; umount /mnt/e", "fine", "still")
+        vm.check("myfs check /dev/nvme0n1", "is damaged", "1 problems")
+        for word in ("PAGE FAULT", "PANIC"):
+            if word in vm.console:
+                raise AssertionError(vm.console[-3000:])
+    return "damage"
+
+
+def power_cut(t, seed):
+    rng = random.Random(seed)
+    image, parts, m = t.image(f"cut{seed}", 48), [], new_model()
+    files = {"/home/ops.elf": f"{t.work}/ops.elf"}
+    for k in range(12):
+        script = random_ops(rng, 150, 4096, m, max_file=60000)
+        for at in range(len(script) - rng.randrange(1, 9), 0, -rng.randrange(4, 12)):
+            script.insert(at, "sync")
+        parts.append(script + ["sync"])
+        files[f"/home/p{k}"] = write_lines(f"{t.work}/cut{seed}-{k}", parts[-1])
+    command = " ; ".join(f"/home/ops.elf /home/p{k} /dev/null /mnt/e ; echo 'P'ART-{k}-" for k in range(12))
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.check("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e ; mount", "/mnt/e myfs rw")
+        vm.vm.send_line(command)
+        wait_until = time.monotonic() + 0.3 + rng.random() * 5 * SLOW
+        while time.monotonic() < wait_until:
+            vm.vm.wait_for("PART-11-", timeout=max(0.05, wait_until - time.monotonic()))
+            if "PART-11-" in vm.console:
+                break
+        vm.vm.proc.kill()
+        vm.vm.proc.wait()
+        healthy(vm)
+        done = [int(x) for x in re.findall(r"PART-(\d+)-", vm.console)]
+    first = max(done) + 1 if done else 0    # these parts were synced
+    t.check(image)
+    found, m, steps = t.tree(image), new_model(), 0
+    for part in parts[:first]:
+        for line in part:
+            m.run(line)
+    if model_tree(m) != found:
+        for line in (x for part in parts[first:] for x in part):
+            m.run(line)
+            steps += 1
+            if line != "sync" and not line.startswith("holdread") and model_tree(m) == found:
+                break
+        else:
+            raise AssertionError(f"power cut {seed}: the disk has a state that never was, after part {first - 1}: {found[:20]}")
+    os.unlink(image)
+    return first, steps
+
+
+def main():
+    kills = int(sys.argv[sys.argv.index("--kills") + 1]) if "--kills" in sys.argv else 0
+    with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
+        t = Tools(work)
+        with concurrent.futures.ThreadPoolExecutor(6 if kills else 2) as pool:
+            jobs = [] if kills else [pool.submit(f, t) for f in (operations, programs, damage)]
+            cuts = [pool.submit(power_cut, t, s) for s in range(1, (kills or 8) + 1)]
+            bad = 0
+            for j in jobs + cuts:
+                try:
+                    r = j.result()
+                    if j in jobs:
+                        print("passed:", r, flush=True)
+                except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as e:
+                    bad += 1
+                    print(f"FAILED: {type(e).__name__}: {e}", flush=True)
+        where = [j.result() for j in cuts if not j.exception()]
+    busy = sum(1 for first, _ in where if first < 12)
+    print(f"{len(where)} of {len(cuts)} power cuts passed, {busy} of them while operations ran; synced parts: {sorted(f for f, _ in where)}")
+    if busy * 2 < len(cuts):
+        print("FAILED: too few power cuts hit running operations")
+        bad += 1
+    if bad:
+        return 1
+    print("ALL MYFS VM TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

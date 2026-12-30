@@ -45,7 +45,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/net/arp.o src/net/ipv4.o src/net/icmp.o src/net/udp.o src/net/tcp.o
 
 # Drivers and file systems register themselves, see src/driver.h
-OBJS += $(patsubst %.c,%.o,$(sort $(wildcard src/drivers/*.c src/fs/*.c)))
+OBJS += $(patsubst %.c,%.o,$(sort $(wildcard src/drivers/*.c src/fs/*.c src/myfs/*.c)))
 
 DEPS = $(OBJS:.o=.d)
 
@@ -91,7 +91,7 @@ isodir/boot/grub/grub.cfg: boot/grub.cfg
 # --- Small build, see docs/tiny.md: make TINY=1. It has its own objects, in build/tiny. ---
 TINY_DIR = build/tiny
 TINY_LEFT_OUT = src/font.o src/fb.o src/mouse.o src/input.o src/keyboard.o src/fs.o src/shell.o src/stress.o src/net/%
-TINY_OBJS = $(addprefix $(TINY_DIR)/,$(filter-out $(TINY_LEFT_OUT) src/drivers/% src/fs/%,$(OBJS)) src/fs/romfs.o src/tiny.o)
+TINY_OBJS = $(addprefix $(TINY_DIR)/,$(filter-out $(TINY_LEFT_OUT) src/drivers/% src/fs/% src/myfs/%,$(OBJS)) src/fs/romfs.o src/tiny.o)
 TINY_CFLAGS = $(filter-out -O2 -DMYOS_TESTING=1,$(CFLAGS)) -Os -ffunction-sections -fdata-sections -DMYOS_TINY=1 -DKHEAP_DEBUG=0
 
 -include $(TINY_OBJS:.o=.d)

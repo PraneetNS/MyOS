@@ -1,6 +1,6 @@
 # MyFS: design
 
-> **Design:** the core (`src/myfs`) exists and passes its tests on the build machine. The kernel does not use it yet: there is no driver, no `mkfs.myfs` and no installer.
+> **Design:** the core (`src/myfs`), the kernel driver (`src/fs/myfs.c`) and the `myfs` program exist. MyFS can be mounted, but not yet be the system disk. Still missing: the page cache, repair in `fsck`, scrubbing while mounted, owners and attributes through system calls, and the installer.
 
 The file system for the system disk. FAT stays for the boot partition and for sticks.
 
@@ -115,7 +115,7 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 
 ## Memory
 
-**One page cache** for `read`, `write` and `mmap`, with 4 KB pages found by file and position. `MAP_SHARED` with writing will work, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
+**One page cache** (not built yet: the driver reads and writes through the small cache of the block layer) for `read`, `write` and `mmap`, with 4 KB pages found by file and position. `MAP_SHARED` with writing will work, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
 
 - Unwritten data may take at most a tenth of the RAM, between 1 and 64 MB. Then `write` waits for the disk.
 - Clean pages are given back when memory gets scarce, the longest unused first.
@@ -171,7 +171,10 @@ The core (trees, table, commit) is plain C without kernel calls, so that the sam
 | Format, shared by all | `src/myfs/myfs_format.h` |
 | Nodes and trees, table, commit, files and folders, check | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c` in the same folder |
 | Tests on the build machine | `tools/myfstest.cpp`, `tools/hwtest_myfs.py` |
-| Kernel side, still to come | `myfs.c`, `pagecache.c` |
+| Kernel driver | `src/fs/myfs.c` |
+| Program to make, check, list, snapshot; in MyOS and on the build machine | `userland/myfs.c`, `tools/build_myfs_tool.sh` |
+| Tests in MyOS, killed virtual machines among them | `tools/hwtest_myfs_vm.py` |
+| Still to come | `pagecache.c` |
 
 ## Tests
 
