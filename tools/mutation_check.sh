@@ -128,6 +128,21 @@ done
 touch "$previous"
 make -j"$(nproc)" > /dev/null 2>&1
 
+# A process that ends while another one reads its /proc files
+touch src/kstack.c
+make MYOS_MUTATE=PROC_RACE -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 || ! grep -q "KERNEL PAGE FAULT" "$LOG_FILE"; then
+    echo "PROC_RACE FAIL: reading a freed kernel stack was not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "PROC_RACE PASS: $(grep -m1 "KERNEL PAGE FAULT" "$LOG_FILE")"
+fi
+rm -f "$LOG_FILE"
+touch src/kstack.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 bash tools/test_flow_mutants.sh || ALL_MUTANTS_PASSED=0
 python3 tools/hwtest_myfs.py --bugs || ALL_MUTANTS_PASSED=0
 

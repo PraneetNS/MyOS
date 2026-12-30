@@ -534,8 +534,8 @@ void process_destroy(process_t* p) {
     }
 
     if (p->kernel_stack_base) {
+        p->kernel_stack_base = 0; /* first: see kstack_get_hwm */
         kstack_free(p->kstack_slot);
-        p->kernel_stack_base = 0;
         p->kernel_stack_top = 0;
     }
     p->waiting_for_pid = -999;

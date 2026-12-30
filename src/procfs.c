@@ -23,6 +23,7 @@
 #include "console.h"
 #include "serial.h"
 #include "kstack.h"
+#include "io.h"
 #include "kheap.h"
 #include "kmutex.h"
 #include "stress.h"
@@ -338,6 +339,21 @@ static int proc_cpuinfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint3
     return procfs_read_helper(text, pos, offset, buf, count);
 }
 
+/*
+ * Another process can end, or change its memory and files, whenever the timer interrupts us.
+ * What these two return may be used only until interrupts are on again.
+ */
+static vma_t* areas_of(process_t* p) {
+    if (!p->group || p->exiting || p->state == PROC_UNUSED || p->state == PROC_EXITED || p->state == PROC_ZOMBIE) return 0;
+    return p->group->vma_list;
+}
+
+static open_file_t* file_of(process_t* p, int fd) {
+    if (!p || !p->group || p->exiting || p->state == PROC_UNUSED || p->state == PROC_EXITED || p->state == PROC_ZOMBIE) return 0;
+    open_file_t* of = fd >= 0 && fd < MAX_FDS ? p->group->fds[fd] : 0;
+    return of && of->refcount > 0 ? of : 0;
+}
+
 /* /proc/<pid>/status */
 static int proc_status_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
     FS_POS32(offset, offset64, 0);
@@ -359,16 +375,14 @@ static int proc_status_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32
     }
 
     uint32_t vm_pages = 0;
-    vma_t* v = p->vma_list;
-    while (v) {
-        vm_pages += (v->end - v->start) / 4096;
-        v = v->next;
-    }
-
     int fds_count = 0;
+    uint64_t irq = irq_save();
+    for (vma_t* v = areas_of(p); v; v = v->next) vm_pages += (v->end - v->start) / 4096;
     for (int i = 0; i < MAX_FDS; i++) {
-        if (p->fds[i]) fds_count++;
+        if (file_of(p, i)) fds_count++;
     }
+    int threads = p->group ? p->group->num_threads : 1;
+    irq_restore(irq);
 
     append_str(text, &pos, sizeof(text), "Name:\t");
     append_str(text, &pos, sizeof(text), p->name);
@@ -379,7 +393,7 @@ static int proc_status_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32
     append_str(text, &pos, sizeof(text), "\nPid:\t");
     append_int(text, &pos, sizeof(text), p->tid);
     append_str(text, &pos, sizeof(text), "\nThreads:\t");
-    append_int(text, &pos, sizeof(text), p->group ? p->group->num_threads : 1);
+    append_int(text, &pos, sizeof(text), threads);
     append_str(text, &pos, sizeof(text), "\nPPid:\t");
     append_int(text, &pos, sizeof(text), p->ppid);
     append_str(text, &pos, sizeof(text), "\nPgid:\t");
@@ -658,7 +672,8 @@ static int proc_maps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
     int pos = 0;
-    vma_t* v = p->vma_list;
+    uint64_t irq = irq_save();
+    vma_t* v = areas_of(p);
     while (v && pos < 2048 - 128) {
         append_hex64(text, &pos, 2048, v->start, 12);
         append_char(text, &pos, 2048, '-');
@@ -682,6 +697,7 @@ static int proc_maps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t
         append_char(text, &pos, 2048, '\n');
         v = v->next;
     }
+    irq_restore(irq);
 
     int res = procfs_read_helper(text, pos, offset, buf, count);
     kfree(text);
@@ -1165,11 +1181,14 @@ static int proc_fd_entry_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint
     int fd = (int)(int16_t)(val & 0xFFFF);
 
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-    if (!p || fd < 0 || fd >= MAX_FDS || !p->fds[fd]) return -EBADF;
-
-    open_file_t* of = p->fds[fd];
-    char text[128];
+    char text[300]; /* a path has up to 255 */
     int pos = 0;
+    uint64_t irq = irq_save();
+    open_file_t* of = file_of(p, fd);
+    if (!of) {
+        irq_restore(irq);
+        return -EBADF;
+    }
 
     if (of->type == OPEN_FILE_SOCKET && of->sock) {
         socket_t* s = (socket_t*) of->sock;
@@ -1192,6 +1211,7 @@ static int proc_fd_entry_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint
     } else {
         append_str(text, &pos, sizeof(text), "unknown\n");
     }
+    irq_restore(irq);
 
     return procfs_read_helper(text, pos, offset, buf, count);
 }
@@ -1202,7 +1222,7 @@ static int proc_fd_entry_stat(vnode_t* vn, struct stat* st) {
     int fd = (int)(int16_t)(val & 0xFFFF);
 
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-    if (!p || fd < 0 || fd >= MAX_FDS || !p->fds[fd]) return -EBADF;
+    if (!file_of(p, fd)) return -EBADF;
 
     st->st_dev = 0;
     st->st_ino = 3000 + fd;
@@ -1238,7 +1258,7 @@ static int proc_fd_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     if (is_all_digits(name)) {
         int fd = parse_int(name);
         process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-        if (p && fd >= 0 && fd < MAX_FDS && p->fds[fd]) {
+        if (file_of(p, fd)) {
             uint32_t data = ((uint32_t)(int16_t)slot << 16) | (uint32_t)(uint16_t)fd;
             vnode_t* vn = vnode_alloc(VNODE_FILE, &proc_fd_entry_ops, (void*)(uintptr_t)data);
             if (!vn) return -ENOMEM;
@@ -1270,7 +1290,7 @@ static int proc_fd_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* en
 
     int start_fd = (int)(index - 2);
     for (int i = start_fd; i < MAX_FDS; i++) {
-        if (p->fds[i]) {
+        if (file_of(p, i)) {
             entry->d_ino = 2000 + i;
             entry->d_type = 1;
             entry->d_size = 0;
