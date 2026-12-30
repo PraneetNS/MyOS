@@ -235,8 +235,9 @@ def test_assistant(work, disk):
         d.key("ctrl-alt-esc")
         d.until("emergency stop", lambda: "SUSPENDED" in d.run("agentctl list"))
         late = re.search(r"Agent (\d+) created", d.run("agentctl create late --exec /bin")).group(1)
-        out = d.run(f"agentctl run {late} echo RAN-ANYWAY")
-        check("is suspended" in out and "\nRAN-ANYWAY" not in out, "an agent started during the emergency stop: " + out)
+        # Quoted, so that the echoed command line never matches, also when a kernel message splits it
+        out = d.run(f"agentctl run {late} echo RAN'-'ANYWAY")
+        check("is suspended" in out and "RAN-ANYWAY" not in out, "an agent started during the emergency stop: " + out)
         d.act("assistant", "Undo changes")
         d.until("undone", lambda: "line two" not in d.run("cat /home/out/note.txt"))
         d.key("ctrl-alt-esc")
