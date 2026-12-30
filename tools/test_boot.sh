@@ -8,6 +8,8 @@ TMPBASE="${MYOS_TMPDIR:-/var/tmp}"
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE="/tmp"
 WORKDIR=$(mktemp -d "${TMPBASE}/myos_suite.XXXXXX")
 PIDS_TO_KILL=()
+# Logs of failed sessions stay here, also when the suite is stopped before its summary
+FAILED_LOGS="$TMPBASE/myos_failed/$(date +%Y%m%d-%H%M%S)-$$"
 
 cleanup() {
     for p in "${PIDS_TO_KILL[@]:-}"; do
@@ -990,7 +992,7 @@ run_session_32() {
     local DISK=$(mk_disk "s32")
     echo "[TEST] Session 32: Desktop shell, apps, app sandbox and assistant window..."
     make -s myos-desktop.iso || { echo "FAIL: S32 desktop ISO"; return 1; }
-    MYOS_TMPDIR="$WORKDIR" python3 tools/test_desktop.py --disk "$DISK" || { echo "FAIL: S32 desktop"; return 1; }
+    MYOS_TMPDIR="$WORKDIR" python3 tools/test_desktop.py --disk "$DISK" --keep "$FAILED_LOGS" || { echo "FAIL: S32 desktop"; return 1; }
     record_pass "32" "Desktop shell, apps, app sandbox and assistant window" "$(( $(date +%s) - T0 ))"
 }
 
@@ -1037,7 +1039,8 @@ reap_one() {
     else
         local rc=$?
         local u="${PID_TO_UNIT[$waited_pid]:-unknown}"
-        echo "[SUITE] Unit $u FAILED (rc=$rc)"
+        mkdir -p "$FAILED_LOGS" && cp "$WORKDIR/unit_${u}.log" "$FAILED_LOGS/" || true
+        echo "[SUITE] Unit $u FAILED (rc=$rc), log: $FAILED_LOGS/unit_${u}.log"
         FAILED_UNITS+=("$u")
         unset "PID_TO_UNIT[$waited_pid]"
     fi

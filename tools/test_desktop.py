@@ -333,6 +333,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--disk", default=os.path.join(HERE, "..", "disk.img"))
     ap.add_argument("--shots", help="copy screenshots here")
+    ap.add_argument("--keep", help="copy screenshots and logs here if a test fails")
     ap.add_argument("--only", choices=["apps", "assistant"])
     args = ap.parse_args()
     root = tempfile.mkdtemp(prefix="myos_desk_", dir=os.environ.get("MYOS_TMPDIR", "/var/tmp"))
@@ -353,13 +354,14 @@ def main():
         t.start()
     for t in threads:
         t.join()
-    if args.shots:
-        os.makedirs(args.shots, exist_ok=True)
+    shots = args.shots or (args.keep if failed else None)
+    if shots:
+        os.makedirs(shots, exist_ok=True)
         for d, _, files in os.walk(root):
             for f in files:
                 if f.endswith((".png", ".log")):
                     prefix = os.path.basename(d) + "-" if f.endswith(".log") else ""
-                    shutil.copy(os.path.join(d, f), os.path.join(args.shots, prefix + f))
+                    shutil.copy(os.path.join(d, f), os.path.join(shots, prefix + f))
     shutil.rmtree(root, ignore_errors=True)
     if failed:
         sys.exit(1)
