@@ -1,5 +1,7 @@
 # Stage 18B: Kernel IPC & Session Infrastructure for a Window System
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## Overview
 Stage 18B introduces the foundational kernel IPC and session management primitives required for a multi-window display server and multi-process desktop environment on MyOS:
 1. **tmpfs & Flexible Mounts**: In-memory filesystem (`tmpfs`) mounted at `/dev/shm` and `/run`, supporting page-backed sparse allocation, `truncate`/`ftruncate`, `S_IFSOCK`, `S_IFCHR`, directory trees, and `/proc/mounts`.
@@ -14,14 +16,14 @@ Stage 18B introduces the foundational kernel IPC and session management primitiv
 ## 1. tmpfs Architecture & Mount Infrastructure
 
 ### Mount Hierarchy & Configuration
-- **Mount Point Table**: `src/mount.c` maintains active filesystem mounts. `/` is mounted as FAT16, `/dev` as DevFS, `/proc` as ProcFS, `/dev/shm` as tmpfs (63MB cap), and `/run` as tmpfs (63MB cap).
+- **Mount Point Table**: `src/vfs.c` maintains the mounts. `/` is FAT, `/dev` DevFS, `/proc` ProcFS, and `/dev/shm` and `/run` are tmpfs, each limited to a quarter of the RAM. `/tmp` is a folder on the FAT disk, not a tmpfs. Other disks are mounted with [`mount`](drivers.md).
 - **`/proc/mounts`**: Exposes the active mount table in standard `/etc/mtab` format:
   ```text
-  /dev/hda / fat16 rw,relatime 0 0
-  devfs /dev devfs rw,nosuid,noexec,relatime 0 0
-  procfs /proc procfs rw,nosuid,nodev,noexec,relatime 0 0
-  tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime,size=65404k 0 0
-  tmpfs /run tmpfs rw,nosuid,nodev,relatime,size=65404k 0 0
+  /dev/root / fat32 rw,relatime 0 0
+  devfs /dev devfs rw,relatime 0 0
+  procfs /proc procfs rw,relatime 0 0
+  none /dev/shm vfs rw,relatime 0 0
+  none /run vfs rw,relatime 0 0
   ```
 
 ### tmpfs Node & Memory Management
@@ -69,7 +71,7 @@ Stage 18B introduces the foundational kernel IPC and session management primitiv
 - **Domain & Type**: `socket(AF_UNIX, SOCK_STREAM, 0)`.
 - **States**: `UNIX_STATE_CLOSED`, `UNIX_STATE_BOUND`, `UNIX_STATE_LISTENING`, `UNIX_STATE_CONNECTED`, `UNIX_STATE_DISCONNECTED`.
 - **Ring Buffers**:
-  - Each connected socket possesses an incoming 64KB ring buffer (`UNIX_SOCKET_BUF_SIZE = 65536`).
+  - Each connected socket possesses an incoming 64KB ring buffer (`UNIX_RING_SIZE`).
   - Writes copy data into the peer's incoming ring buffer.
   - Full buffers cause writers to block on `peer->write_wait` channel until reader drains data.
   - Empty buffers cause readers to block on `sock->read_wait` channel until writer produces data.
@@ -164,7 +166,7 @@ Stage 18B introduces the foundational kernel IPC and session management primitiv
   - Init loops on `waitpid(-1, &status, WNOHANG)` to continuously reap zombie processes, preventing PID leaks.
 
 ### System Reboot & Poweroff (`SYS_REBOOT`)
-- **Syscall Number**: 88 (`SYS_REBOOT`).
+- **Syscall Number**: 169, as in Linux. Agents may not call it.
 - **Linux Magic Verification**: Requires `magic1 == 0xfee1dead` and `magic2 == 672274793` (`0x28121969`).
 - **Commands**:
   - `RB_POWER_OFF` (`0x4321fedc`): Flushes buffer cache, terminates user processes, and triggers ACPI/QEMU poweroff via I/O ports `0x604=0x2000`, `0xB004=0x2000`, `0x4004=0x3400`, `0x600=0x34`.
@@ -174,54 +176,33 @@ Stage 18B introduces the foundational kernel IPC and session management primitiv
   - `g_kernel_shutting_down = 1` flag prevents PID 1 exit panic.
   - Broadcasts `SIGTERM` and `SIGKILL` to all active user processes.
   - Re-enables interrupts (`asm volatile ("sti")`) to allow PIT timer ticks to advance while waiting for processes to terminate.
-  - Calls `vfs_sync()` and `bcache_flush_all()` before hardware reset or poweroff.
+  - Calls `bcache_sync()` before the reset or power off.
 
 ---
 
-## 6. Syscall Reference Table (Stage 18B Updates)
+## 6. System calls
 
-| Syscall | Number | Arguments | Description |
-|---|---|---|---|
-| `SYS_SOCKET` | 71 | `domain, type, protocol` | Create an AF_UNIX stream socket |
-| `SYS_BIND` | 72 | `sockfd, sockaddr, addrlen` | Bind socket to a tmpfs `S_IFSOCK` path |
-| `SYS_LISTEN` | 73 | `sockfd, backlog` | Set socket to listening mode |
-| `SYS_ACCEPT` | 74 | `sockfd, sockaddr, addrlen` | Accept incoming connection on listening socket |
-| `SYS_CONNECT` | 75 | `sockfd, sockaddr, addrlen` | Connect to a remote socket |
-| `SYS_SHUTDOWN` | 76 | `sockfd, how` | Shut down read, write, or both halves of socket |
-| `SYS_SOCKETPAIR` | 77 | `domain, type, protocol, sv[2]` | Create an unnamed connected socket pair |
-| `SYS_TRUNCATE` | 85 | `path, length` | Truncate file by path |
-| `SYS_FTRUNCATE` | 86 | `fd, length` | Truncate open file by descriptor |
-| `SYS_MSYNC` | 87 | `addr, length, flags` | Synchronize memory mapping |
-| `SYS_REBOOT` | 88 | `magic1, magic2, cmd, arg` | Poweroff, reboot, or halt system |
+All of these use the numbers of Linux x86-64: `socket` 41, `connect` 42, `accept` 43, `shutdown` 48, `bind` 49, `listen` 50, `socketpair` 53, `truncate` 76, `ftruncate` 77, `msync` 26 and `reboot` 169. The table of all calls is in `src/syscall_table.c`.
 
 ---
 
-## 7. Concurrency & Locking Hierarchy
+## 7. Locking
 
-To prevent deadlocks across filesystem operations, socket transfers, and PTY line discipline, the following strict locking order is enforced:
-1. **`vfs_lock`** (Global VFS hierarchy mutex)
-2. **`vnode->lock`** (Individual file/directory node lock)
-3. **`tmpfs_node->lock`** (tmpfs inode structure lock)
-4. **`unix_socket->lock`** (Socket ring buffer and state lock)
-5. **`pty->lock`** (PTY master/slave pair lock)
-6. **`bcache_lock`** (Low-level block cache buffer lock)
-
-**Rules:**
-- Never sleep or acquire mutexes within hardware ISR handlers (PIT, serial COM1, PS/2 mouse/keyboard).
-- All blocking wait channels (`scheduler_wait_channel`) must release held mutexes before context-switching and re-acquire upon awakening.
-- Mutexes are automatically released on process termination in `scheduler_exit_process()`.
+- Never sleep or take a mutex in an interrupt handler.
+- A process that waits gives up its mutexes first and takes them again when it wakes up.
+- `make MYOS_STRESS=1` records the order in which mutexes are taken and reports two that are taken in both orders.
 
 ---
 
 ## 8. Verification & Test Programs
 
 1. **`shmtest.elf`**:
-   - `MAP_SHARED | MAP_ANON` with 4 concurrent child processes incrementing an atomic counter 100,000 times each (verifying exact 500,000 total).
+   - `MAP_SHARED | MAP_ANON` with 4 concurrent child processes incrementing an atomic counter 100,000 times each (with the parent, exactly 500,000).
    - FAT filesystem `MAP_SHARED` rejection (`-ENODEV`).
    - tmpfs named shared memory cross-process synchronization and `write()`/`read()` coherence.
    - `ftruncate` sparse expansion, shrinkage, and `SIGBUS` beyond-EOF verification.
 2. **`sockettest.elf`**:
-   - Protocol validation (AF_INET and SOCK_DGRAM rejection).
+   - Protocol validation.
    - tmpfs filesystem binding, `S_IFSOCK` node creation, `EADDRINUSE` duplicate check.
    - 128KB ring buffer wrap stress testing bidirectional transfer.
    - `shutdown(SHUT_WR)` and `SIGPIPE` delivery.

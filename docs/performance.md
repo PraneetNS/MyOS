@@ -1,5 +1,7 @@
 # MyOS Performance & Execve Cost Analysis
 
+> **Historical:** measurements from before v0.9.0, not repeated since.
+
 ## 1. Executive Summary & Overview
 This document details the micro-architectural execution cost breakdown of the `execve` system call and subsequent demand-paging runtime in MyOS. The measurements compare a lightweight utility binary (`hello.elf`, 85.6 KB) against a large multi-call binary (`busybox.elf`, 1.22 MB) on the x86-64 higher-half architecture across both QEMU TCG (emulation) and Linux KVM (`-enable-kvm`, hardware virtualization).
 

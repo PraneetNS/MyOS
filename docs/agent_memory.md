@@ -1,5 +1,7 @@
 # Persistent Agent Memory and Semantic File Index
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## 1. Executive Summary & Design Principles
 
 In traditional operating systems and LLM agent harnesses, agent memory is either transient (limited to the active context window) or stored in external, unauthenticated vector databases with coarse access controls. This introduces severe systemic challenges:
@@ -77,10 +79,8 @@ In MyOS, kernel agent IDs (`1..32`) are recycled as agent lifecycles terminate. 
 - **ACL Enforcement (`/etc/memory.conf`)**:
   - Format:
     ```
-    namespace:shared:team
-    read=*
-    write=organizer,lead
-    quota=256
+    # shared:<name> read=<principals,*> write=<principals>
+    shared:team read=* write=organizer,lead
     ```
   - Read wildcard (`read=*`) permits any agent with `CAP_MEM_READ("shared:team")` to read.
   - Write lists enforce exact principal matching (e.g., only `organizer` or `lead`).
@@ -113,7 +113,7 @@ typedef struct {
 When a record is deleted:
 1. The memory slot is completely overwritten with zero bytes (`memset(&z, 0, sizeof(z))`).
 2. The slot is written to disk via `lseek()` and `write()`.
-3. `sync()` is immediately invoked to flush block cache pages to physical media via ATA PIO.
+3. `sync()` is immediately invoked to write it to the disk.
 4. Post-condition: Raw disk inspection (e.g., `strings disk.img`) reveals zero trace of the forgotten text.
 
 ---
@@ -200,13 +200,16 @@ Unlike conventional search engines that query an index globally:
 ## 7. Management Utilities (`memctl` & `agentpanel`)
 
 ### 7.1 `memctl` Command-Line Interface
-- `memctl put <text> [--ns <namespace>] [--tags <t1,t2>]`: Store a memory.
-- `memctl search <query> [--ns <namespace>] [-k <limit>]`: Run hybrid search.
-- `memctl list [<principal>] [--ns <namespace>]`: List active records.
-- `memctl get <id> [--ns <namespace>]`: Retrieve full record details.
-- `memctl forget <id> [--ns <namespace>]`: Physically wipe a record.
-- `memctl stats [<principal>]`: View entry counts and quota usage.
-- `memctl mark-trusted <id> --principal <p>`: Elevate untrusted memory (human only).
+Every command takes the principal whose memories are meant, and `--ns shared:<name>` for a shared namespace.
+
+- `memctl list <principal>`: List memories.
+- `memctl search <principal> <query>`: Hybrid search.
+- `memctl get <principal> <id>`: Show one memory.
+- `memctl put <principal> <text>`: Add a memory that counts as yours.
+- `memctl delete <principal> <id>`: Physically wipe one.
+- `memctl mark-trusted <principal> <id>`: Turn an untrusted memory into a trusted one.
+- `memctl wipe <principal>`: Delete all of them.
+- `memctl stats <principal>`: Entry counts.
 
 ### 7.2 Graphical Management (`agentpanel`)
 `agentpanel` provides a dedicated **Memory** tab allowing interactive inspection of private and shared namespaces, visual provenance indicators (green for trusted, orange for untrusted), search testing, and one-click physical deletion.

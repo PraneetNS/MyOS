@@ -1,6 +1,7 @@
 # MyOS: Operating System Security Model & Threat Boundary
 
-**Revision**: Phase 8 Port & Modern CPU Hardening  
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 **Target Architecture**: x86-64 Long Mode (Ring 0 / Ring 3) with UEFI & BIOS Boot  
 **Status**: Consolidated Architectural Specification & Threat Analysis
 
@@ -127,7 +128,9 @@ To maintain complete transparency, the following design constraints and known li
 3. **Allowed-Domain Exfiltration**: If an agent is granted network access to an allowlisted external domain (e.g., `api.github.com`), malicious payloads can potentially exfiltrate data via standard HTTP query parameters or POST bodies within that domain.
 4. **Bootstrapped Entropy in QEMU**: In virtualized environments lacking the `RDRAND` instruction, initial seed entropy relies on PIT timer jitter, RTC CMOS readings, and saved `/var/lib/random-seed`.
 5. **Local Model Incompetence**: 15M parameter local language models are toy demonstrators. They cannot be trusted to follow JSON output schemas or obey complex instructions. Production agent autonomy requires the Host Bridge or direct API backend.
-6. **FAT16 Filesystem Durability**: The underlying file storage uses FAT16 with a 64-entry LRU buffer cache. While consistent across clean shutdowns, sudden power loss during an active write may require `fsck.fat`.
+6. **FAT system disk**: `/` is FAT32. It has no owners and no permissions, and a power cut during a write can damage it so that it needs `fsck.fat`. Data that was not yet written (up to 4 MB, or until the next `sync`) is lost.
+7. **One user**: everything outside an agent has full rights.
+8. **Undo** covers only what agents change through the `fs.` skills, see [the agentic layer](agentic.md).
 
 ---
 
@@ -156,6 +159,8 @@ The MyOS kernel reserves the `1000+` syscall range for operating system extensio
 | **1016** | `SYS_AGENT_NET_LEFT` | Query remaining network bytes | Unconfined root (any), Agent (self only) | `-EPERM` if agent queries another agent |
 | **1017** | `SYS_NET_DAEMON_REGISTER` | Register process as network daemon | Unconfined root only (init process tree) | `-EPERM` if called by sandboxed agent or non-init process |
 | **1018** | `SYS_TEST_HARDENING` | Debug SMEP/SMAP validation hook | Compiled out unless `MYOS_TESTING=1`; unconfined root only | `-ENOSYS` if compiled out; `-EPERM` if called by agent |
+| **1019** | `SYS_FLOW_QUERY` | Read the flow labels of a file descriptor or of itself | Anyone | `-EBADF`, `-EOPNOTSUPP` |
+| **1022** | `SYS_FLOW_ADD` | Add flow labels to itself; they cannot be removed | Anyone | None |
 | **1020** | `SYS_TCGETATTR` | Get terminal attributes | Anyone (valid TTY fd required) | POSIX TTY permissions |
 | **1021** | `SYS_TCSETATTR` | Set terminal attributes | Anyone (valid TTY fd required) | POSIX TTY permissions |
 | **1099** | `SYS_TEST_KSTACK_OVERFLOW` | Debug kernel stack overflow recursion | Compiled out unless `MYOS_TESTING=1`; unconfined root only | `-ENOSYS` if compiled out; `-EPERM` if called by agent |
@@ -176,7 +181,7 @@ The MyOS kernel reserves the `1000+` syscall range for operating system extensio
 4. **`GNU_RELRO` Enforcement**: After `ld-musl` finishes relocations and invokes `mprotect(relro_addr, len, PROT_READ)`, MyOS updates both VMA permissions and hardware x86-64 PTEs (`~PAGE_RW` + `invlpg`). Any subsequent write to the GOT/RELRO page triggers a hardware `#PF` protection violation and terminates the process with `SIGSEGV` (`wait_status=0x0b`, `WIFSIGNALED=1`, `WTERMSIG=11`).
 5. **W^X Policy (`mmap` / `mprotect`)**: Confined agents are strictly forbidden from creating or transitioning any mapping to simultaneous `PROT_WRITE | PROT_EXEC` (`-EACCES` + `AUDIT_EVENT_DENIED`). Clean W^X transitions (`PROT_READ|PROT_WRITE` → `PROT_READ|PROT_EXEC`) remain permitted for compliant JIT/loader code.
 6. **Per-Agent FD & Event-Loop Resource Caps**: In addition to per-process `RLIMIT_NOFILE` (`-EMFILE`), `agent_budget_t` enforces per-agent ceilings on `max_open_fds` (`-EMFILE`), `max_epoll_watches` (`-ENOSPC`), `max_eventfds` (`-EDQUOT`), `max_timerfds` (`-EDQUOT`), and `max_signalfds` (`-EDQUOT`), each emitting `AUDIT_EVENT_BUDGET_EXCEEDED` on exhaustion.
-7. **Mutation-Verified Security Checks (`tools/mutation_check.sh`)**: All 23 escape-matrix and syscall-policy security gates — `SYMLINK`, `DOTDOT`, `SHEBANG`, `PT_INTERP`, `DLOPEN`, `OPENAT_DIRFD`, `CAPS`, `RENAME_LINK`, `PROCFS_VIS`, `1000_CALLER`, `SYSCALL_ALLOWLIST`, `REBOOT`, `FTRUNCATE`, `CHDIR`, `STATFS`, `SENDTO_UNIX`, `GET_ROBUST_LIST`, `SCHED_AFFINITY`, `GETPGID_GETSID`, `NICE`, `RT_SIGQUEUEINFO`, `TTY_IOCTL`, and `AGENT_KILLED_SUSPEND` — are verified 1-to-1: disabling each check fails *only* its matching row in `escape_test.elf`. Note on `1000_CALLER`: five 1000-range handlers (`SYS_BUS_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_TOKENS`, `SYS_MODEL_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_NET`, `SYS_NET_DAEMON_REGISTER`) also carry independent defense-in-depth caller checks inside `src/agent.c` (`lines 870, 888, 906, 934, 993`); `MYOS_MUTATE_1000_CALLER` is scoped to `SYS_AGENT_ATTACH (1003)` so that mutating it cleanly isolates the syscall-layer check without killing/suspending the test agent (`1004`/`1005`/`1014`) or panicking the kernel (`1099`), while `escape_test.elf` verifies `-EPERM` + audit logging on all 15 1000-range syscalls.
+7. **Mutation-Verified Security Checks (`tools/mutation_check.sh`)**: The 24 escape-matrix and syscall-policy security gates — `SYMLINK`, `DOTDOT`, `SHEBANG`, `PT_INTERP`, `DLOPEN`, `OPENAT_DIRFD`, `CAPS`, `RENAME_LINK`, `PROCFS_VIS`, `1000_CALLER`, `SYSCALL_ALLOWLIST`, `REBOOT`, `FTRUNCATE`, `CHDIR`, `STATFS`, `SENDTO_UNIX`, `GET_ROBUST_LIST`, `SCHED_AFFINITY`, `GETPGID_GETSID`, `NICE`, `RT_SIGQUEUEINFO`, `TTY_IOCTL`, and `AGENT_KILLED_SUSPEND` — are verified 1-to-1: disabling each check fails *only* its matching row in `escape_test.elf`. Note on `1000_CALLER`: five 1000-range handlers (`SYS_BUS_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_TOKENS`, `SYS_MODEL_DAEMON_REGISTER`, `SYS_AGENT_CHARGE_NET`, `SYS_NET_DAEMON_REGISTER`) also carry independent defense-in-depth caller checks inside `src/agent.c` (`lines 870, 888, 906, 934, 993`); `MYOS_MUTATE_1000_CALLER` is scoped to `SYS_AGENT_ATTACH (1003)` so that mutating it cleanly isolates the syscall-layer check without killing/suspending the test agent (`1004`/`1005`/`1014`) or panicking the kernel (`1099`), while `escape_test.elf` verifies `-EPERM` + audit logging on all 15 1000-range syscalls.
 
 ---
 
@@ -185,7 +190,7 @@ The MyOS kernel reserves the `1000+` syscall range for operating system extensio
 ### Central Syscall Policy Table (`src/syscall_table.c` & `tools/syscall_policy_audit.py`)
 Every implemented syscall entry in the Ring 0 dispatcher (`src/syscall_table.c`) is declared as `{nr, name, handler, policy_class, required_hooks, profile_group}` across **11 mandatory policy classes**:
 `SC_CLASS_FS_PATH`, `SC_CLASS_FS_FD`, `SC_CLASS_PROC`, `SC_CLASS_SIGNAL`, `SC_CLASS_MEM`, `SC_CLASS_NET`, `SC_CLASS_TIME`, `SC_CLASS_INFO`, `SC_CLASS_SCHED`, `SC_CLASS_EVENT`, and `SC_CLASS_MYOS_PRIV`.
-- **Fail-Closed Dispatch**: Both build/boot verification (`[syscall_table] Verified 192 classified syscall policy entries across 11 classes (fail-closed)`) and static CI auditing (`tools/syscall_policy_audit.py`) fail closed on any unclassified `syscall.c` switch case or missing required class hook (`SC_HOOK_FS_CANON`/`SC_HOOK_FS_CAP` for `FS_PATH`, `SC_HOOK_SANDBOX_VIS` for `PROC`/`SIGNAL`/`SCHED`, `SC_HOOK_NET_CAP` for `NET`, etc.).
+- **Fail-Closed Dispatch**: Both build/boot verification (`[syscall_table] Verified 201 classified syscall policy entries across 11 classes (fail-closed)`) and static CI auditing (`tools/syscall_policy_audit.py`) fail closed on any unclassified `syscall.c` switch case or missing required class hook (`SC_HOOK_FS_CANON`/`SC_HOOK_FS_CAP` for `FS_PATH`, `SC_HOOK_SANDBOX_VIS` for `PROC`/`SIGNAL`/`SCHED`, `SC_HOOK_NET_CAP` for `NET`, etc.).
 - **Audit Gaps Remediated**: The initial table-driven audit uncovered and fixed missing enforcement in `rt_sigqueueinfo`, `SYS_AGENT_INFO`, `ftruncate`, `chdir` (logical + canonical path checks), `statfs`, `get_robust_list`, `sched_getaffinity`/`sched_setaffinity`, `getpgid`/`getsid`, `nice`/`setpriority` (priority boost `< 0`), `reboot`, `sendto` (AF_UNIX path prefix + AF_INET cap check), `tty_ioctl` (`global_tty` console mutation denied `-EPERM` for agents), and `agent_resume_kernel`/`agent_suspend_kernel` (refusing revival of `AGENT_STATE_KILLED` agents).
 
 ### Per-Agent Syscall Allowlist (`seccomp`-Style Profiles)

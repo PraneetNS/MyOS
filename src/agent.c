@@ -42,6 +42,7 @@ static void kstrncpy(char* dest, const char* src, size_t n) {
 
 static agent_t s_agents[MAX_AGENTS];
 static kmutex_t s_agent_lock;
+static int s_killswitch_active = 0;
 
 /* Audit log ring buffer */
 static audit_entry_t s_audit_entries[MAX_AUDIT_ENTRIES];
@@ -556,7 +557,13 @@ int agent_create_kernel(const char* name, const agent_caps_t* caps, const agent_
     ag->name[AGENT_NAME_MAX - 1] = '\0';
     ag->owner_pid = owner_pid;
     ag->parent_agent_id = parent_agent_id;
+    /* During an emergency stop a new agent is suspended like all others: no process can join it
+     * until the stop is lifted, or the user resumes this one agent */
+#ifndef MYOS_MUTATE_KILLSWITCH_NEW
+    ag->state = s_killswitch_active ? AGENT_STATE_SUSPENDED : AGENT_STATE_RUNNING;
+#else
     ag->state = AGENT_STATE_RUNNING;
+#endif
     ag->caps = *caps;
     if (caps->principal[0] != '\0') {
         kstrncpy(ag->principal, caps->principal, 31);
@@ -603,8 +610,9 @@ int agent_attach_proc(int agent_id, process_t* p) {
     kmutex_lock(&s_agent_lock);
     agent_t* ag = agent_get_by_id(agent_id);
     if (!ag || ag->state != AGENT_STATE_RUNNING) {
+        int busy = ag && ag->state == AGENT_STATE_SUSPENDED;
         kmutex_unlock(&s_agent_lock);
-        return -EINVAL;
+        return busy ? -EBUSY : -EINVAL;
     }
 
     /* If process was already bound to an agent, decrement previous agent's proc count */
@@ -1250,7 +1258,6 @@ int agent_net_left(int agent_id) {
     return left;
 }
 
-static int s_killswitch_active = 0;
 static volatile int s_killswitch_pending = 0;
 
 int agent_killswitch_active(void) {

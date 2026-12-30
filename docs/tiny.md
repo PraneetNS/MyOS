@@ -1,5 +1,7 @@
 # MyOS in very little memory
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 `make TINY=1` builds a second, small MyOS from the same sources. It runs with **1.25 MB of RAM**
 (`-m 1280K` in QEMU). At that size it has the root disk mounted, a shell on the serial port, file
 commands, and an agent that the kernel confines and audits, with its model on the host. The limit

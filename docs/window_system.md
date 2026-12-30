@@ -1,5 +1,7 @@
 # Stage 18B-2: Window System & Desktop Architecture
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## Overview
 Stage 18B-2 introduces a lightweight, robust, asynchronous client-server window system and desktop environment for MyOS.
 
@@ -43,7 +45,7 @@ struct win_msg_header {
     uint32_t window_id;  /* Window ID (0 for connection-level messages) */
 };
 ```
-- **Byte Order**: Little-endian (32-bit x86 native).
+- **Byte Order**: Little-endian.
 - **Size Bounds**: Minimum size is `sizeof(struct win_msg_header)` (12 bytes). Maximum size is `WIN_MAX_MSG_LEN` (4096 bytes). Any message violating these bounds results in immediate client disconnection.
 
 ### 1.2 Message Types
@@ -191,7 +193,7 @@ int  win_clipboard_get(win_conn_t* conn, const char* mime, void* buf, uint32_t m
 ### 4.1 Display Management & Backbuffer Composition
 - Upon startup, `wm` calls `gfx_open()` to switch `/dev/console` into `KD_GRAPHICS` and `K_OFF`, maps `/dev/fb0`, and queries display geometry (1024x768x32).
 - Maintains a 32bpp RAM back buffer of matching dimensions.
-- Composes active windows in z-order over desktop background color (`#2A4D69`).
+- Composes active windows in z-order. The background is a window of `desktop` in the lowest layer.
 - Tracks screen dirty regions (`dirty_rect_t` merged rectangles).
 - Flushes only dirty rectangles to `/dev/fb0` using high-speed `memcpy`/`rep movsd`, never reading from the linear framebuffer.
 - Blits a software cursor at mouse position before flipping dirty regions.

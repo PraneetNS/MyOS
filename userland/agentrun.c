@@ -652,7 +652,11 @@ int main(int argc, char** argv) {
 
     /* 2. Attach to kernel agent */
     if (agent_attach(agent_id) != 0) {
-        fprintf(stderr, "agentrun: agent_attach(%d) failed: %s\n", agent_id, strerror(errno));
+        if (errno == EBUSY && agent_killswitch_state() == 1)
+            fprintf(stderr, "agentrun: the emergency stop is on. Press Ctrl+Alt+Esc to lift it.\n");
+        else
+            fprintf(stderr, "agentrun: agent_attach(%d) failed: %s\n", agent_id, strerror(errno));
+        if (attach_id <= 0) agent_kill(agent_id);
         return 1;
     }
 

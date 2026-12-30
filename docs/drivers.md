@@ -1,5 +1,7 @@
 # Drivers and file systems
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 Everything here was written for MyOS and tested in QEMU. **None of it has run on a real computer yet.**
 
 ## Hardware
@@ -28,7 +30,7 @@ Everything here was written for MyOS and tested in QEMU. **None of it has run on
 | SquashFS 4 | read | gzip only |
 | overlay | read, write | One lower folder. Deleted files are `.wh.NAME` files in the upper one |
 | Minix 1 to 3, cramfs, romfs | read | |
-| tmpfs, procfs, devfs | | `/tmp`, `/run`, `/dev/shm`, `/proc`, `/dev` |
+| tmpfs, procfs, devfs | | `/run`, `/dev/shm`, `/proc`, `/dev` |
 
 Files are limited to 4 GB.
 

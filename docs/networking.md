@@ -1,6 +1,8 @@
 # MyOS Networking Architecture
 
-This document describes the networking subsystem introduced in Phase 6 of MyOS, spanning kernel drivers, protocol stacks, socket syscalls, routing, agent isolation, and hardware interfaces.
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
+The networking subsystem: kernel drivers, protocol stacks, socket syscalls, routing, agent isolation, and hardware interfaces.
 
 ---
 
@@ -43,7 +45,7 @@ The MyOS network stack (`src/net/`) is designed for efficiency and zero-copy pac
 |         TCP (RFC 793 State Machine)    |    UDP Sockets     |
 +-------------------------------------------------------------+
 |                      Network Layer                          |
-|         IPv4 (Routing, Fragmentation)  |     ICMP Echo      |
+|         IPv4 (Routing, no fragments)   |     ICMP Echo      |
 +-------------------------------------------------------------+
 |                     Link / ARP Layer                        |
 |         Ethernet Framing (DIX)         |     ARP Cache      |
@@ -93,9 +95,9 @@ Agents in MyOS are subject to strict kernel-enforced sandboxing:
 
 ---
 
-## 4. Hardware Network Killswitch Security
+## 4. Network killswitch
 
-MyOS features a global hardware-level network killswitch:
+One switch in the kernel cuts all traffic to and from the outside:
 - Exposed at `/proc/sys/net/killswitch` and `/proc/net/killswitch`.
 - **Agent Write Denial**: Agents attempting to write to `/proc/sys/net/killswitch` are denied with `-EPERM` by the kernel and audited (`AUDIT_EVENT_DENIED`). Only unconfined human processes (or the GUI `agentpanel`) can toggle the killswitch.
 - When set to `1` (`echo 1 > /proc/sys/net/killswitch`):
@@ -107,7 +109,9 @@ MyOS features a global hardware-level network killswitch:
 
 ---
 
-## 5. Performance Benchmarks & Throughput (QEMU TCG)
+## 5. Throughput (old numbers)
+
+Measured with the 32-bit kernel of phase 6 in software emulation, and not repeated since. They say little about the present kernel.
 
 Network throughput was measured between the guest MyOS userspace network stack and the host Linux environment running under QEMU user networking (slirp) on a standard developer machine (Intel Core i7 / AMD Ryzen, QEMU TCG 32-bit qemu-system-i386 -m 128 -netdev user -device virtio-net-pci):
 

@@ -1,5 +1,7 @@
 # Apps on MyOS
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## What can run
 
 | Kind | How it appears |

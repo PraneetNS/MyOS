@@ -1,5 +1,7 @@
 # MyOS-Dojo integration assessment (R1 development)
 
+> **Historical:** an assessment of AgentDojo from December 2026, not a result.
+
 ## AgentDojo feasibility
 
 The upstream AgentDojo project is MIT licensed and requires Python 3.10 or later. Its declared dependencies include Pydantic 2, LangChain, PyYAML, several cloud model SDKs, Rich and DeepDiff. The Pydantic 2 ecosystem requires `pydantic-core`, which includes a native Rust extension. [License](https://github.com/ethz-spylab/agentdojo/blob/main/LICENSE) | [Declared dependencies](https://github.com/ethz-spylab/agentdojo/blob/main/pyproject.toml) | [Pydantic core build metadata](https://github.com/pydantic/pydantic/blob/main/pydantic-core/pyproject.toml)

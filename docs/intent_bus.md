@@ -1,5 +1,7 @@
 # Intent Bus: Secure Inter-Agent Skill Invocation
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## 1. Executive Summary & Design Goals
 
 In an AI-native operating system, intelligent agents do not operate in isolation: they expose specialized tools ("skills") and collaborate by invoking skills provided by other agents. However, allowing arbitrary inter-process communication between untrusted or semi-autonomous agents introduces critical attack surfaces:

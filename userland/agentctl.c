@@ -356,7 +356,8 @@ static int cmd_run(int argc, char** argv) {
     if (pid == 0) {
         /* Child */
         if (agent_attach(id) < 0) {
-            perror("agent_attach");
+            if (errno == EBUSY) fprintf(stderr, "agentctl: agent %d is suspended\n", id);
+            else perror("agent_attach");
             exit(1);
         }
 

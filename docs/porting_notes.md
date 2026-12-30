@@ -1,5 +1,7 @@
 # MyOS 64-bit Porting Notes & Architectural Specifications
 
+> **Historical:** the move from 32 to 64 bits before v0.9.0. For the present layout see [memory.md](memory.md).
+
 This document tracks all non-trivial architectural changes, ABI conventions, memory maps, and bugs resolved during the migration of MyOS from 32-bit x86 protected mode to 64-bit x86-64 long mode.
 
 ---

@@ -1,10 +1,12 @@
 # Kernel Agents: AI-Native Operating System Subsystem
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## 1. Executive Summary & Design Philosophy
 
 As artificial intelligence models transition from external prompt-response APIs to autonomous operating system actors (autonomous code generation, tool invocation, automated workflow execution, background daemon tasks), treating them as ordinary unconfined user processes introduces catastrophic security, resource exhaustion, and auditability risks.
 
-MyOS Phase 1 introduces **Agents as First-Class Kernel Objects**. Instead of relying on user-mode wrapper sandboxes or complex hypervisor overhead, the MyOS kernel directly tracks and enforces:
+MyOS has **Agents as First-Class Kernel Objects**. Instead of relying on user-mode wrapper sandboxes or complex hypervisor overhead, the MyOS kernel directly tracks and enforces:
 1. **Default-Deny Capabilities**: Fine-grained capability bitmasks coupled with canonical path-prefix allowlists enforced at the native VFS and system call layer.
 2. **Strict Capability Narrowing**: Child agents spawned by parent agents can only inherit a strict subset of permissions—capabilities can be narrowed, but never widened.
 3. **Rigid Resource Budgets**: Hard limits on CPU ticks, memory pages, active process count, and model inference tokens with automatic SIGXCPU-style suspension upon breach.
@@ -73,6 +75,9 @@ When a process is attached to an agent, its security posture transitions to **de
 | `CAP_WINDOW_RAW` | `1 << 12` | Permission to inject unmanaged raw keyboard/mouse events or frame screenshots. |
 | `CAP_MEM_READ` | `1 << 13` | Permission to read memories from allowlisted namespaces (`priv`, `shared:<name>`). |
 | `CAP_MEM_WRITE` | `1 << 14` | Permission to store or forget memories in allowlisted namespaces (`priv`, `shared:<name>`). |
+| `CAP_NET_RAW_INET` | `1 << 15` | Direct `AF_INET` sockets. Without it, an agent has no network of its own. |
+| `CAP_NET_HTTP` | `1 << 16` | Web requests through `netd`, to the listed sites only. |
+| `CAP_PKG_INSTALL` | `1 << 17` | Changing `/var/lib/mpkg` and `/etc/mpkg`, so installing packages. |
 
 ### 3.2 Path Canonicalization & Prefix Matching
 
@@ -101,7 +106,7 @@ No agent may access `/var/lib/undo` and `/var/lib/agentd` or change `/etc/myos`,
 
 ## 4. Resource Budgets & Accounting
 
-To prevent runaway loops, infinite recursions, or fork storms from disrupting the operating system, agents enforce four resource limits:
+To prevent runaway loops, infinite recursions, or fork storms from disrupting the operating system, agents have resource limits. The main ones:
 
 1. **`max_cpu_ticks`**:
    - PIT timer interrupt (`100Hz`) charges `agent_charge_cpu(cur->agent_id, 1)` on each active tick.
@@ -114,13 +119,15 @@ To prevent runaway loops, infinite recursions, or fork storms from disrupting th
 4. **`max_tokens`**:
    - Monitored token consumption budget, queried and charged by AI model daemons.
 5. **`max_net_bytes`**:
-   - Monitored network bandwidth budget (incoming and outgoing payload bytes). Charged via `SYS_AGENT_CHARGE_NET` (183). Exceeding this budget transitions the operation to `-EDQUOT` and appends an immutable `AUDIT_EVENT_BUDGET_EXCEEDED` entry to `/proc/agents/log`.
+   - Monitored network bandwidth budget (incoming and outgoing payload bytes). Charged via `SYS_AGENT_CHARGE_NET` (1015). Exceeding this budget transitions the operation to `-EDQUOT` and appends an `AUDIT_EVENT_BUDGET_EXCEEDED` entry to `/proc/agents/log`.
+
+There are also `max_threads`, `max_open_fds`, `max_epoll_watches`, `max_eventfds`, `max_timerfds` and `max_signalfds`.
 
 ---
 
 ## 5. Tamper-Evident Audit Log
 
-The kernel implements a 64KB ring buffer of 256 audit log entries (`audit_entry_t`). Every security event is chained cryptographically using a self-contained in-kernel FIPS 180-2 SHA-256 implementation:
+The kernel keeps the latest 442 audit log entries (`audit_entry_t`, 148 bytes) in a 64 KB ring. They are not written to disk. Every security event is chained cryptographically using a self-contained in-kernel FIPS 180-2 SHA-256 implementation:
 
 $$\text{hash}_n = \text{SHA-256}(\text{hash}_{n-1} \parallel \text{payload}_n)$$
 
@@ -136,7 +143,7 @@ typedef struct __attribute__((packed)) {
 } audit_payload_t;
 ```
 
-The audit trail is exposed to userland via the virtual filesystem at `/proc/agents/log`. Because the previous block's SHA-256 hash is embedded directly in each entry, any post-facto modification or truncation is mathematically detectable by userland verifiers.
+The audit trail is exposed to userland via the virtual filesystem at `/proc/agents/log`. Because the previous block's SHA-256 hash is embedded directly in each entry, a program that recomputes the hashes sees any later change. The first entry it can read refers to one that may have left the ring.
 
 ---
 
@@ -149,7 +156,7 @@ The audit trail is exposed to userland via the virtual filesystem at `/proc/agen
 | **CPU Denial of Service (Spinners)** | PIT interrupt charges CPU ticks; threshold exceedance sets `AGENT_STATE_SUSPENDED`; process is descheduled without affecting system interactive responsiveness. |
 | **Fork Bombs** | `agent_can_fork()` atomically tests `procs_count < max_procs` before PID allocation; returns `-EAGAIN` once budget is exhausted. |
 | **Privilege Escalation via Child Spawning** | Delegation narrowing asserts bitmask subset and prefix inclusion; children can never gain wider access than parent. |
-| **Audit Log Tampering** | Log buffer resides in protected kernel memory (`0xC0000000+`); ring buffer entries contain SHA-256 cryptographic chain. |
+| **Audit Log Tampering** | Log buffer resides in protected kernel memory (user programs cannot reach it); ring buffer entries contain SHA-256 cryptographic chain. |
 
 ---
 
@@ -157,12 +164,12 @@ The audit trail is exposed to userland via the virtual filesystem at `/proc/agen
 
 ### System Calls
 
-- `int agent_create(const char* name, const agent_caps_t* caps, const agent_budget_t* budget)`: Syscall 170 (`SYS_AGENT_CREATE`). Creates a new agent.
-- `int agent_attach(int agent_id)`: Syscall 171 (`SYS_AGENT_ATTACH`). Binds current process to agent.
-- `int agent_kill(int agent_id)`: Syscall 172 (`SYS_AGENT_KILL`). Kills agent and sends SIGKILL to all bound processes.
-- `int agent_suspend(int agent_id)`: Syscall 173 (`SYS_AGENT_SUSPEND`). Pauses execution of all agent processes.
-- `int agent_resume(int agent_id)`: Syscall 174 (`SYS_AGENT_RESUME`). Resumes execution.
-- `int agent_info(int agent_id, agent_info_t* info)`: Syscall 175 (`SYS_AGENT_INFO`). Queries agent metadata and metrics.
+- `int agent_create(const char* name, const agent_caps_t* caps, const agent_budget_t* budget)`: Syscall 1002 (`SYS_AGENT_CREATE`). Creates a new agent.
+- `int agent_attach(int agent_id)`: Syscall 1003 (`SYS_AGENT_ATTACH`). Binds current process to agent.
+- `int agent_kill(int agent_id)`: Syscall 1004 (`SYS_AGENT_KILL`). Kills agent and sends SIGKILL to all bound processes.
+- `int agent_suspend(int agent_id)`: Syscall 1005 (`SYS_AGENT_SUSPEND`). Pauses execution of all agent processes.
+- `int agent_resume(int agent_id)`: Syscall 1006 (`SYS_AGENT_RESUME`). Resumes execution.
+- `int agent_info(int agent_id, agent_info_t* info)`: Syscall 1007 (`SYS_AGENT_INFO`). Queries agent metadata and metrics.
 
 ### ProcFS Interface
 

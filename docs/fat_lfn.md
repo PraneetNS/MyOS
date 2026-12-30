@@ -1,5 +1,7 @@
 # FAT16 Long Filename (LFN) Architecture & Implementation Plan
 
+> **Historical:** the plan for long file names on FAT16, made before v0.9.0. For the present driver see [drivers.md](drivers.md) and `src/fat16.c`.
+
 ## Pre-Step 2: Kernel Concurrency, Static Buffer Audit & Stack Analysis
 
 ### 1. Inventory of Kernel Buffers Moved to Static/BSS Storage

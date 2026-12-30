@@ -1,5 +1,7 @@
 # Linux x86-64 Syscall Compatibility & Native ABI
 
+> **Verified against:** v0.10.0-103-gd0d5244 (d0d5244)
+
 ## Overview
 
 MyOS implements the **Linux x86-64 native syscall ABI** within its monolithic Ring 0 kernel:
@@ -17,12 +19,12 @@ Coverage evaluated against the full **Linux 6.1 LTS (x86-64)** syscall table (sy
 | Category | Count | Percentage | Description |
 |---|---|---|---|
 | **Total Linux 6.1 Syscalls** | **451** | **100.0%** | Full Linux 6.1 x86-64 table (`sys_call_table`, 0..450) |
-| **Implemented / Stubbed** | **165** | **36.6%** | Native Linux semantics or conformant stubs (including Stage B epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) |
-- **Unimplemented (`-ENOSYS`)** | **281** | **62.3%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
-| **MyOS-Specific Syscalls (1000+)** | **22** | — | Ring 0 agent capability, intent bus, audit, and model extensions (total **192** policy-classified dispatch entries in `src/syscall_table.c`, audited 0 gaps by `tools/syscall_policy_audit.py`) |
+| **Implemented / Stubbed** | **177** | **39.2%** | Native Linux semantics or conformant stubs (including Stage B epoll/eventfd/timerfd/signalfd/flock/ppoll/pselect6/dup3/accept4/pipe2) |
+| **Unimplemented (`-ENOSYS`)** | **274** | **60.8%** | Clean `-ENOSYS` return with rate-limited serial audit logging |
+| **MyOS-Specific Syscalls (1000+)** | **24** | — | Ring 0 agent capability, intent bus, audit, and model extensions (total **201** policy-classified dispatch entries in `src/syscall_table.c`, audited 0 gaps by `tools/syscall_policy_audit.py`) |
 
 > [!NOTE]
-> **Honest Labeling Note**: MyOS does *not* implement the full Linux kernel (which spans over 450 syscalls including namespaces, cgroups, bpf, io_uring, and kvm). Instead, MyOS implements **165 Linux x86-64 syscalls (36.6% of Linux 6.1)**. This 165-syscall subset covers static and dynamic musl libc (`ld-musl-x86_64.so.1` + `dlopen`), BusyBox 1.36.1 (static & dynamic), Lua 5.4.6, MicroPython 3.4.0, Tiny C Compiler (TCC), POSIX threads (`clone`/`futex`), and full `epoll` event loops.
+> **Honest Labeling Note**: MyOS does *not* implement the full Linux kernel (which spans over 450 syscalls including namespaces, cgroups, bpf, io_uring, and kvm). Instead, MyOS implements **177 Linux x86-64 syscalls (39.2% of Linux 6.1)**. This subset covers static and dynamic musl libc (`ld-musl-x86_64.so.1` + `dlopen`), BusyBox 1.36.1 (static & dynamic), Lua 5.4.6, MicroPython 3.4.0, Tiny C Compiler (TCC), POSIX threads (`clone`/`futex`), and full `epoll` event loops.
 
 ---
 
@@ -124,8 +126,8 @@ Measured directly inside MyOS (`CLOCK_MONOTONIC` TSC-backed reads paired with 10
 
 Because `nanosleep`/`clock_nanosleep` and `futex` timeouts use ceiling tick rounding ($\lceil n / 10\text{ms} \rceil$), deadlines never fire early and Go/Rust/Python threads avoid busy-spinning, at a bounded worst-case sub-10ms wakeup latency under the 100Hz PIT.
 
-#### Default Disk Image & FAT16 Limits
-- Default `disk.img` size is **256 MB** (`524,288` sectors, ~`145 MB` free after Stage C tools, TCC source, and BusyBox). Maximum single FAT16 file size < 256 MB; long filenames up to 255 bytes are supported, while POSIX symlinks/FIFOs/hardlinks and per-file Unix mode/uid ownership exist on `tmpfs` (`/tmp`, `/run`, `/dev/shm`) rather than root FAT16 (`/`).
+#### Disk image and FAT limits
+- The default `disk.img` is a sparse **4 GB FAT32** volume (`MYOS_FS=fat16` builds a 256 MB FAT16 one). Files can have up to 4 GB; long filenames up to 255 bytes are supported, while POSIX symlinks/FIFOs/hardlinks and per-file Unix mode/uid ownership exist on `tmpfs` (`/run`, `/dev/shm`) and ext2 rather than on the FAT root (`/`, and so `/tmp`).
 
 ---
 
@@ -272,6 +274,8 @@ MyOS defines custom extensions for agent sandboxing, semantic memory, intent bus
 | 1016 | `SYS_AGENT_NET_LEFT` | Queries remaining network byte budget |
 | 1017 | `SYS_NET_DAEMON_REGISTER` | Registers the system Network Gateway daemon (`netd`) |
 | 1018 | `SYS_TEST_HARDENING` | Triggers test-only SMEP/SMAP/fault validation |
+| 1019 | `SYS_FLOW_QUERY` | Reads the information-flow labels of a descriptor or of the caller |
+| 1022 | `SYS_FLOW_ADD` | Adds information-flow labels to the caller |
 | 1020 | `SYS_TCGETATTR` | Legacy terminal configuration get |
 | 1021 | `SYS_TCSETATTR` | Legacy terminal configuration set |
 | 1099 | `SYS_TEST_KSTACK_OVERFLOW` | Triggers infinite recursion to verify kernel stack guard page fault |
@@ -279,6 +283,8 @@ MyOS defines custom extensions for agent sandboxing, semantic memory, intent bus
 ---
 
 ## Known Test Failures (BusyBox 1.36.1 Upstream Testsuite: MyOS VM vs Host Linux)
+
+Measured for v0.10.0. Since then `mount(2)` and image files as disks work, so two of these may pass now; the suite was not run again.
 
 Evaluated by running the complete upstream BusyBox 1.36.1 testsuite (`bindir=/run/bb /run/bb/busybox ash ./runtest`, 936 total test cases) **inside the MyOS VM** (`MyOS myos 6.1.0-myos`, `virtio-blk` + `virtio-net`) AND natively on **host Linux** with the exact same `userland/busybox.elf` binary:
 

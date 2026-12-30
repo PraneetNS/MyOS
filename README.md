@@ -45,21 +45,19 @@ You need QEMU. The commands are for Linux or WSL2 on Windows.
 
 ### Try the release
 
-The [v0.10.0 release](https://github.com/PraneetNS/MyOS/releases/tag/v0.10.0) is a 122 MB download, and the disk image unpacks to 4 GB.
-
-> The release is older than this source. It has the shell, the Linux programs and the agent sandbox, but **not** the new desktop, the assistant, the extra drivers and file systems, or the small build. For those, [build from source](#build-from-source).
+The [v0.11.0 release](https://github.com/PraneetNS/MyOS/releases/tag/v0.11.0) has the desktop, the assistant and the Linux programs. The disk image unpacks to 4 GB.
 
 ```bash
-base=https://github.com/PraneetNS/MyOS/releases/download/v0.10.0
-for f in myos.iso disk.img.gz mpkg-repo.tar.gz SHA256SUMS; do curl -fLO "$base/$f"; done
+base=https://github.com/PraneetNS/MyOS/releases/download/v0.11.0
+for f in myos.iso myos-desktop.iso disk.img.gz mpkg-repo.tar.gz SHA256SUMS; do curl -fLO "$base/$f"; done
 sha256sum -c SHA256SUMS && gunzip disk.img.gz
 
-qemu-system-x86_64 -m 512 -cdrom myos.iso -boot d \
+qemu-system-x86_64 -m 1024 -vga std -cdrom myos-desktop.iso -boot d \
     -drive if=none,id=d0,file=disk.img,format=raw -device virtio-blk-pci,drive=d0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio
 ```
 
-The shell appears in the terminal. Type `help`. Add `-enable-kvm -cpu host` on a Linux host for much more speed.
+The desktop opens in the QEMU window, and a shell in the terminal; type `help` there. `myos.iso` starts in text mode instead. Add `-enable-kvm -cpu host` on a Linux host for much more speed. The assistant needs a [model](#connect-an-ai-model); everything else works without one.
 
 ### Build from source
 
@@ -337,7 +335,7 @@ The rule behind MyOS: **a model can always be tricked, so safety must not depend
 
 **Kernel hardening.** NX, SMEP, SMAP, no memory that is both writable and executable for agents, random addresses for programs, guard pages under kernel stacks. The kernel's own address is not randomized.
 
-**Information flow (experimental).** The kernel labels data from the network and passes the label on through pipes, sockets and `/tmp`. A tainted agent cannot open direct connections. Regular files and shared memory are not covered yet: [docs/flow_control.md](docs/flow_control.md).
+**Information flow (experimental).** The kernel labels data from the network and passes the label on through pipes, sockets and files in memory (`/run`, `/dev/shm`). A tainted agent cannot open direct connections. Regular files and shared memory are not covered yet: [docs/flow_control.md](docs/flow_control.md).
 
 **Known gaps.** An agent that may contact a domain can send data to it. Undo covers only changes made through skills, not files that a program writes itself. There are no user accounts: everything outside an agent has full rights. Read the full [security model](docs/security_model.md).
 
@@ -456,7 +454,7 @@ Other checks:
 | Command | Checks |
 |:---|:---|
 | `tools/mutation_check.sh` | Turns off 42 protections one at a time; the tests must notice each |
-| `tools/canary_bugs.sh` | Adds 7 bugs on purpose; the tests must find each |
+| `tools/canary_bugs.sh` | Adds 8 bugs on purpose; the tests must find each |
 | `python3 tools/syscall_policy_audit.py` | Every system call has a security rule |
 | `python3 tools/test_sysfuzz.py`, `tools/packet_fuzz.py` | Random system calls and network packets |
 
@@ -466,7 +464,7 @@ GitHub builds MyOS and runs a shorter set for each pull request into `main`, and
 
 - Tested only in QEMU, never on a real computer
 - One processor core, and one user
-- The system disk is FAT: no symbolic links, owners or permissions there (`/tmp` has them)
+- The system disk is FAT: no owners and no permissions. Symbolic links are small files that only MyOS understands
 - No glibc, so most ready-made Linux desktop programs do not run
 - No web browser, IPv6 or Wi-Fi
 - DHCP addresses are not renewed
@@ -497,7 +495,7 @@ GitHub builds MyOS and runs a shorter set for each pull request into `main`, and
 | Graphics | [Graphics](docs/graphics.md) · [Windows](docs/window_system.md) |
 | Project | [Roadmap](docs/ROADMAP.md) · [Test sessions](docs/testing.md) · [Porting notes](docs/porting_notes.md) |
 
-Some older pages still describe earlier versions of MyOS. Where they differ from this page, this page is newer.
+Each page says at its top which version it was checked against, or that it is historical. `tools/check_docs.py` checks this, and CI runs it.
 
 ## Contributing
 
@@ -505,7 +503,7 @@ Bug reports and pull requests are welcome. Start with the [contributing guide](C
 
 ## Related work
 
-Some ideas follow other open work: scheduling model calls from *AIOS* ([arXiv 2403.16971](https://arxiv.org/abs/2403.16971)), agents on a schedule from *OpenFang*, and rolling back what agents did from *Crab* ([arXiv 2604.28138](https://arxiv.org/abs/2604.28138)) and *DeltaBox* ([arXiv 2605.22781](https://arxiv.org/abs/2605.22781)). The code is our own.
+Some ideas follow other open work: scheduling model calls from *AIOS* ([arXiv 2403.16971](https://arxiv.org/abs/2403.16971)), agents on a schedule from [*OpenFang*](https://github.com/RightNow-AI/openfang), and rolling back what agents did from *Crab* ([arXiv 2604.28138](https://arxiv.org/abs/2604.28138)) and *DeltaBox* ([arXiv 2605.22781](https://arxiv.org/abs/2605.22781)). Those two restore a whole sandbox with its running programs; MyOS takes back changes to files. The code is our own.
 
 ## License
 
