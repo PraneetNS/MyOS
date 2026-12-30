@@ -90,7 +90,7 @@ static int mem_lookup(vnode_t* d, const char* name, vnode_t** out) {
     return 0;
 }
 
-static int mem_read(vnode_t* v, uint32_t off, uint8_t* buf, uint32_t count) {
+static int mem_read(vnode_t* v, uint64_t off, uint8_t* buf, uint32_t count) {
     mnode_t* n = v->fs_data;
     if (broken(n->fs)) return -EIO;
     if (off >= n->size) return 0;
@@ -114,7 +114,7 @@ static void resize(mnode_t* n, uint32_t size) {
 
 static void changing(mfs_t* fs) { if (fs->frozen) fail("the lower layer was written to", 0); }
 
-static int mem_write(vnode_t* v, uint32_t off, const uint8_t* buf, uint32_t count) {
+static int mem_write(vnode_t* v, uint64_t off, const uint8_t* buf, uint32_t count) {
     mnode_t* n = v->fs_data;
     changing(n->fs);
     if (count == 0) return 0;
@@ -127,7 +127,7 @@ static int mem_write(vnode_t* v, uint32_t off, const uint8_t* buf, uint32_t coun
     return (int)count;
 }
 
-static int mem_truncate(vnode_t* v, uint32_t size) {
+static int mem_truncate(vnode_t* v, uint64_t size) {
     mnode_t* n = v->fs_data;
     changing(n->fs);
     if (broken(n->fs)) return -EIO;
@@ -199,7 +199,7 @@ static int mem_rename(vnode_t* od, const char* old, vnode_t* nd, const char* new
     return 0;
 }
 
-static int mem_readdir(vnode_t* d, uint32_t index, struct dirent* e) {
+static int mem_readdir(vnode_t* d, uint64_t index, struct dirent* e) {
     mnode_t *dir = d->fs_data, *best = 0;
     if (broken(dir->fs)) return -EIO;
     if (index < 2) {

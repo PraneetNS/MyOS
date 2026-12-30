@@ -356,7 +356,8 @@ static int iso_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return rc;
 }
 
-static int iso_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
+static int iso_readdir(vnode_t* dir, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     isonode_t* d = dir->fs_data;
     isofs_t* fs = d->fs;
     if (!d->is_dir) return -ENOTDIR;
@@ -391,7 +392,8 @@ static int iso_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
     return rc;
 }
 
-static int iso_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int iso_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     isonode_t* n = vn->fs_data;
     if (n->is_dir) return -EISDIR;
     if (offset >= n->size) return 0;

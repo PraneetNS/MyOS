@@ -4,6 +4,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "../libmyos/include/myos_syscalls.h"
 
 static long raw_syscall3(long num, long a1, long a2, long a3) {
@@ -141,7 +144,47 @@ static int run_bench(int use_ata, uint32_t mb) {
     return 0;
 }
 
+/* Positions behind 4 GB: a disk of more than 5 GB, with "LOW-1GB!" at 1 GB and "HIGH-5GB" at 5 GB */
+#define NEED(x) do { if (!(x)) { printf("BLKTEST_LARGE_FAIL line %d: %s (errno %d)\n", __LINE__, #x, errno); return 1; } } while (0)
+static int run_large(const char* disk) {
+    const off_t GB = 1L << 30;
+    char b[16];
+    struct stat st;
+    int fd = open(disk, O_RDWR);
+    NEED(fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 5 * GB && lseek(fd, 0, SEEK_END) == st.st_size);
+    NEED(pread(fd, b, 8, 5 * GB) == 8 && memcmp(b, "HIGH-5GB", 8) == 0);
+    NEED(pread(fd, b, 8, GB) == 8 && memcmp(b, "LOW-1GB!", 8) == 0);
+    NEED(lseek(fd, 5 * GB, SEEK_SET) == 5 * GB && read(fd, b, 4) == 4 && read(fd, b, 4) == 4 && memcmp(b, "-5GB", 4) == 0);
+    NEED(lseek(fd, 0, SEEK_CUR) == 5 * GB + 8);
+    NEED(pwrite(fd, "written", 7, 5 * GB + 100) == 7 && pread(fd, b, 7, GB + 100) == 7 && memcmp(b, "\0\0\0\0\0\0\0", 7) == 0);
+    /* across the border, where 32 bits start again at 0 */
+    NEED(pwrite(fd, "border", 6, 4 * GB - 3) == 6 && pread(fd, b, 6, 4 * GB - 3) == 6 && memcmp(b, "border", 6) == 0);
+    NEED(pread(fd, b, 3, 0) == 3 && memcmp(b, "\0\0\0", 3) == 0);
+    NEED(pread(fd, b, 8, st.st_size) == 0);
+    char* m = mmap(0, 8192, PROT_READ, MAP_PRIVATE, fd, 5 * GB);
+    NEED(m != MAP_FAILED && memcmp(m, "HIGH-5GB", 8) == 0 && memcmp(m + 100, "written", 7) == 0 && munmap(m, 8192) == 0);
+    NEED(fsync(fd) == 0 && close(fd) == 0);
+
+    /* FAT and tmpfs files end before 4 GB: an error, never a write to the position minus 4 GB */
+    static const char* const file[] = { "/home/large.tmp", "/dev/shm/large.tmp" };
+    for (int i = 0; i < 2; i++) {
+        fd = open(file[i], O_CREAT | O_TRUNC | O_RDWR, 0644);
+        NEED(fd >= 0 && write(fd, "start", 5) == 5);
+        errno = 0;
+        NEED(pwrite(fd, "XXXXX", 5, 4 * GB) == -1 && errno == EFBIG);
+        errno = 0;
+        NEED(ftruncate(fd, 4 * GB) == -1 && errno == EFBIG);
+        NEED(pread(fd, b, 5, 4 * GB) == 0 && lseek(fd, 0, SEEK_END) == 5);
+        NEED(pread(fd, b, 5, 0) == 5 && memcmp(b, "start", 5) == 0);
+        close(fd);
+        unlink(file[i]);
+    }
+    printf("BLKTEST_LARGE_OK\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 2 && strcmp(argv[1], "large") == 0) return run_large(argv[2]);
     if (argc >= 2 && strcmp(argv[1], "bench-virtio") == 0) {
         uint32_t mb = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 100U;
         return run_bench(0, mb);

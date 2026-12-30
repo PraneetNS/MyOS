@@ -106,7 +106,8 @@ static int cram_lookup(vnode_t* dir, const char* want, vnode_t** out) {
 }
 
 /* The index is the byte position in the directory plus 2 */
-static int cram_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
+static int cram_readdir(vnode_t* dir, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     crnode_t *d = dir->fs_data, n;
     if (!S_ISDIR(d->mode)) return -ENOTDIR;
     if (index < 2) {
@@ -159,7 +160,8 @@ static int load_page(const crnode_t* n, uint32_t b) {
     return fs->page_len == want ? 0 : -EIO;
 }
 
-static int cram_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int cram_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     crnode_t* n = vn->fs_data;
     cramfs_t* fs = n->fs;
     if (S_ISDIR(n->mode)) return -EISDIR;

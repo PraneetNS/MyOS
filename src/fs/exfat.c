@@ -766,7 +766,8 @@ static int exfat_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return rc;
 }
 
-static int exfat_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
+static int exfat_readdir(vnode_t* dir, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     exnode_t* d = dir->fs_data;
     if (!d->is_dir) return -ENOTDIR;
     if (index < 2) {
@@ -797,7 +798,8 @@ static int exfat_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
     return n;
 }
 
-static int exfat_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int exfat_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     exnode_t* n = vn->fs_data;
     if (n->is_dir) return -EISDIR;
     exfat_t* fs = lock(n);
@@ -834,7 +836,8 @@ static int set_size(exnode_t* n, uint64_t size) {
     return shrink(n, clusters);
 }
 
-static int exfat_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int exfat_write(vnode_t* vn, uint64_t offset64, const uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, -EFBIG);
     exnode_t* n = vn->fs_data;
     if (n->is_dir) return -EISDIR;
     if (n->fs->read_only) return -EROFS;
@@ -870,7 +873,8 @@ static int exfat_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_
     return rc != 0 ? rc : (int)count;
 }
 
-static int exfat_truncate(vnode_t* vn, uint32_t length) {
+static int exfat_truncate(vnode_t* vn, uint64_t length64) {
+    FS_POS32(length, length64, -EFBIG);
     exnode_t* n = vn->fs_data;
     if (n->is_dir) return -EISDIR;
     if (n->fs->read_only) return -EROFS;

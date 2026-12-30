@@ -97,15 +97,20 @@ struct linux_flock {
 
 struct stat {
     uint32_t st_dev;
-    uint32_t st_ino;
     uint32_t st_mode;
+    uint64_t st_ino;
+    uint64_t st_size;
+    uint64_t st_blocks;     /* of 512 bytes */
     uint32_t st_nlink;
-    uint32_t st_size;
     uint32_t st_blksize;
-    uint32_t st_blocks;
+    uint32_t st_uid;
+    uint32_t st_gid;
     uint32_t st_atime;
     uint32_t st_mtime;
     uint32_t st_ctime;
+    uint32_t st_atime_nsec;
+    uint32_t st_mtime_nsec;
+    uint32_t st_ctime_nsec;
 };
 
 struct timeval {
@@ -138,10 +143,11 @@ struct timezone {
 #endif
 
 struct dirent {
-    uint32_t d_ino;
+    uint64_t d_ino;
+    uint64_t d_next; /* set by drivers whose positions are not counted up: see readdir in filesystem.h */
     char d_name[NAME_MAX + 1];
     uint32_t d_type; /* 1 = file, 2 = dir */
-    uint32_t d_size;
+    uint64_t d_size;
     uint32_t d_link; /* symbolic link: 0 = not known, 1 = yes, 2 = no */
 };
 
@@ -161,17 +167,25 @@ struct pollfd {
     short revents;
 };
 
+/*
+ * For drivers that count positions in 32 bits: the first line of an operation. It declares
+ * `name`; positions of 4 GB and more return `beyond` (0 for reading: the end, -EFBIG for writing).
+ */
+#define FS_POS32(name, pos, beyond) \
+    if ((pos) > 0xFFFFFFFFULL) return (beyond); \
+    uint32_t name = (uint32_t)(pos)
+
 struct fs_ops {
     int (*lookup)(struct vnode* dir, const char* name, struct vnode** out);
-    int (*read)(struct vnode* node, uint32_t offset, uint8_t* buf, uint32_t count);
-    int (*write)(struct vnode* node, uint32_t offset, const uint8_t* buf, uint32_t count);
+    int (*read)(struct vnode* node, uint64_t offset, uint8_t* buf, uint32_t count);
+    int (*write)(struct vnode* node, uint64_t offset, const uint8_t* buf, uint32_t count);
     int (*create)(struct vnode* dir, const char* name, struct vnode** out);
     int (*mkdir)(struct vnode* dir, const char* name, struct vnode** out);
     int (*unlink)(struct vnode* dir, const char* name);
     int (*rmdir)(struct vnode* dir, const char* name);
     int (*rename)(struct vnode* old_dir, const char* old_name, struct vnode* new_dir, const char* new_name);
-    int (*readdir)(struct vnode* dir, uint32_t index, struct dirent* entry);
-    int (*truncate)(struct vnode* node, uint32_t length);
+    int (*readdir)(struct vnode* dir, uint64_t index, struct dirent* entry);
+    int (*truncate)(struct vnode* node, uint64_t length);
     int (*stat)(struct vnode* node, struct stat* st);
     int (*mmap)(struct vnode* node, struct vma* vma);
     int (*ioctl)(struct vnode* node, unsigned long req, void* argp);
@@ -184,7 +198,7 @@ struct fs_ops {
 
 typedef struct vnode {
     vnode_type_t type;
-    uint32_t size;
+    uint64_t size;
     void* fs_data;
     const struct fs_ops* ops;
     int refcount;
@@ -197,7 +211,7 @@ typedef struct open_file {
     void* pipe;               /* pipe_t* when type == OPEN_FILE_PIPE */
     void* sock;               /* socket_t* when type == OPEN_FILE_SOCKET */
     void* priv;               /* epoll/eventfd/timerfd/signalfd object pointer */
-    uint32_t offset;
+    uint64_t offset;
     int flags;
     int refcount;
     int owner_agent_id;       /* Agent charged for this open_file (0 if unconfined) */
@@ -216,7 +230,7 @@ void vfs_set_mount_flags(const char* path, int read_only);
 int vfs_mount_is_read_only(int idx);
 int vfs_get_mount_info(int idx, char* dev_out, char* path_out, char* fstype_out);
 vnode_t* vfs_get_root(void);
-int vfs_truncate(vnode_t* vn, uint32_t length);
+int vfs_truncate(vnode_t* vn, uint64_t length);
 
 /* Vnode allocator and reference counting */
 vnode_t* vnode_alloc(vnode_type_t type, const struct fs_ops* ops, void* fs_data);
@@ -247,6 +261,8 @@ int vfs_write(open_file_t* of, const void* buf, uint32_t count);
 int vfs_close(open_file_t* of);
 int64_t vfs_lseek(open_file_t* of, int64_t offset, int whence);
 int vfs_readdir(open_file_t* of, struct dirent* entry);
+/* One entry of a folder at *pos, and *pos moved to the next. 1, 0 at the end, or -errno. */
+int vfs_readdir_at(vnode_t* dir, uint64_t* pos, struct dirent* entry);
 int vfs_stat(vnode_t* vn, struct stat* st);
 void vfs_path_canonical(const char* path, const char* cwd, char* out, int max);
 short vfs_poll(open_file_t* of, short events, void** chan_out);

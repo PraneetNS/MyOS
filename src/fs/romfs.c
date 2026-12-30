@@ -103,7 +103,8 @@ static int romfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return rc;
 }
 
-static int romfs_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int romfs_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     romnode_t* n = vn->fs_data;
     if (n->type == R_DIR) return -EISDIR;
     if (offset >= n->size) return 0;
@@ -112,7 +113,8 @@ static int romfs_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count
     return rc != 0 ? rc : (int)count;
 }
 
-static int romfs_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
+static int romfs_readdir(vnode_t* dir, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     romnode_t* d = dir->fs_data;
     if (d->type != R_DIR) return -ENOTDIR;
     uint32_t at = d->info, next;

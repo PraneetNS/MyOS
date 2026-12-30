@@ -199,7 +199,7 @@ vnode_t* vfs_get_root(void) {
     return 0;
 }
 
-int vfs_truncate(vnode_t* vn, uint32_t length) {
+int vfs_truncate(vnode_t* vn, uint64_t length) {
     if (!vn) return -EINVAL;
     if (vn->type == VNODE_DIR) return -EISDIR;
     if (!vn->ops || !vn->ops->truncate) return -EINVAL;
@@ -833,34 +833,37 @@ int64_t vfs_lseek(open_file_t* of, int64_t offset, int whence) {
     if (whence == SEEK_SET) {
         new_offset = offset;
     } else if (whence == SEEK_CUR) {
-        new_offset = (int64_t)of->offset + offset;
+        if (__builtin_add_overflow((int64_t)of->offset, offset, &new_offset)) return -EOVERFLOW;
     } else if (whence == SEEK_END) {
-        new_offset = (int64_t)of->vnode->size + offset;
+        if (__builtin_add_overflow((int64_t)of->vnode->size, offset, &new_offset)) return -EOVERFLOW;
     } else {
         return -EINVAL;
     }
 
-    if (new_offset < 0 || new_offset > 0xFFFFFFFFLL) return -EINVAL;
-    of->offset = (uint32_t)new_offset;
+    if (new_offset < 0) return -EINVAL;
+    of->offset = (uint64_t)new_offset;
     return new_offset;
+}
+
+int vfs_readdir_at(vnode_t* dir, uint64_t* pos, struct dirent* entry) {
+    if (dir->type != VNODE_DIR) return -ENOTDIR;
+    if (!dir->ops || !dir->ops->readdir) return -ENOSYS;
+    entry->d_next = 0;
+    int ret = dir->ops->readdir(dir, *pos, entry);
+    if (ret <= 0) return ret;
+    *pos = entry->d_next ? entry->d_next : *pos + (uint32_t)ret;
+    return 1;
 }
 
 int vfs_readdir(open_file_t* of, struct dirent* entry) {
     if (!of) return -EBADF;
     if (of->type != OPEN_FILE_VNODE || !of->vnode) return -EBADF;
-    if (of->vnode->type != VNODE_DIR) return -ENOTDIR;
-    if (!of->vnode->ops || !of->vnode->ops->readdir) return -ENOSYS;
-
-    int ret = of->vnode->ops->readdir(of->vnode, of->offset, entry);
-    if (ret > 0) {
-        of->offset += (uint32_t) ret;
-        return 1;
-    }
-    return ret;
+    return vfs_readdir_at(of->vnode, &of->offset, entry);
 }
 
 int vfs_stat(vnode_t* vn, struct stat* st) {
     if (!vn || !st) return -EINVAL;
+    memset(st, 0, sizeof(*st)); /* drivers set only the fields they have */
     int r = 0;
     if (vn->ops && vn->ops->stat) {
         r = vn->ops->stat(vn, st);
@@ -878,7 +881,7 @@ int vfs_stat(vnode_t* vn, struct stat* st) {
         int slen = vfs_is_symlink(vn, 0, 0);
         if (slen > 0) {
             st->st_mode = S_IFLNK | 0777;
-            st->st_size = (uint32_t)slen;
+            st->st_size = (uint64_t)slen;
         }
     }
     return 0;

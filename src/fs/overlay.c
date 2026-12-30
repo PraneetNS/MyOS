@@ -50,7 +50,7 @@
 typedef struct {
     uint32_t hash;
     uint32_t name;          /* offset in text */
-    uint32_t ino, size;
+    uint64_t ino, size;
     uint8_t dir, dead, seen;
 } name_t;
 
@@ -75,7 +75,7 @@ typedef struct ovl_node {
     int gone;                       /* removed: no longer in the tree */
     vnode_t *lower, *upper;         /* referenced; lower is 0 if it is hidden */
     vnode_t* vn;                    /* the live vnode, not referenced */
-    uint32_t ino;
+    uint64_t ino;
     list_t merged;                  /* what readdir gives */
     list_t below;                   /* names of the lower layer, if it ignores case */
     char name[];
@@ -139,7 +139,7 @@ static void* grow(void* old, uint32_t used, uint32_t* cap, uint32_t need, uint32
     return p;
 }
 
-static int list_append(list_t* l, const char* name, int dir, uint32_t ino, uint32_t size) {
+static int list_append(list_t* l, const char* name, int dir, uint64_t ino, uint64_t size) {
     uint32_t len = strlen(name) + 1;
     if (l->count >= MAX_ENTRIES) return -EFBIG;
     if (l->count == l->cap) {
@@ -221,16 +221,16 @@ static int set_mode(vnode_t* v, uint32_t mode) {
 }
 
 /* Not simply v->size: through another vnode of the file (a hard link) it can have changed */
-static uint32_t size_of(vnode_t* v) {
+static uint64_t size_of(vnode_t* v) {
     struct stat st;
     memset(&st, 0, sizeof(st));
     return v->ops->stat && v->ops->stat(v, &st) == 0 ? st.st_size : v->size;
 }
 
 /* Inode numbers of the two layers can be equal, and tools take equal numbers for one file */
-static uint32_t make_ino(uint32_t ino, int upper) { return upper ? ino ^ 0x80000000u : ino; }
+static uint64_t make_ino(uint64_t ino, int upper) { return upper ? ino ^ 0x80000000u : ino; }
 
-static uint32_t ino_of(vnode_t* v, int upper) {
+static uint64_t ino_of(vnode_t* v, int upper) {
     struct stat st;
     memset(&st, 0, sizeof(st));
     if (v->ops->stat) v->ops->stat(v, &st);
@@ -367,15 +367,14 @@ static int ovl_cleanup(vnode_t* vn) {
 static int list_layer(list_t* l, vnode_t* dir, int upper, vnode_t* hide, int nocase) {
     struct dirent* d = kmalloc(sizeof(*d));
     if (!d) return -ENOMEM;
-    uint32_t index = 0;
+    uint64_t index = 0;
     int rc = 0;
     if (!dir->ops->readdir) rc = -EIO;
     for (uint32_t steps = 0; rc == 0; steps++) {
         if (steps > MAX_ENTRIES) { rc = -EIO; break; }
         memset(d, 0, sizeof(*d));
-        int r = dir->ops->readdir(dir, index, d);
+        int r = vfs_readdir_at(dir, &index, d);
         if (r <= 0) { rc = r; break; }
-        index += (uint32_t)r;
         d->d_name[NAME_MAX] = '\0';
         if (!d->d_name[0] || is_dots(d->d_name) || is_reserved(d->d_name)) continue;
         if (hide) {
@@ -425,7 +424,7 @@ static int list_refresh(ovl_node_t* n, list_t* l, int merged) {
     return 0;
 }
 
-static void merged_add(ovl_node_t* dir, const char* name, int is_dir, uint32_t ino) {
+static void merged_add(ovl_node_t* dir, const char* name, int is_dir, uint64_t ino) {
     if (!dir->merged.valid) return;
     list_remove(&dir->merged, list_find(&dir->merged, name, dir->fs->upper_nocase));
     if (list_append(&dir->merged, name, is_dir, ino, 0) != 0) list_free(&dir->merged); /* read again when needed */
@@ -533,7 +532,8 @@ static int ovl_lookup(vnode_t* dirv, const char* name, vnode_t** out) {
     return rc;
 }
 
-static int ovl_readdir(vnode_t* dirv, uint32_t index, struct dirent* e) {
+static int ovl_readdir(vnode_t* dirv, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     ovl_node_t* dir = node_of(dirv);
     list_t* l = &dir->merged;
     if (!dir->is_dir) return -ENOTDIR;
@@ -592,14 +592,15 @@ static int copy_up_dir(ovl_node_t* dir) {
     return 0;
 }
 
-static int copy_data(vnode_t* from, vnode_t* to, uint32_t len) {
-    uint32_t cap = 32768, pos = 0;
+static int copy_data(vnode_t* from, vnode_t* to, uint64_t len) {
+    uint32_t cap = 32768;
+    uint64_t pos = 0;
     uint8_t* buf = kmalloc(cap);
     if (!buf) buf = kmalloc(cap = 2048);
     if (!buf) return -ENOMEM;
     int rc = 0;
     while (pos < len) {
-        uint32_t want = len - pos < cap ? len - pos : cap;
+        uint32_t want = len - pos < cap ? (uint32_t)(len - pos) : cap;
         int n = from->ops->read(from, pos, buf, want);
         if (n <= 0) { rc = n ? n : -EIO; break; } /* shorter than its size: damaged, do not lose the rest silently */
         for (int done = 0; done < n;) {
@@ -645,11 +646,12 @@ static int make_link(vnode_t* dir, const char* name, const char* target) {
  * name only when it is complete, so that a full disk or a crash never leaves half a file
  * that hides the good one.
  */
-static int copy_up(ovl_node_t* n, uint32_t keep_len) {
+static int copy_up(ovl_node_t* n, uint64_t keep_len) {
     if (n->upper) return 0;
     if (n->fs->read_only) return -EROFS;
     if (n->gone) return -ESTALE; /* deleted, and only the lower layer had it */
-    uint32_t mode = mode_of(n->lower), size = size_of(n->lower);
+    uint32_t mode = mode_of(n->lower);
+    uint64_t size = size_of(n->lower);
     if (S_ISLNK(mode)) return -EINVAL; /* nobody writes to a link */
     if (!S_ISREG(mode)) return -EOPNOTSUPP;
     int rc = copy_up_dir(n->parent);
@@ -695,7 +697,7 @@ static int copy_up_link(ovl_node_t* n) {
 
 /* ---- file operations ----------------------------------------------------- */
 
-static int ovl_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int ovl_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     ovl_node_t* n = node_of(vn);
     if (n->is_dir) return -EISDIR;
     kmutex_lock(&n->fs->lock);
@@ -707,13 +709,13 @@ static int ovl_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) 
     return rc;
 }
 
-static int ovl_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int ovl_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     ovl_node_t* n = node_of(vn);
     ovl_fs_t* fs = n->fs;
     if (n->is_dir) return -EISDIR;
     kmutex_lock(&fs->lock);
     kmutex_begin_long_op(&fs->lock);
-    int rc = copy_up(n, 0xFFFFFFFFU);
+    int rc = copy_up(n, ~0ULL);
     vnode_t* to = n->upper;
     /* Not every file system clears the gap when a write starts behind the end */
     if (rc == 0 && count > 0 && offset > size_of(to)) rc = to->ops->truncate ? to->ops->truncate(to, offset) : -EINVAL;
@@ -725,7 +727,7 @@ static int ovl_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t 
     return rc;
 }
 
-static int ovl_truncate(vnode_t* vn, uint32_t length) {
+static int ovl_truncate(vnode_t* vn, uint64_t length) {
     ovl_node_t* n = node_of(vn);
     if (n->is_dir) return -EISDIR;
     kmutex_lock(&n->fs->lock);
@@ -743,7 +745,7 @@ static int ovl_chmod(vnode_t* vn, uint32_t mode) {
     ovl_node_t* n = node_of(vn);
     kmutex_lock(&n->fs->lock);
     kmutex_begin_long_op(&n->fs->lock);
-    int rc = n->is_dir ? copy_up_dir(n) : copy_up(n, 0xFFFFFFFFU);
+    int rc = n->is_dir ? copy_up_dir(n) : copy_up(n, ~0ULL);
     if (rc == 0) rc = set_mode(n->upper, mode);
     kmutex_unlock(&n->fs->lock);
     return rc;
@@ -840,17 +842,16 @@ out:
 static int clear_whiteouts(vnode_t* dir) {
     struct dirent* d = kmalloc(sizeof(*d));
     if (!d) return -ENOMEM;
-    uint32_t index = 0;
+    uint64_t index = 0;
     int rc = 0;
     for (uint32_t steps = 0; steps < MAX_ENTRIES; steps++) {
         memset(d, 0, sizeof(*d));
-        int r = dir->ops->readdir(dir, index, d);
+        int r = vfs_readdir_at(dir, &index, d);
         if (r <= 0) { rc = r; break; }
         if (is_reserved(d->d_name)) {
             rc = dir->ops->unlink(dir, d->d_name);
             if (rc != 0) break;
         }
-        index += (uint32_t)r;
     }
     kfree(d);
     return rc;
@@ -918,7 +919,7 @@ static int rename_locked(ovl_node_t* od, const char* old_name, ovl_node_t* nd, c
         goto out;
     }
     rc = copy_up_dir(nd);
-    if (rc == 0 && !s->is_dir) rc = !s->upper && S_ISLNK(mode_of(s->lower)) ? copy_up_link(s) : copy_up(s, 0xFFFFFFFFU);
+    if (rc == 0 && !s->is_dir) rc = !s->upper && S_ISLNK(mode_of(s->lower)) ? copy_up_link(s) : copy_up(s, ~0ULL);
     if (rc == 0) rc = od->upper->ops->rename ? 0 : -EROFS;
     /* Keep the name: `real` points into a listing that can be read again below */
     char* name = rc == 0 ? kmalloc(NAME_MAX + 1) : 0;
@@ -977,7 +978,7 @@ static int ovl_link(vnode_t* dirv, const char* name, vnode_t* filev) {
     if (rc == -ENOENT) rc = copy_up_dir(dir);
     /* Ask first whether the upper layer has hard links, to save the copy */
     if (rc == 0 && !tmpfs_is_tmpfs_vnode(dir->upper) && !dir->upper->ops->link) rc = -EPERM;
-    if (rc == 0) rc = copy_up(file, 0xFFFFFFFFU);
+    if (rc == 0) rc = copy_up(file, ~0ULL);
     const char* real;
     int below;
     if (rc == 0) rc = lower_name(dir, name, &real, &below);

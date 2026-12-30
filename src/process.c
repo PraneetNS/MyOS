@@ -301,10 +301,9 @@ process_t* process_spawn_by_name(const char* name, int parent_pid) {
         }
     }
 
-    uint32_t size = vn->size;
-    if (size == 0) { vnode_unref(vn); return 0; }
+    if (vn->size == 0) { vnode_unref(vn); return 0; }
 
-    if (size > CONFIG_SPAWN_HEADER) size = CONFIG_SPAWN_HEADER; /* the segments are paged in from the file */
+    uint32_t size = vn->size > CONFIG_SPAWN_HEADER ? CONFIG_SPAWN_HEADER : (uint32_t)vn->size; /* the segments are paged in from the file */
     uint32_t alloc_size = ((size + 511) / 512) * 512;
     uint8_t* buf = (uint8_t*) kmalloc(alloc_size);
     if (!buf) { vnode_unref(vn); return 0; }

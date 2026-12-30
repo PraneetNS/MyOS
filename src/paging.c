@@ -234,7 +234,7 @@ static void page_fault_handler(struct registers* regs) {
                 /* Handle tmpfs files */
                 if ((vma->flags & VMA_FLAG_FILE) && vma->file && tmpfs_is_tmpfs_vnode(vma->file)) {
                     tmpfs_node_t* tnode = (tmpfs_node_t*) vma->file->fs_data;
-                    uint32_t cur_size = tnode ? tnode->size : vma->file->size;
+                    uint64_t cur_size = tnode ? tnode->size : vma->file->size;
                     if ((off_in_vma < vma->file_size || (vma->flags & VMA_FLAG_SHARED)) && file_offset >= cur_size) {
                         if (from_usermode) {
                             sig_send(proc, SIGBUS);
@@ -303,7 +303,7 @@ static void page_fault_handler(struct registers* regs) {
                             to_read = (uint32_t)(vma->file_size - off_in_vma);
                         }
                         if (vma->file->ops && vma->file->ops->read) {
-                            vma->file->ops->read(vma->file, (uint32_t)file_offset, page_ptr, to_read);
+                            vma->file->ops->read(vma->file, file_offset, page_ptr, to_read);
                         }
                     }
                 }

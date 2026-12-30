@@ -32,7 +32,7 @@ Everything here was written for MyOS and tested in QEMU. **None of it has run on
 | Minix 1 to 3, cramfs, romfs | read | |
 | tmpfs, procfs, devfs | | `/run`, `/dev/shm`, `/proc`, `/dev` |
 
-Files are limited to 4 GB.
+Disks can be larger than 4 GB, files cannot: every driver so far counts positions in a file with 32 bits and answers `EFBIG` beyond. The VFS has 64 bits.
 
 ```
 mount /dev/sda1 /mnt                    # finds the type by itself
