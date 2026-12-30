@@ -417,10 +417,12 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
     vnode_t* vn = 0;
     char resolved_canon[PATH_MAX];
     resolved_canon[0] = '\0';
-    int follow = (flags & O_NOFOLLOW) ? 0 : 1;
+    /* A file that must be new: a link with that name counts as "exists", wherever it points */
+    int must_be_new = (flags & O_CREAT) && (flags & O_EXCL);
+    int follow = (flags & O_NOFOLLOW) || must_be_new ? 0 : 1;
     int ret = vfs_resolve_path_ex(path, base_cwd, &vn, follow, resolved_canon, sizeof(resolved_canon));
     if (ret == 0 && vn) {
-        if ((flags & O_NOFOLLOW) && vfs_is_symlink(vn, 0, 0) > 0) {
+        if ((flags & O_NOFOLLOW) && !must_be_new && vfs_is_symlink(vn, 0, 0) > 0) {
             vnode_unref(vn);
             return -ELOOP;
         }
