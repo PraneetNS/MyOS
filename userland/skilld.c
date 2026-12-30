@@ -572,6 +572,7 @@ static int undo_in_sandbox(const undo_rec_t* r, int data_fd, char* err, size_t c
         snprintf(err, cap, "No free agent slot to undo this in");
         return -1;
     }
+    agent_resume(box); /* the user undoes this, so it also works during an emergency stop */
     pid_t pid = fork();
     if (pid == 0) {
         close(p[1]);

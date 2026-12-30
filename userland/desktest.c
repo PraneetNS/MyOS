@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -70,6 +71,34 @@ static int test_killswitch(void) {
     /* Each request counts exactly once, also when the timer sees it at the same moment */
     for (int i = 1; i <= 40; i++)
         TEST_ASSERT(agent_killswitch_toggle() == i % 2, "A killswitch request was lost or handled twice");
+
+    /* An agent that is made during the stop does not run until it is lifted */
+    TEST_ASSERT(agent_killswitch_toggle() == 1, "Killswitch did not activate");
+    agent_caps_t late_caps;
+    memset(&late_caps, 0, sizeof(late_caps));
+    agent_budget_t late_budget;
+    memset(&late_budget, 0, sizeof(late_budget));
+    int late = agent_create("late", &late_caps, &late_budget);
+    TEST_ASSERT(late > 0, "agent_create failed during the stop");
+    volatile int* ran = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(ran != MAP_FAILED, "no shared page");
+    pid_t late_pid = fork();
+    if (late_pid == 0) {
+        if (agent_attach(late) == 0) *ran = 1;
+        _exit(errno == EBUSY ? 0 : 1);
+    }
+    int late_status = 1;
+    TEST_ASSERT(waitpid(late_pid, &late_status, 0) == late_pid && late_status == 0, "joining an agent during the stop: wrong error");
+    TEST_ASSERT(*ran == 0, "an agent made during the emergency stop ran");
+    TEST_ASSERT(agent_killswitch_toggle() == 0, "Killswitch did not deactivate");
+    late_pid = fork();
+    if (late_pid == 0) {
+        if (agent_attach(late) == 0) *ran = 1;
+        _exit(0);
+    }
+    TEST_ASSERT(waitpid(late_pid, &late_status, 0) == late_pid && *ran == 1, "the agent cannot be used after the stop");
+    munmap((void*)ran, 4096);
+    agent_kill(late);
 
     /* Test timer-tick preemption of pure userland loop:
        Spawn an agent running for(;;){} with zero syscalls.

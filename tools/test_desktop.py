@@ -231,9 +231,17 @@ def test_assistant(work, disk):
         d.settle(3)
         d.shot("a-answer")
 
-        # Take the note back with the button, then have it written again
+        # Take the note back with the button, also during an emergency stop, in which no agent can start
+        d.key("ctrl-alt-esc")
+        d.until("emergency stop", lambda: "SUSPENDED" in d.run("agentctl list"))
+        late = re.search(r"Agent (\d+) created", d.run("agentctl create late --exec /bin")).group(1)
+        out = d.run(f"agentctl run {late} echo RAN-ANYWAY")
+        check("is suspended" in out and "\nRAN-ANYWAY" not in out, "an agent started during the emergency stop: " + out)
         d.act("assistant", "Undo changes")
         d.until("undone", lambda: "line two" not in d.run("cat /home/out/note.txt"))
+        d.key("ctrl-alt-esc")
+        d.until("stop lifted", lambda: "SUSPENDED" not in d.run("agentctl list"))
+        d.run(f"agentctl kill {late}")
         d.settle(0.5)
         d.shot("a2-undone")
         check('"Undo changes"' not in d.tree("assistant"), "the undo button is still there")
