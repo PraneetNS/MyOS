@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -394,6 +395,21 @@ static int test_edges(void) {
     CHECK(ftruncate(f1, 0) == 0 && pread(f2, b, sizeof(b), 0) == 0);
     close(f1);
     close(f2);
+
+    /* Lengths have 64 bits: a negative one is not a large one. A file that grows a lot is zeros. */
+    CHECK((fd = open("long", O_CREAT | O_RDWR, 0644)) >= 0 && write(fd, "start", 5) == 5);
+    errno = 0;
+    CHECK(syscall(SYS_truncate, "long", 0xf25aaa347cc8b9f3L) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(syscall(SYS_ftruncate, fd, 0xf25aaa347cc8b9f3L) == -1 && errno == EINVAL);
+    CHECK(ftruncate(fd, 40000001) == 0 && pwrite(fd, "end", 3, 70000000) == 3);
+    memset(want, 0, sizeof(want));
+    for (long at = 5; at + (long)sizeof(b) < 70000000; at += 999983)
+        CHECK(pread(fd, b, sizeof(b), at) == (ssize_t)sizeof(b) && memcmp(b, want, sizeof(b)) == 0);
+    CHECK(pread(fd, b, sizeof(b), 0) > 5 && memcmp(b, "start", 6) == 0);
+    CHECK(pread(fd, b, sizeof(b), 69999999) == 4 && memcmp(b, "\0end", 4) == 0);
+    close(fd);
+    CHECK(unlink("long") == 0);
 
     CHECK((fd = open("plain", O_CREAT | O_WRONLY, 0644)) >= 0 && write(fd, "MYOSLINK\nnot a link", 19) == 19);
     close(fd);

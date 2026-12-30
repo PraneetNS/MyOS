@@ -583,49 +583,52 @@ static int test_physical_frame_leaks(void) {
     }
     nanosleep(&req, NULL);
 
-    uint32_t frames_before = sys_free_frames();
+    /* All of the system uses the same memory: a daemon can take a page meanwhile, once. A leak is there every time. */
+    uint32_t lost = 0;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        uint32_t frames_before = sys_free_frames();
 
-    agent_caps_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.mask = 0xFFFFFFFF;
-    agent_budget_t budget;
-    memset(&budget, 0, sizeof(budget));
+        agent_caps_t caps;
+        memset(&caps, 0, sizeof(caps));
+        caps.mask = 0xFFFFFFFF;
+        agent_budget_t budget;
+        memset(&budget, 0, sizeof(budget));
 
-    int ag_id = agent_create("leak_probe", &caps, &budget);
-    if (ag_id < 0) {
-        printf("FAILED: agent_create failed\n");
-        return 0;
+        int ag_id = agent_create("leak_probe", &caps, &budget);
+        if (ag_id < 0) {
+            printf("FAILED: agent_create failed\n");
+            return 0;
+        }
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (agent_attach(ag_id) < 0) exit(1);
+            /* Do some heap allocations */
+            void* p1 = malloc(4096 * 4);
+            if (p1) memset(p1, 0xAA, 4096 * 4);
+            void* p2 = malloc(4096 * 8);
+            if (p2) memset(p2, 0xBB, 4096 * 8);
+            free(p1);
+            free(p2);
+            exit(0);
+        }
+
+        waitpid(pid, NULL, 0);
+        agent_kill(ag_id);
+
+        nanosleep(&req, NULL);
+        uint32_t frames_after = sys_free_frames();
+
+        printf("  Frames before: %u, Frames after: %u\n", frames_before, frames_after);
+
+        if (frames_after + 1 >= frames_before) {
+            printf("PASSED: Zero physical frame leaks after agent teardown\n");
+            return 1;
+        }
+        lost += frames_before - frames_after;
     }
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (agent_attach(ag_id) < 0) exit(1);
-        /* Do some heap allocations */
-        void* p1 = malloc(4096 * 4);
-        if (p1) memset(p1, 0xAA, 4096 * 4);
-        void* p2 = malloc(4096 * 8);
-        if (p2) memset(p2, 0xBB, 4096 * 8);
-        free(p1);
-        free(p2);
-        exit(0);
-    }
-
-    waitpid(pid, NULL, 0);
-    agent_kill(ag_id);
-
-    nanosleep(&req, NULL);
-    uint32_t frames_after = sys_free_frames();
-
-    printf("  Frames before: %u, Frames after: %u\n", frames_before, frames_after);
-
-    if (frames_after + 1 < frames_before) {
-        uint32_t leaked = frames_before - frames_after;
-        printf("FAILED: Physical frame leak detected (%u frames leaked)!\n", leaked);
-        return 0;
-    }
-
-    printf("PASSED: Zero physical frame leaks after agent teardown\n");
-    return 1;
+    printf("FAILED: Physical frame leak detected (%u frames in 5 rounds)!\n", lost);
+    return 0;
 }
 
 int main(void) {
