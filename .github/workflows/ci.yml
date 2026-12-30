@@ -340,6 +340,9 @@ jobs:
         run: |
           ./tools/canary_bugs.sh
 
+      - name: Nightly MyFS Power Cuts and Model (full)
+        run: python3 tools/hwtest_myfs.py --full
+
       - name: Nightly High-Volume Syscall Fuzzing (100,000 calls, Fresh Seed)
         timeout-minutes: 15
         run: |

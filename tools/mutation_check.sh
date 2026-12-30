@@ -129,6 +129,7 @@ touch "$previous"
 make -j"$(nproc)" > /dev/null 2>&1
 
 bash tools/test_flow_mutants.sh || ALL_MUTANTS_PASSED=0
+python3 tools/hwtest_myfs.py --bugs || ALL_MUTANTS_PASSED=0
 
 echo ""
 if [ "$ALL_MUTANTS_PASSED" -eq 1 ]; then

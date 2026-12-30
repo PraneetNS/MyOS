@@ -64,6 +64,10 @@ for entry in "${CANARIES[@]}"; do
 done
 
 echo ""
+echo "MyFS, on the build machine:"
+python3 tools/hwtest_myfs.py --bugs || ALL_CAUGHT=0
+
+echo ""
 if [ "$ALL_CAUGHT" -eq 1 ]; then
     echo "CANARY_BUGS_ALL_CAUGHT: All ${#CANARIES[@]} deliberate bugs caused the expected session(s) to fail."
     exit 0
