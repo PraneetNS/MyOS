@@ -6,6 +6,7 @@ MyOS ships a minimal, security-hardened userland package manager (`mpkg`), stati
 
 ## 1. Security Model & Signing
 - **Ed25519 Signatures**: Both the repository index (`INDEX.tsv` + `INDEX.tsv.sig`) and every package archive (`<name>-<ver>.tar.gz` + `.sig`) are signed with Ed25519 (`openssl pkeyutl -sign -rawin`) and verified by `mpkg` against `/etc/mpkg/keys/repo.pub` using OpenSSL 3.4.0 `EVP_DigestVerify`.
+- **Keys**: each release is signed with a key of its own, made during the build and deleted after it. The disk image of a release trusts only that key, so packages of one release do not install on another. An online repository will need a lasting key.
 - **Fail-Closed Verification**: Any missing signature, tampered index byte, tampered tarball byte, or per-file SHA-256 mismatch aborts before any file is committed.
 - **Declarative Metadata Only**: Packages carry `manifest.conf` (`name`, `version`, `license`, `dep`, `file=PATH:MODE:SHA256`). Arbitrary post-install / pre-remove shell scripts are intentionally unsupported.
 - **Kernel Capability Gate (`CAP_PKG_INSTALL`)**: Unconfined host processes may run `mpkg`; sandboxed agents are denied writes to `/var/lib/mpkg` and `/etc/mpkg` by the kernel unless explicitly granted `CAP_PKG_INSTALL` (`agentctl create <name> --pkg-install`). Verified by escape-matrix row `pkg_install without cap` and mutant `PKG_INSTALL` in `tools/mutation_check.sh`.

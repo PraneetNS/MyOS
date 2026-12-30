@@ -139,7 +139,10 @@ jobs:
           MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_stagec.sh
           MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_cpp.sh
           MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/toolchain/build_openssl.sh
-          MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/mkrepo /opt/myos-thirdparty/mpkg-repo
+          # A new signing key each time, outside the cached folder: pull requests can read the caches of main
+          rm -rf /opt/myos-thirdparty/mpkg-keys
+          MYOS_MPKG_KEY_DIR="$RUNNER_TEMP/mpkg-keys" MYOS_THIRDPARTY_DIR=/opt/myos-thirdparty bash tools/mkrepo /opt/myos-thirdparty/mpkg-repo
+          rm -rf "$RUNNER_TEMP/mpkg-keys"
 
       - name: Build Kernel, Userland & Release Bundle
         run: |
