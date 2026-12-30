@@ -28,6 +28,7 @@
  * FAT compares names without case: over a FAT lower layer names are mapped to the ones on the
  * disk; with a FAT upper layer over a case-sensitive one, "a" and "A" are the same file.
  */
+#include "config.h"
 #include "driver.h"
 #include "filesystem.h"
 #include "kheap.h"
@@ -227,8 +228,13 @@ static uint64_t size_of(vnode_t* v) {
     return v->ops->stat && v->ops->stat(v, &st) == 0 ? st.st_size : v->size;
 }
 
-/* Inode numbers of the two layers can be equal, and tools take equal numbers for one file */
-static uint64_t make_ino(uint64_t ino, int upper) { return upper ? ino ^ 0x80000000u : ino; }
+/* Native drivers supply 32-bit inode numbers. Each overlay pins its layers and
+ * adds one tag bit, so the mount table bounds the number of bits added. */
+_Static_assert(CONFIG_MOUNTS <= 32, "overlay inode tags must fit in 64 bits");
+
+static uint64_t make_ino(uint64_t ino, int upper) {
+    return (ino << 1) | (uint64_t)upper;
+}
 
 static uint64_t ino_of(vnode_t* v, int upper) {
     struct stat st;

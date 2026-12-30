@@ -173,9 +173,9 @@ static int myfs_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
 }
 
 static int myfs_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* dent) {
-    FS_POS32(index, index64, 0);
     (void) dir;
-    if ((int)index >= entry_count) return 0;
+    if (index64 >= (uint64_t)entry_count) return 0;
+    uint32_t index = (uint32_t)index64;
     dent->d_ino = 100 + index;
     dent->d_type = 1;
     dent->d_size = entries[index].size_bytes;
