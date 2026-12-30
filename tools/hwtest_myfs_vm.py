@@ -162,10 +162,41 @@ def damage(t):
         vm.check("mount /dev/nvme0n1 /mnt/e ; /usr/bin/cat /mnt/e/bad > /dev/null ; echo RC=$?", "wrong checksum", absent=("RC=0",))
         vm.check("cat /mnt/e/good ; echo still > /mnt/e/new ; cat /mnt/e/new ; umount /mnt/e", "fine", "still")
         vm.check("myfs check /dev/nvme0n1", "is damaged", "1 problems")
+        vm.check("myfs check -y /dev/nvme0n1", "1 problems are left")    # contents cannot be made again
+        vm.run("mount /dev/nvme0n1 /mnt/e ; /usr/bin/rm /mnt/e/bad ; umount /mnt/e")
+        vm.check("myfs check /dev/nvme0n1 ; myfs info /dev/nvme0n1", "no problems", "root")
         for word in ("PAGE FAULT", "PANIC"):
             if word in vm.console:
                 raise AssertionError(vm.console[-3000:])
     return "damage"
+
+
+def repair(t):
+    """All of the reference table is damaged: the program makes it again, and the files are all there"""
+    image, m = t.image("fix", 40), new_model()
+    script = random_ops(random.Random(77), 300, 4096, m, max_file=60000)
+    files = {"/home/ops.elf": f"{t.work}/ops.elf", "/home/s.in": write_lines(f"{t.work}/fix.in", script)}
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e ; /home/ops.elf /home/s.in /dev/null /mnt/e ; umount /mnt/e", timeout=60)
+        vm.poweroff()
+    hit = 0
+    with open(image, "r+b") as f:
+        data = f.read()
+        for at in range(0, len(data), 4096):
+            if data[at:at + 4] in (b"MYFR", b"MYFI"):
+                f.seek(at + 2000)
+                f.write(b"damage")
+                hit += 1
+    assert hit > 1
+    with KernelVM({}, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e")
+        vm.check("mount /dev/nvme0n1 /mnt/e", "mount: ")
+        vm.check("myfs check -y /dev/nvme0n1", "cannot be read", ": repaired")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; echo new > /mnt/e/after ; cat /mnt/e/after ; /usr/bin/rm /mnt/e/after ; umount /mnt/e", "new")
+        vm.poweroff()
+    t.check(image)
+    compare(t.tree(image), model_tree(m), "after the repair")
+    return "repair"
 
 
 def power_cut(t, seed):
@@ -214,7 +245,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
         t = Tools(work)
         with concurrent.futures.ThreadPoolExecutor(6 if kills else 2) as pool:
-            jobs = [] if kills else [pool.submit(f, t) for f in (operations, programs, damage)]
+            jobs = [] if kills else [pool.submit(f, t) for f in (operations, programs, damage, repair)]
             cuts = [pool.submit(power_cut, t, s) for s in range(1, (kills or 8) + 1)]
             bad = 0
             for j in jobs + cuts:

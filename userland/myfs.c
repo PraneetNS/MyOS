@@ -116,14 +116,29 @@ static int make(const char* path, int force) {
     return rc != 0;
 }
 
-static int check(const char* path, int data) {
+static int check(const char* path, int data, int repair) {
     int fd;
     mf_dev_t dev;
     mf_fs_t* fs;
-    if (open_disk(path, 0, &fd, &dev)) return 8;
+    if (open_disk(path, repair, &fd, &dev)) return 8;
     int rc = mf_mount(&dev, MF_MOUNT_RO, &fs);
     if (rc != 0) return complain(path, rc), 8;
     rc = mf_check(fs, data);
+    if (rc > 0 && repair) {
+        printf("%s: %d problems\n", path, rc);
+        const int fixed = mf_repair(fs);
+        mf_unmount(fs);
+        if (fixed < 0) return complain(path, fixed), 4;
+        rc = mf_mount(&dev, MF_MOUNT_RO, &fs);
+        if (rc != 0) return complain(path, rc), 8;
+        rc = mf_check(fs, data);
+        mf_unmount(fs);
+        if (close(fd) != 0) rc = -EIO;
+        if (rc < 0) return complain(path, rc), 8;
+        if (rc == 0) printf("%s: repaired\n", path);
+        else printf("%s: %d repairs, %d problems are left\n", path, fixed, rc);
+        return rc ? 4 : 1;
+    }
     mf_unmount(fs);
     close(fd);
     if (rc < 0) return complain(path, rc), 8;
@@ -236,7 +251,7 @@ static int subvolume(const char* path, int what, const char* from, const char* n
 
 static int usage(void) {
     fprintf(stderr, "Usage: myfs mkfs [-f] DISK                 make a file system; -f: also if the disk is not empty\n"
-                    "       myfs check [-n] DISK                look for damage; -n: not in the contents of files\n"
+                    "       myfs check [-n|-y] DISK             look for damage; -n: not in the contents of files; -y: repair\n"
                     "       myfs info DISK                      size, free space, subvolumes\n"
                     "       myfs tree DISK [NAME]               all files with their checksums\n"
                     "       myfs snapshot|clone DISK FROM NAME  a copy that cannot, or can, be changed\n"
@@ -255,7 +270,7 @@ int main(int argc, char** argv) {
         if (argc < 3) return usage();
         cmd = argv[at++];
     }
-    if (at < argc && (strcmp(argv[at], "-f") == 0 || strcmp(argv[at], "-n") == 0)) flag = argv[at++][1];
+    if (at < argc && (strcmp(argv[at], "-f") == 0 || strcmp(argv[at], "-n") == 0 || strcmp(argv[at], "-y") == 0)) flag = argv[at++][1];
     const int left = argc - at;
     if (left < 1 || argv[at][0] == '-') return usage();
     const char* disk = argv[at];
@@ -263,8 +278,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "myfs: %s is mounted\n", disk);
         return 1;
     }
-    if (strcmp(cmd, "mkfs") == 0 && left == 1 && flag != 'n') return make(disk, flag == 'f');
-    if (strcmp(cmd, "check") == 0 && left == 1 && flag != 'f') return check(disk, flag != 'n');
+    if (strcmp(cmd, "mkfs") == 0 && left == 1 && (flag == 0 || flag == 'f')) return make(disk, flag == 'f');
+    if (strcmp(cmd, "check") == 0 && left == 1 && flag != 'f') return check(disk, flag != 'n', flag == 'y');
     if (flag) return usage();
     if (strcmp(cmd, "info") == 0 && left == 1) return info(disk);
     if (strcmp(cmd, "tree") == 0 && left <= 2) return tree(disk, left == 2 ? argv[at + 1] : "root");

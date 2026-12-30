@@ -159,6 +159,10 @@ int mf_listxattr(mf_fs_t* fs, mf_sub_t* s, uint64_t ino, uint64_t* pos, char nam
 
 /* Read everything on the disk through a fresh mount, data too if asked. Returns the number of problems, each is logged. */
 int mf_check(mf_fs_t* fs, int with_data);
+/* Compute again what the trees imply: the reference table, numbers of links and blocks, the list of deleted files.
+ * fs must be mounted with MF_MOUNT_RO and is changed. Returns the number of repairs, or -EIO if a part of a tree is
+ * lost; then nothing was written. Unmount it afterwards. */
+int mf_repair(mf_fs_t* fs);
 
 /* ---- between the files ---- */
 

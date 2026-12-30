@@ -12,7 +12,11 @@ typedef struct { uint64_t ino, dir; uint8_t type; } entry_t;
 typedef struct {
     mf_fs_t* fs;
     int data, bad;
+    int table;                  /* problems of the reference table */
+    int lost;                   /* tree nodes that are gone: what was below them is not known */
+    int fix, fixed;
     uint32_t* want;             /* what the count of each block should be */
+    uint64_t *old_table, n_old_table, cap_old_table; /* blocks of the reference table itself */
     /* of the subvolume that is being looked at */
     mf_sub_t* sub;
     uint64_t used, fresh;
@@ -40,6 +44,7 @@ static int grow(void** p, uint64_t n, uint64_t* cap, size_t size) {
 
 static int hold(check_t* c, uint64_t block, const char* what) {
     if (block < MF_FIRST_DATA || block >= c->fs->super.blocks - MF_SLOTS) {
+        c->lost++;
         BAD(c, "%s points to block %llu, which cannot be", what, (ull)block);
         return 0;
     }
@@ -50,9 +55,19 @@ static int hold(check_t* c, uint64_t block, const char* what) {
 static int walk_refs(check_t* c, const mf_ptr_t* p, int level, uint64_t index) {
     mf_buf_t* b;
     if (mf_ptr_block(p) == 0) return 0;
-    if (!hold(c, mf_ptr_block(p), "the reference table")) BAD(c, "a part of the reference table is used twice");
-    int rc = mf_read_refs(c->fs, p, level, index, &b);
+    const int lost = c->lost;
+    if (!hold(c, mf_ptr_block(p), "the reference table")) {
+        BAD(c, "a part of the reference table is used twice");
+        c->table++;
+        c->lost = lost; /* the table can be made again */
+        return 0;
+    }
+    int rc = grow((void**)&c->old_table, c->n_old_table, &c->cap_old_table, sizeof(*c->old_table));
+    if (rc != 0) return rc;
+    c->old_table[c->n_old_table++] = mf_ptr_block(p);
+    rc = mf_read_refs(c->fs, p, level, index, &b);
     if (rc != 0) {
+        c->table++;
         BAD(c, "a part of the reference table cannot be read");
         return rc == -EIO ? 0 : rc;
     }
@@ -148,6 +163,7 @@ static int walk_blocks(check_t* c, const mf_ptr_t* p, int level, int is_root_tre
     int rc = mf_read_node(c->fs, p, level, &b);
     if (rc != 0) {
         BAD(c, "node %llu cannot be read", (ull)mf_ptr_block(p));
+        c->lost++;
         return rc == -EIO ? 0 : rc;
     }
     uint8_t* buf = 0;
@@ -207,6 +223,67 @@ static found_t* find_ino(check_t* c, uint64_t ino) { /* they are sorted */
     return lo < c->n_inos && c->inos[lo].ino == ino ? &c->inos[lo] : 0;
 }
 
+/* Put the numbers into inode k that were counted. Everything else in it stays. */
+static int fix_inode(check_t* c, const found_t* n, uint32_t links) {
+    mf_inode_t i;
+    int rc = mf_getattr(c->fs, c->sub, n->ino, &i);
+    if (rc != 0) return rc;
+    i.links = links;
+    i.blocks = n->seen_blocks;
+    if ((n->mode & 0170000U) == 0040000U) i.size = n->names;
+    rc = mf_begin(c->fs, c->sub, 0, 1);
+    if (rc != 0) return rc;
+    c->fixed++;
+    return mf_end(c->fs, mf_replace(c->fs, mf_sub_tree(c->sub), mf_key(n->ino, MF_T_INODE, 0), &i, sizeof(i)));
+}
+
+static int fix_orphan(check_t* c, uint64_t ino, int add, int cut) {
+    const mf_key_t key = mf_key(MF_OBJ_ORPHANS, MF_T_ORPHAN, ino);
+    const uint8_t what = cut ? 1 : 0;
+    int rc = mf_begin(c->fs, c->sub, 0, 1);
+    if (rc != 0) return rc;
+    c->fixed++;
+    return mf_end(c->fs, add ? mf_replace(c->fs, mf_sub_tree(c->sub), key, &what, 1) : mf_delete(c->fs, mf_sub_tree(c->sub), key));
+}
+
+/* What was counted in this subvolume is right. links: per inode, without what the top folder has of its own */
+static int fix_sub(check_t* c, const uint32_t* links) {
+    mf_subvol_item_t* item = &c->sub->item;
+    const uint32_t flags = item->flags;
+    int rc = 0;
+    if (item->used != c->used || item->fresh != c->fresh || (c->n_inos && item->next_ino <= c->inos[c->n_inos - 1].ino)) {
+        item->used = c->used; /* before the changes below, which count on */
+        item->fresh = c->fresh;
+        if (c->n_inos && item->next_ino <= c->inos[c->n_inos - 1].ino) item->next_ino = c->inos[c->n_inos - 1].ino + 1;
+        c->sub->dirty = 1;
+        c->fixed++;
+    }
+    item->flags &= ~MF_SUB_READONLY; /* snapshots too */
+    for (uint64_t k = 0; k < c->n_inos && rc == 0; k++) {
+        const found_t* n = &c->inos[k];
+        const uint32_t have = links[k] + (n->ino == MF_ROOT_INO ? 2 : 0);
+        const int is_dir = (n->mode & 0170000U) == 0040000U;
+        if (have == 0 && n->links) continue; /* it lost its name: deleting it is not a repair */
+        if (have != n->links || n->seen_blocks != n->blocks || (is_dir && n->names != n->size)) rc = fix_inode(c, n, have);
+    }
+    /* The list of deleted files: missing ones, then those that do not belong there */
+    for (uint64_t k = 0; k < c->n_inos && rc == 0; k++) {
+        const found_t* n = &c->inos[k];
+        const int cut = (n->flags & MF_INO_CUT) != 0;
+        if ((links[k] && !cut) || (n->links && !cut) || n->ino == MF_ROOT_INO) continue;
+        int listed = 0;
+        for (uint64_t o = 0; o < c->n_orphans; o++) listed |= c->orphans[o] == n->ino;
+        if (!listed) rc = fix_orphan(c, n->ino, 1, cut && links[k]);
+    }
+    for (uint64_t o = 0; o < c->n_orphans && rc == 0; o++) {
+        const found_t* n = find_ino(c, c->orphans[o]);
+        if (!n || (links[n - c->inos] && !(n->flags & MF_INO_CUT))) rc = fix_orphan(c, c->orphans[o], 0, 0);
+    }
+    if (item->flags != flags) c->sub->dirty = 1;
+    item->flags = flags;
+    return rc;
+}
+
 static int check_sub(check_t* c, uint64_t id) {
     const int start = c->bad;
     c->used = c->fresh = c->n_inos = c->n_refs = c->n_orphans = 0;
@@ -245,7 +322,6 @@ static int check_sub(check_t* c, uint64_t id) {
         if (n->seen_blocks && !(n->flags & MF_INO_CUT) && n->last_block > (n->size + MF_BLOCK - 1) / MF_BLOCK)
             BAD(c, "inode %llu has blocks behind its end", (ull)n->ino);
     }
-    mf_free(links);
     for (uint64_t k = 0; k < c->n_orphans; k++) {
         const found_t* n = find_ino(c, c->orphans[k]);
         if (!n || (n->links && !(n->flags & MF_INO_CUT))) BAD(c, "inode %llu is on the list of deleted files and is none", (ull)c->orphans[k]);
@@ -255,14 +331,18 @@ static int check_sub(check_t* c, uint64_t id) {
     if (c->used != c->sub->item.used) BAD(c, "%llu blocks in use and not %llu", (ull)c->used, (ull)c->sub->item.used);
     if (c->fresh != c->sub->item.fresh) BAD(c, "%llu new blocks and not %llu", (ull)c->fresh, (ull)c->sub->item.fresh);
     if (c->bad != start) mf_log("fsck: the above is in subvolume %llu\n", (ull)id);
-    return 0;
+    if (c->bad != start && c->fix) rc = fix_sub(c, links);
+    mf_free(links);
+    return rc;
 }
 
-int mf_check(mf_fs_t* fs, int with_data) {
+/* The caller frees what is in *out */
+static int look(mf_fs_t* fs, int with_data, int fix, check_t* out) {
     check_t c;
     memset(&c, 0, sizeof(c));
     c.fs = fs;
     c.data = with_data;
+    c.fix = fix;
     const uint64_t blocks = fs->super.blocks;
     c.want = mf_malloc(blocks * sizeof(*c.want));
     if (!c.want) return -ENOMEM;
@@ -280,7 +360,7 @@ int mf_check(mf_fs_t* fs, int with_data) {
         mf_subvol_item_t item;
         rc = mf_seek(fs, rt, mf_key(id + 1, MF_T_SUBVOL, 0), &p);
         if (rc == 0) break;
-        if (rc < 0) { BAD(&c, "the list of subvolumes cannot be read"); rc = rc == -EIO ? 0 : rc; break; }
+        if (rc < 0) { BAD(&c, "the list of subvolumes cannot be read"); c.lost++; rc = rc == -EIO ? 0 : rc; break; }
         id = mf_item(&p)->key.obj;
         const int ok = mf_item(&p)->len == sizeof(item);
         if (ok) memcpy(&item, mf_item_data(&p), sizeof(item));
@@ -294,14 +374,89 @@ int mf_check(mf_fs_t* fs, int with_data) {
     for (uint64_t b = 0; b < blocks && rc == 0; b++) {
         uint32_t have;
         rc = mf_ref_count(fs, b, &have);
-        if (rc != 0) { BAD(&c, "the count of block %llu cannot be read", (ull)b); rc = 0; b |= 1023; continue; }
-        if (have != c.want[b]) BAD(&c, "block %llu has %u users, the table says %u", (ull)b, c.want[b], have);
+        if (rc != 0) { BAD(&c, "the count of block %llu cannot be read", (ull)b); c.table++; rc = 0; b |= 1023; continue; }
+        if (have != c.want[b]) {
+            c.table++;
+            BAD(&c, "block %llu has %u users, the table says %u", (ull)b, c.want[b], have);
+        }
         free += have == 0;
     }
-    if (rc == 0 && free != fs->old[0].free) BAD(&c, "%llu blocks are free and not %llu", (ull)free, (ull)fs->old[0].free);
-    mf_free(c.want);
+    if (rc == 0 && free != fs->old[0].free) {
+        c.table++;
+        BAD(&c, "%llu blocks are free and not %llu", (ull)free, (ull)fs->old[0].free);
+    }
     mf_free(c.inos);
     mf_free(c.refs);
     mf_free(c.orphans);
+    *out = c;
     return rc != 0 ? rc : c.bad;
+}
+
+static void forget(check_t* c) {
+    mf_free(c->want);
+    mf_free(c->old_table);
+}
+
+int mf_check(mf_fs_t* fs, int with_data) {
+    check_t c;
+    memset(&c, 0, sizeof(c));
+    int rc = look(fs, with_data, 0, &c);
+    forget(&c);
+    return rc;
+}
+
+/*
+ * A whole new reference table from what the trees say. The first commit still counts the blocks of the
+ * old table as used, so a power cut leaves either the old state, untouched, or the new one. The second frees them.
+ */
+static int new_table(mf_fs_t* fs, const check_t* c) {
+    const mf_ptr_t none = { 0, 0, 0 };
+    const uint64_t blocks = fs->super.blocks;
+    fs->old[0].refs = none;
+    fs->old[1].gen = 0;
+    fs->pinned_now = fs->pinned_old = 0;
+    fs->super.free = 0;
+    int rc = 0;
+    for (uint64_t part = 0; part * MF_COUNTS < blocks && rc == 0; part++) {
+        const uint64_t first = part * MF_COUNTS, n = blocks - first < MF_COUNTS ? blocks - first : MF_COUNTS;
+        uint32_t used = 0;
+        for (uint64_t k = 0; k < n; k++) used += c->want[first + k] != 0;
+        fs->super.free += n - used;
+        if (!used) continue;
+        mf_buf_t* b;
+        rc = mf_refs_change(fs, 0, part, &b);
+        if (rc == 0) memcpy(b->data + sizeof(mf_refs_t), c->want + first, n * sizeof(uint32_t));
+    }
+    if (rc == 0) rc = mf_commit(fs);
+    if (rc != 0) return rc;
+    rc = mf_begin(fs, 0, 0, 1);
+    for (uint64_t k = 0; k < c->n_old_table && rc >= 0; k++) rc = mf_ref_drop(fs, c->old_table[k]);
+    rc = mf_end(fs, rc < 0 ? rc : 0);
+    return rc != 0 ? rc : mf_commit(fs);
+}
+
+int mf_repair(mf_fs_t* fs) {
+    check_t c;
+    memset(&c, 0, sizeof(c));
+    int fixed = 0, rc = look(fs, 0, 0, &c);
+    const int bad = rc;
+    if (rc > 0 && c.lost) {
+        mf_log("fsck: a part of a tree is lost, so this cannot be repaired. Copy the files that can still be read\n");
+        rc = -EIO;
+    }
+    if (rc > 0) {
+        /* Mounted for reading, so that a damaged table does not stop the mount */
+        fs->read_only = 0;
+        rc = c.table ? new_table(fs, &c) : mf_count_pinned(fs, &fs->pinned_old);
+        fixed = c.table;
+    }
+    forget(&c);
+    if (rc != 0 || bad == 0) return rc;
+    memset(&c, 0, sizeof(c));
+    rc = look(fs, 0, 1, &c);
+    fixed += c.fixed;
+    forget(&c);
+    if (rc >= 0) rc = mf_commit(fs);
+    if (rc == 0) rc = fs->dev.flush(fs->dev.ctx);
+    return rc != 0 ? rc : fixed;
 }
