@@ -1,5 +1,6 @@
 #include "block.h"
 #include "blkdev.h"
+#include "bcache.h"
 #include "kheap.h"
 #include "paging.h"
 #include "pmm.h"
@@ -462,6 +463,13 @@ static int loop_write(block_device_t* dev, uint64_t lba, uint32_t count, const v
     return loop_io(dev->priv, lba, count, 0, buf);
 }
 
+/* The file is below this device, and its file system has a cache of its own: without this,
+   the order that a file system on the device relies on would be lost. */
+static int loop_flush(block_device_t* dev) {
+    (void)dev;
+    return bcache_sync() == 0 ? 0 : -EIO;
+}
+
 static void loop_release(block_device_t* dev) {
     vnode_unref(dev->priv);
     kfree(dev);
@@ -482,6 +490,7 @@ int loop_attach(vnode_t* file, int read_only, block_device_t** out) {
     d->sectors = file->size / 512;
     d->read = loop_read;
     if (!read_only && file->ops->write) d->write = loop_write;
+    d->flush = loop_flush;
     d->priv = file;
     d->release = loop_release;
     vnode_ref(file);
