@@ -1538,8 +1538,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         }
                         if (other->agent_id > 0) agent_thread_exited(other->agent_id);
                         if (other->kernel_stack_base) {
+                            other->kernel_stack_base = 0; /* first: see kstack_get_hwm */
                             kstack_free(other->kstack_slot);
-                            other->kernel_stack_base = 0;
                         }
                         other->state = PROC_UNUSED;
                     }
@@ -1891,6 +1891,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             uint8_t kbuf[512];
             uint32_t total = 0;
+            int problem = 0; /* reported only if nothing was copied; otherwise the next call meets it again */
             uint64_t saved_off = me->fds[in_fd]->offset;
             if (offset_ptr) {
                 int64_t from = *offset_ptr;
@@ -1900,9 +1901,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             while (total < count) {
                 uint32_t chunk = (count - total > sizeof(kbuf)) ? sizeof(kbuf) : (count - total);
                 int r = vfs_read(me->fds[in_fd], kbuf, chunk);
-                if (r <= 0) break;
+                if (r <= 0) { problem = r; break; }
                 int w = vfs_write(me->fds[out_fd], kbuf, (uint32_t)r);
-                if (w <= 0) break;
+                if (w < r) me->fds[in_fd]->offset -= (uint32_t)(w > 0 ? r - w : r); /* what was not written is not used up */
+                if (w <= 0) { problem = w; break; }
                 total += (uint32_t)w;
                 if (w < r) break;
             }
@@ -1910,7 +1912,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 *offset_ptr = (int64_t)me->fds[in_fd]->offset;
                 me->fds[in_fd]->offset = saved_off;
             }
-            regs->eax = total;
+            regs->eax = total ? total : (uint32_t) problem;
             break;
         }
 
