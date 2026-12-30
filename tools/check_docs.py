@@ -4,10 +4,11 @@ Are the pages in docs/ still true? Each one states near its top what it is:
 
     > **Verified against:** v0.10.0-86-gd11a467 (d11a467)
     > **Historical:** describes v0.7, not kept up to date
+    > **Design:** not built yet
 
 A verified page fails when three or more releases came out after that commit: somebody has to read it
 again, correct it, and run `tools/check_docs.py --verify docs/page.md`. It also fails when it names a
-file or links to a page that does not exist. Historical pages are only checked for their label.
+file or links to a page that does not exist. Historical and design pages are only checked for their label.
 
 Usage: check_docs.py            check all pages (needs the whole history and the tags)
        check_docs.py --verify PAGE...   state that you checked these pages against HEAD
@@ -22,7 +23,7 @@ import sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MAX_RELEASES = 3
 VERIFIED = re.compile(r"^> \*\*Verified against:\*\* \S+ \(([0-9a-f]{7,40})\)$", re.M)
-HISTORICAL = re.compile(r"^> \*\*Historical:\*\* \S.*$", re.M)
+HISTORICAL = re.compile(r"^> \*\*(?:Historical|Design):\*\* \S.*$", re.M)
 FILE = re.compile(r"`((?:src|boot|userland|libmyos|tools|demo|examples|ports)/[\w./-]*\w)(?::\d+)?`")
 LINK = re.compile(r"\]\((?!https?:|mailto:)([^)#\s]*)(#[^)\s]*)?\)")
 
@@ -71,7 +72,7 @@ def check(page):
         return []
     state = VERIFIED.search(head)
     if not state:
-        return ["has no line `> **Verified against:** version (commit)` or `> **Historical:** ...` near its top"]
+        return ["has no line `> **Verified against:** version (commit)`, `> **Historical:** ...` or `> **Design:** ...` near its top"]
     commit = state.group(1)
     if git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
         return [f"was verified against {commit}, which is not in the history of HEAD"]
