@@ -18,7 +18,7 @@ static inline long ask(long nr, long a, long b) {
     return ret;
 }
 
-EXPORT int __vdso_clock_gettime(int clock, struct spec* t) {
+static inline int read_clock(int clock, struct spec* t) {
     uint64_t ns, real;
     /* 0 time of day, 1 monotonic, 4 raw, 5 and 6 coarse, 7 since the start */
     if ((unsigned)clock > 7 || !((1U << clock) & 0xF3) || !clock_page_read(&clock_page, &ns, &real))
@@ -28,26 +28,22 @@ EXPORT int __vdso_clock_gettime(int clock, struct spec* t) {
     return 0;
 }
 
+EXPORT int __vdso_clock_gettime(int clock, struct spec* t) { return read_clock(clock, t); }
+
 EXPORT int __vdso_gettimeofday(struct val* t, struct zone* z) {
-    uint64_t ns, real;
-    if (!clock_page_read(&clock_page, &ns, &real)) return (int)ask(96, (long)t, (long)z);
+    struct spec now;
+    read_clock(0, &now);
     if (t) {
-        t->sec = (int64_t)(ns / 1000000000U + real);
-        t->usec = (int64_t)(ns % 1000000000U / 1000U);
+        t->sec = now.sec;
+        t->usec = now.nsec / 1000;
     }
     if (z) z->minutes_west = z->dst = 0;
     return 0;
 }
 
 EXPORT int64_t __vdso_time(int64_t* t) {
-    uint64_t ns, real;
-    int64_t now;
-    if (clock_page_read(&clock_page, &ns, &real)) now = (int64_t)(ns / 1000000000U + real);
-    else {
-        struct val v;
-        ask(96, (long)&v, 0);
-        now = v.sec;
-    }
-    if (t) *t = now;
-    return now;
+    struct spec now;
+    read_clock(0, &now);
+    if (t) *t = now.sec;
+    return now.sec;
 }

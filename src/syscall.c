@@ -4087,16 +4087,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_GETTIMEOFDAY: {
-            struct timeval* tv = (struct timeval*) regs->ebx;
+            /* Two 32-bit numbers, not as in Linux: programs linked with libmyos so far have room for no more.
+             * C libraries of Linux do not come here, they use clock_gettime or the library of src/vdso. */
+            struct short_timeval { uint32_t tv_sec, tv_usec; };
+            struct short_timeval* tv = (struct short_timeval*) regs->ebx;
             struct timezone* tz = (struct timezone*) regs->ecx;
             if (tv) {
-                int err = validate_user_buffer(tv, sizeof(struct timeval), 1);
+                int err = validate_user_buffer(tv, sizeof(*tv), 1);
                 if (err != 0) { regs->eax = (uint32_t) err; break; }
                 const uint64_t ns = clock_ns();
-                struct timeval ktv;
-                ktv.tv_sec = clock_real_sec() + ns / NS_PER_SEC;
-                ktv.tv_usec = ns % NS_PER_SEC / 1000u;
-                copy_to_user(tv, &ktv, sizeof(struct timeval));
+                struct short_timeval ktv = { (uint32_t)(clock_real_sec() + ns / NS_PER_SEC), (uint32_t)(ns % NS_PER_SEC / 1000u) };
+                copy_to_user(tv, &ktv, sizeof(ktv));
             }
             if (tz) {
                 int err = validate_user_buffer(tz, sizeof(struct timezone), 1);
