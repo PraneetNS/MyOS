@@ -6,6 +6,7 @@
 #include "errno.h"
 #include "console.h"
 #include "serial.h"
+#include "signal.h"
 #include "io.h"
 #include "idt.h"
 #include "agent.h"
@@ -285,6 +286,10 @@ static int tcp_accept(socket_t* sock, struct sockaddr* addr, uint32_t* addrlen, 
             kmutex_unlock(&sock->lock);
             return -EAGAIN;
         }
+        if (signal_has_deliverable(scheduler_current())) {
+            kmutex_unlock(&sock->lock);
+            return -EINTR;
+        }
 
         kmutex_unlock(&sock->lock);
         uint64_t wait_f = irq_save();
@@ -389,6 +394,11 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
             irq_restore(cf);
             kmutex_unlock(&sock->lock);
             return -ETIMEDOUT;
+        }
+
+        if (signal_has_deliverable(scheduler_current())) {
+            kmutex_unlock(&sock->lock);
+            return -EINTR;
         }
 
         /* Retransmit SYN if unacknowledged (every 500ms or immediately if first attempt failed) */
@@ -523,6 +533,11 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
                 send_tick = timer_get_ticks();
             }
 
+            /* Other signals wait: this packet is on its way, and the program could not know whether it arrived */
+            if (scheduler_current() && (scheduler_current()->sig_pending & sigmask(SIGKILL))) {
+                kmutex_unlock(&sock->lock);
+                return SENT_OR(-EINTR);
+            }
             kmutex_unlock(&sock->lock);
             uint64_t wait_f = irq_save();
             if (sock->inet_data == tcb &&
@@ -601,6 +616,11 @@ static int tcp_recv(socket_t* sock, void* buf, uint32_t len, int flags) {
         if (timeout_ticks > 0 && (timer_get_ticks() - start_time >= timeout_ticks)) {
             kmutex_unlock(&sock->lock);
             return -ETIMEDOUT;
+        }
+
+        if (signal_has_deliverable(scheduler_current())) {
+            kmutex_unlock(&sock->lock);
+            return -EINTR;
         }
 
         uint32_t wait_ticks = (timeout_ticks > 0) ? (timeout_ticks - (timer_get_ticks() - start_time)) : 50;

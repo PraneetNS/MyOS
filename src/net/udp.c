@@ -6,6 +6,7 @@
 #include "errno.h"
 #include "console.h"
 #include "serial.h"
+#include "signal.h"
 #include "io.h"
 #include "agent.h"
 #include "flow.h"
@@ -214,6 +215,10 @@ static int udp_recvfrom(socket_t* sock, void* buf, uint32_t len, int flags, stru
         if (timeout_ticks > 0 && (timer_get_ticks() - start_time >= timeout_ticks)) {
             kmutex_unlock(&sock->lock);
             return -ETIMEDOUT;
+        }
+        if (signal_has_deliverable(scheduler_current())) {
+            kmutex_unlock(&sock->lock);
+            return -EINTR;
         }
 
         kmutex_unlock(&sock->lock);

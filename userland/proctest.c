@@ -4,6 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,7 +22,48 @@ static void slurp(const char* path) {
     close(fd);
 }
 
+/* A program that waits for the network must end at once when it is killed. what: 0 accept, 1 TCP data, 2 UDP data */
+static int wait_forever(int what) {
+    struct sockaddr_in a;
+    char c;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(4100 + what);
+    a.sin_addr.s_addr = htonl(0x7F000001);
+    int s = socket(AF_INET, what == 2 ? SOCK_DGRAM : SOCK_STREAM, 0);
+    if (s < 0 || bind(s, (struct sockaddr*)&a, sizeof(a)) != 0) return 4;
+    if (what == 2) return (int)recv(s, &c, 1, 0) + 5;
+    if (listen(s, 1) != 0) return 4;
+    if (what == 1) {
+        int t = socket(AF_INET, SOCK_STREAM, 0);
+        if (t < 0 || connect(t, (struct sockaddr*)&a, sizeof(a)) != 0) return 4;
+        return (int)recv(t, &c, 1, 0) + 5;
+    }
+    return accept(s, NULL, NULL) + 5;
+}
+
+static int kill_waiting(void) {
+    static const char* const name[] = { "accept", "TCP data", "UDP data" };
+    static const int with[] = { SIGKILL, SIGTERM };
+    int bad = 0;
+    for (int k = 0; k < 6; k++) {
+        int st = 0;
+        pid_t p = fork(), got = 0;
+        if (p == 0) _exit(wait_forever(k / 2));
+        usleep(300000);
+        kill(p, with[k % 2]);
+        for (int i = 0; i < 20 && (got = waitpid(p, &st, WNOHANG)) == 0; i++) usleep(100000);
+        if (got != p || !WIFSIGNALED(st) || WTERMSIG(st) != with[k % 2]) {
+            printf("waiting for %s: signal %d did not end it (waitpid %d, status 0x%x)\n", name[k / 2], with[k % 2], (int)got, st);
+            bad++;
+        }
+    }
+    printf(bad ? "KILLTEST FAILED\n" : "KILLTEST PASSED\n");
+    return bad != 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "kill") == 0) return kill_waiting();
     const int seconds = argc > 1 ? atoi(argv[1]) : 5;
     const time_t end = time(NULL) + seconds;
     /* Two of them make processes that live for a moment, the others look */
