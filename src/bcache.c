@@ -291,7 +291,9 @@ uint32_t bcache_reclaim(uint32_t want) {
         const int32_t first = (int32_t)(page * 8U);
         int32_t next = meta(slot)->lru_prev;
         int busy = page < s_base_pages || (s_pin >= 0 && (uint32_t)s_pin >> 3 == page) || (s_free_next < s_free_end && (uint32_t)s_free_next >> 3 == page);
+#ifndef MYOS_MUTATE_CACHE_DIRTY
         for (int32_t k = first; k < first + 8 && !busy; k++) busy = meta(k)->valid && meta(k)->dirty;
+#endif
         if (!busy) {
             while (next >= 0 && (uint32_t)next >> 3 == page) next = meta(next)->lru_prev;
             for (int32_t k = first; k < first + 8; k++) {

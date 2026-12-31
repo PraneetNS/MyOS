@@ -192,6 +192,20 @@ for name in VDSO_WRITE TIMER_LOST; do
 done
 touch src/paging.c src/timer.c
 
+# The block cache gives memory back although its contents are not on the disk yet
+touch src/bcache.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_CACHE_DIRTY" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_cache.py > "$LOG_FILE" 2>&1 || ! grep -q "FAILED: 256 MB" "$LOG_FILE"; then
+    echo "CACHE_DIRTY FAIL: the cache test did not notice it"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "CACHE_DIRTY PASS: lost contents are noticed"
+fi
+rm -f "$LOG_FILE"
+touch src/bcache.c
+
 # The old error with a full receive buffer: the slow reader has to notice it
 touch src/net/tcp.c src/net/ethernet.c
 make EXTRA_CFLAGS="-DMYOS_MUTATE_TCP_OVERLAP" -j"$(nproc)" > /dev/null 2>&1
