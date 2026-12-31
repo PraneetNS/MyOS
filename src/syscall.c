@@ -1472,6 +1472,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
 
 
+            serial_printf("[exec] %s (pid %d)\n", ep->kname, me->pid);
+
             /* Close file descriptors marked with FD_CLOEXEC */
             for (int fd = 0; fd < MAX_FDS; fd++) {
                 if (me->fds[fd] && (me->fd_flags[fd] & FD_CLOEXEC)) {

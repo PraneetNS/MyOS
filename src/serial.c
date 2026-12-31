@@ -283,6 +283,11 @@ int serial_log_drain(void) {
     return some;
 }
 
+/* Before a program writes to the screen: what the kernel said first is to be seen first */
+void serial_log_flush(void) {
+    while (serial_log_drain()) { }
+}
+
 /* If the processor is never idle, a line goes out now and then all the same */
 void serial_log_tick(void) {
     if (s_log_tail != s_log_head && timer_get_ticks() - s_log_drained >= 10) log_out_line();

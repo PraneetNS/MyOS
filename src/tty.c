@@ -330,6 +330,7 @@ int tty_read(tty_t* tty, char* buf, uint32_t count, int nonblock) {
 }
 
 int tty_write(tty_t* tty, const char* buf, uint32_t count) {
+    serial_log_flush();
     if (!buf || count == 0) return 0;
     uint32_t i = 0;
     while (i < count) {
