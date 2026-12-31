@@ -213,13 +213,14 @@ def power_cut(t, seed):
     with KernelVM(files, extra=nvme(image)) as vm:
         vm.check("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e ; mount", "/mnt/e myfs rw")
         vm.vm.send_line(command)
-        wait_until = time.monotonic() + 0.3 + rng.random() * 5 * SLOW
-        while time.monotonic() < wait_until:
-            vm.vm.wait_for("PART-11-", timeout=max(0.05, wait_until - time.monotonic()))
-            if "PART-11-" in vm.console:
-                break
+        # At a random moment of a random part, so that a fast machine is not finished before the cut
+        part = rng.randrange(0, 11)
+        if part and vm.vm.wait_for(f"PART-{part - 1}-", timeout=60 * SLOW) is None:
+            raise AssertionError("the operations take too long:\n" + vm.console[-1500:])
+        time.sleep(rng.random() * (1.0 if part == 0 else 0.25) * SLOW)
         vm.vm.proc.kill()
         vm.vm.proc.wait()
+        vm.vm.drain(0.2)    # what it had already printed
         healthy(vm)
         done = [int(x) for x in re.findall(r"PART-(\d+)-", vm.console)]
     first = max(done) + 1 if done else 0    # these parts were synced
