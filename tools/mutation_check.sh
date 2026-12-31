@@ -176,6 +176,18 @@ for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     fi
     rm -f "$LOG_FILE"
 done
+# The old error with a full receive buffer: the slow reader has to notice it
+touch src/net/tcp.c src/net/ethernet.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_TCP_OVERLAP" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_net.py loopback > "$LOG_FILE" 2>&1 || ! grep -q "slow reader hangs" "$LOG_FILE"; then
+    echo "TCP_OVERLAP FAIL: a transfer that stops for ever was not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "TCP_OVERLAP PASS: a transfer that stops for ever is noticed"
+fi
+rm -f "$LOG_FILE"
 touch src/net/tcp.c src/net/ethernet.c
 make -j"$(nproc)" > /dev/null 2>&1
 

@@ -272,6 +272,13 @@ def test_no_card(tmp):
         vm.poweroff()
 
 
+def test_loopback(tmp):
+    with KernelVM() as vm:
+        vm.check("nettest loopback; echo rc=$?", "every byte right", "rc=0", timeout=40)
+        healthy(vm)
+        vm.poweroff()
+
+
 def test_uploads(port):
     """For a kernel built with MYOS_NET_FAULTS, where every 40th packet cannot be sent: no byte may change"""
     with KernelVM(extra=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]) as vm:
@@ -299,7 +306,7 @@ def main():
     with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp, ThreadPoolExecutor(2) as pool:
         jobs = {c: pool.submit(test_card, c, port, tmp) for c in CARDS if not only or c in only}
         for name, test in (("two cards", test_two_cards), ("other network", test_other_network), ("wire", test_wire),
-                           ("no card", test_no_card)):
+                           ("no card", test_no_card), ("loopback", test_loopback)):
             if not only or name in only:
                 jobs[name] = pool.submit(test, tmp)
         failed = 0
