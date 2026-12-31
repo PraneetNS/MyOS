@@ -143,6 +143,21 @@ rm -f "$LOG_FILE"
 touch src/kstack.c
 make -j"$(nproc)" > /dev/null 2>&1
 
+# Agents must not read the trace of the kernel
+touch src/trace.c
+make MYOS_MUTATE=TRACE_AGENT -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_trace.py --agents > "$LOG_FILE" 2>&1 || ! grep -q "FAILED: test_agents.*unexpected 'khz='" "$LOG_FILE"; then
+    echo "TRACE_AGENT FAIL: an agent could read the trace and nobody noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "TRACE_AGENT PASS: an agent that reads the trace is noticed"
+fi
+rm -f "$LOG_FILE"
+touch src/trace.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 # Packets that cannot be sent for a moment: uploads stay intact, and without the check they do not
 for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     IFS=: read -r name flag <<< "$entry"

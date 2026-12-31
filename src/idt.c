@@ -6,6 +6,7 @@
 #include "signal.h"
 #include "kstack.h"
 #include "kmutex.h"
+#include "trace.h"
 
 /* Deliver pending signals on return to user mode with IF restored: default
    actions (exit/core) take sleeping kmutexes (vfs/fat close, process_destroy),
@@ -172,6 +173,12 @@ static const char* exception_messages[32] = {
 };
 
 void isr_handler(struct registers* regs) {
+#if CONFIG_TRACE
+    if (regs->int_no == 2) { /* can come at any moment: nothing else may run here, signals neither */
+        trace_nmi(regs);
+        return;
+    }
+#endif
     if (regs->int_no == 1) {
         process_t* cur_p = scheduler_current();
         serial_printf("\n*** HARDWARE WATCHPOINT HIT at rip=%016lx rsp=%016lx rbp=%016lx rax=%016lx rbx=%016lx rdx=%016lx rsi=%016lx rdi=%016lx (pid=%d %s) ***\n",
@@ -280,12 +287,14 @@ void irq_handler(struct registers* regs) {
         outb(0xA0, 0x20);
     outb(0x20, 0x20);
 
+    TRACE(TR_IRQ, EV_IRQ, regs->int_no - 32, 0);
     int hcnt = interrupt_handler_counts[regs->int_no];
     for (int i = 0; i < hcnt; i++) {
         if (interrupt_handlers[regs->int_no][i] != 0)
             interrupt_handlers[regs->int_no][i](regs);
     }
 
+    TRACE(TR_IRQ, EV_IRQ_END, regs->int_no - 32, 0);
     if (g_irq_nesting > 0) g_irq_nesting--;
 
     if ((regs->cs & 0x3) == 3) {

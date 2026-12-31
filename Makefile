@@ -20,6 +20,10 @@ CFLAGS  = -m64 -fno-tree-loop-distribute-patterns -std=gnu11 -ffreestanding -mcm
 ifneq ($(MYOS_MUTATE),)
     CFLAGS += -DMYOS_MUTATE_$(MYOS_MUTATE)=1
 endif
+# Whole kernel stacks for the profiler. Costs up to a quarter in some system calls, so it is not the default.
+ifeq ($(PROFILE),1)
+    CFLAGS += -fno-omit-frame-pointer
+endif
 ifeq ($(MYOS_STRESS),1)
     CFLAGS += -DMYOS_STRESS=1
 endif
@@ -38,7 +42,7 @@ OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.
        src/process.o src/scheduler.o src/kmutex.o src/stress.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
        src/kstring.o src/block.o src/filesystem.o src/driver.o \
        src/tty.o src/devfs.o src/signal.o src/rtc.o src/procfs.o src/fpu.o \
-       src/syscall_table.o \
+       src/syscall_table.o src/trace.o \
        src/ioremap.o src/fb.o src/mouse.o src/input.o src/tmpfs.o src/socket.o src/epoll.o src/pty.o \
        src/sha256.o src/flow.o src/agent.o src/pci.o src/random.o \
        src/net/pbuf.o src/net/netdev.o src/net/virtio_net.o src/net/ethernet.o \

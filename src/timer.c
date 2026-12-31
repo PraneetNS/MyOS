@@ -7,6 +7,7 @@
 #include "agent.h"
 #include "epoll.h"
 #include "console.h"
+#include "trace.h"
 
 static volatile uint32_t tick_count = 0;
 static volatile uint32_t idle_tick_count = 0;
@@ -75,8 +76,33 @@ int timer_sleep_queue_count(void) {
     return count;
 }
 
+/* The profiler can make the timer faster; everything else still sees 100 ticks a second */
+static uint32_t s_speed = 1, s_part;
+
+static void set_rate(uint32_t hz) {
+    uint32_t divisor = 1193182 / hz;
+    outb(0x43, 0x36);
+    outb(0x40, (uint8_t)(divisor & 0xFF));
+    outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
+}
+
+void timer_set_speed(uint32_t factor) {
+    uint64_t f = irq_save();
+    if (factor != s_speed) {
+        s_speed = factor;
+        s_part = 0;
+        set_rate(100 * factor);
+    }
+    irq_restore(f);
+}
+
 static void timer_callback(struct registers* regs) {
+#if CONFIG_TRACE
+    trace_timer(regs);
+#endif
     (void) regs;
+    if (++s_part < s_speed) return;
+    s_part = 0;
     tick_count++;
 
     process_t* cur = scheduler_current();
@@ -104,6 +130,7 @@ static void timer_callback(struct registers* regs) {
             p->wait_channel = 0;
             p->num_poll_channels = 0;
             woke_any = 1;
+            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
         }
     }
 
@@ -138,8 +165,5 @@ uint32_t timer_get_idle_ticks(void) {
 void timer_install(uint32_t frequency) {
     register_interrupt_handler(32, &timer_callback);
 
-    uint32_t divisor = 1193182 / frequency;
-    outb(0x43, 0x36);
-    outb(0x40, (uint8_t)(divisor & 0xFF));
-    outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
+    set_rate(frequency);
 }

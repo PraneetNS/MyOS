@@ -11,6 +11,7 @@
 #include "serial.h"
 #include "scheduler.h"
 #include "timer.h"
+#include "trace.h"
 #include <string.h>
 
 #define VIRTIO_VENDOR_ID 0x1AF4
@@ -141,6 +142,7 @@ static int virtio_net_send(netdev_t* dev, pbuf_t* pbuf) {
             uint32_t done = s_tx_used->ring[s_tx_last_used % s_tx_qsize].id;
             if (done < TX_BUFFER_COUNT) s_tx_busy &= ~(1U << done);
             s_tx_last_used++;
+            TRACE(TR_NET, EV_NET_TX_DONE, done, 0);
         }
         int id = 0;
         while (id < s_tx_count && (s_tx_busy & (1U << id))) id++;

@@ -17,6 +17,7 @@
 #include "uaccess.h"
 #include "vma.h"
 #include "io.h"
+#include "trace.h"
 
 #define SWITCH_EVERY_N_TICKS 30 /* at 100Hz, ~0.3s per process's time slice */
 
@@ -35,6 +36,13 @@ void scheduler_request_preempt(void) {
 
 process_t* scheduler_current(void) { return current; }
 int scheduler_is_started(void) { return started; }
+
+/* Called and returns with interrupts off */
+static void cpu_idle(void) {
+    TRACE(TR_SCHED, EV_IDLE, 1, 0);
+    asm volatile ("sti; hlt; cli");
+    TRACE(TR_SCHED, EV_IDLE, 0, 0);
+}
 
 static int process_index(process_t* p) {
     for (int i = 0; i < MAX_PROCESSES; i++)
@@ -63,6 +71,7 @@ static process_t* pick_next_from(int idx) {
 }
 
 static void enter_process(process_t* next) {
+    TRACE_SWITCH(next);
     tss_set_kernel_stack(next->kernel_stack_top);
     vmm_switch(&next->as);
     if (!next->is_kernel_task) {
@@ -88,6 +97,7 @@ void wake_waiters_for(int pid) {
             wake = 1;
         }
         if (wake) {
+            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
             p->state = PROC_READY;
             p->waiting_for_pid = -999;
         }
@@ -401,7 +411,7 @@ void scheduler_exit_current(int exit_status) {
         serial_drain_to_tty();
         next = pick_next_from(idx);
         if (next) break;
-        asm volatile ("sti; hlt; cli");
+        cpu_idle();
         next = pick_next_from(idx);
     }
 
@@ -447,7 +457,7 @@ void scheduler_wait_or_idle_for_owner(process_t* me, int owner_id) {
         while (me->state == PROC_WAITING) {
             serial_drain_to_tty();
             if (me->state != PROC_WAITING) break;
-            asm volatile ("sti; hlt; cli");
+            cpu_idle();
         }
         irq_restore(f);
     }
@@ -565,7 +575,7 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
             me->uninterruptible_wait = 0;
             asm volatile ("sti");
         } else {
-            asm volatile ("sti; hlt; cli");
+            cpu_idle();
             me->state = PROC_READY;
             me->wait_channel = 0;
             me->num_poll_channels = 0;
@@ -583,6 +593,7 @@ void scheduler_wake_channel(void* channel) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING) continue;
         if (p->wait_channel == channel) {
+            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
             p->state = PROC_READY;
             p->wait_channel = 0;
             p->num_poll_channels = 0;
@@ -591,6 +602,7 @@ void scheduler_wake_channel(void* channel) {
         if (!p->uninterruptible_wait && p->wait_channel == 0) {
             for (int c = 0; c < p->num_poll_channels; c++) {
                 if (p->poll_channels[c] == channel) {
+                    TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
                     p->state = PROC_READY;
                     p->wait_channel = 0;
                     p->num_poll_channels = 0;

@@ -7,6 +7,7 @@
 #include "vfs.h"
 #include "serial.h"
 #include "errno.h"
+#include "trace.h"
 #include <string.h>
 
 #ifndef BLOCK_CACHE_PAGES
@@ -105,6 +106,15 @@ void block_release(block_device_t* dev) {
     kmutex_unlock(&s_list_lock);
 }
 
+/* One request to a driver, with its trace points. The boot disk has its own in blkdev.c. */
+static int request(block_device_t* d, uint64_t lba, uint32_t count, void* rbuf, const void* wbuf) {
+    if (d == &s_boot) return d->read(d, lba, count, rbuf);
+    TRACE(TR_BLOCK, EV_BLOCK, lba, count | (uint64_t)(wbuf != 0) << 32);
+    int rc = wbuf ? d->write(d, lba, count, wbuf) : d->read(d, lba, count, rbuf);
+    TRACE(TR_BLOCK, EV_BLOCK_END, lba, rc);
+    return rc;
+}
+
 /* ---- cache --------------------------------------------------------------- */
 
 /* Sectors in this page; the last page of a device can be short */
@@ -140,7 +150,7 @@ static int get_page(block_device_t* d, uint64_t page, int load, uint8_t** out) {
     if (load) {
         uint32_t n = page_sectors(d, page);
         if (n < 8) memset(c->slot[pick].data, 0, BLOCK_PAGE);
-        int rc = d->read(d, page * 8, n, c->slot[pick].data);
+        int rc = request(d, page * 8, n, c->slot[pick].data, 0);
         if (rc != 0) return rc;
     }
     c->slot[pick].page = page;
@@ -190,10 +200,10 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
             memcpy(data + at, wbuf, n);
             uint32_t first = at / BLOCK_SECTOR, last = (at + n - 1) / BLOCK_SECTOR;
             if (first == 0 && last == 7) {
-                rc = dev->write(dev, page * 8, 8, data);
+                rc = request(dev, page * 8, 8, 0, data);
             } else {
                 /* Drivers take whole pages only, so write the page's real sectors */
-                rc = dev->write(dev, page * 8, page_sectors(dev, page), data);
+                rc = request(dev, page * 8, page_sectors(dev, page), 0, data);
             }
             if (rc != 0) drop_page(dev, page); /* the disk may differ from the cache now */
             wbuf += n;
@@ -282,11 +292,11 @@ int block_root_io(uint64_t lba, uint32_t count, void* rbuf, const void* wbuf) {
         uint32_t n = count < s_root_buf_sectors ? count : s_root_buf_sectors;
         if (wbuf) {
             memcpy(s_root_buf, wbuf, n * BLOCK_SECTOR);
-            rc = dev->write(dev, lba, n, s_root_buf);
+            rc = request(dev, lba, n, 0, s_root_buf);
             for (uint64_t page = lba / 8; page <= (lba + n - 1) / 8; page++) drop_page(dev, page);
             wbuf = (const uint8_t*)wbuf + n * BLOCK_SECTOR;
         } else {
-            rc = dev->read(dev, lba, n, s_root_buf);
+            rc = request(dev, lba, n, s_root_buf, 0);
             if (rc == 0) memcpy(rbuf, s_root_buf, n * BLOCK_SECTOR);
             rbuf = (uint8_t*)rbuf + n * BLOCK_SECTOR;
         }

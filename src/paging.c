@@ -1,4 +1,5 @@
 #include "paging.h"
+#include "trace.h"
 #include "idt.h"
 #include "vga.h"
 #include "scheduler.h"
@@ -108,7 +109,7 @@ static void page_fault_out_of_memory(struct registers* regs, int in_uaccess, uin
     scheduler_exit_current(139);
 }
 
-static void page_fault_handler(struct registers* regs) {
+static void handle_page_fault(struct registers* regs) {
     uint64_t faulting_addr;
     asm volatile ("mov %%cr2, %0" : "=r"(faulting_addr));
 
@@ -515,6 +516,20 @@ static void cpu_enable_smep_smap(void) {
     }
 
     asm volatile ("mov %0, %%cr4" : : "r"(cr4));
+}
+
+static void page_fault_handler(struct registers* regs) {
+#if CONFIG_TRACE
+    if (static_key(KEY_TRACE)) {
+        uint64_t address;
+        asm volatile ("mov %%cr2, %0" : "=r"(address));
+        TRACE(TR_FAULT, EV_FAULT, address, regs->err_code);
+        handle_page_fault(regs);
+        TRACE(TR_FAULT, EV_FAULT_END, address, 0);
+        return;
+    }
+#endif
+    handle_page_fault(regs);
 }
 
 void paging_init(void) {

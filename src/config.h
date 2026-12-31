@@ -14,6 +14,7 @@
 #ifdef MYOS_TINY
 
 /* Parts that are left out. src/tiny.c has the few functions that others still call. */
+#define CONFIG_TRACE             0          /* trace points, profiler, system call statistics */
 #define CONFIG_NET               0          /* TCP/IP, UDP, virtio-net */
 #define CONFIG_DISPLAY           0          /* framebuffer console, fonts, keyboard, mouse */
 #ifndef CONFIG_VERBOSE
@@ -75,6 +76,7 @@
 
 #else /* normal build */
 
+#define CONFIG_TRACE             1
 #define CONFIG_NET               1
 #define CONFIG_DISPLAY           1
 #define CONFIG_VERBOSE           1

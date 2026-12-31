@@ -1,6 +1,7 @@
 #include "filesystem.h"
 #include "uaccess.h"
 #include "syscall.h"
+#include "trace.h"
 #include "syscall_table.h"
 #include "idt.h"
 #include "vga.h"
@@ -5999,7 +6000,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
     }
 }
 
-void syscall_dispatch(struct registers* raw_regs) {
+static __attribute__((noinline)) void dispatch(struct registers* raw_regs) {
     if (raw_regs->rflags & 0x200) {
         asm volatile ("sti");
     }
@@ -6194,4 +6195,25 @@ void syscall_install(void) {
 
     /* FMASK MSR: RFLAGS mask to clear on syscall entry (clear IF, TF, DF) */
     wrmsr(MSR_FMASK, 0x3F7FD5ULL);
+}
+
+#if CONFIG_TRACE
+static __attribute__((noinline, cold)) void dispatch_traced(struct registers* regs) {
+    const uint32_t nr = (uint32_t)regs->rax;
+    TRACE(TR_SYSCALL, EV_SYSCALL, nr, regs->int_no == 128 ? regs->rbx : regs->rdi);
+    const uint64_t t = rdtsc_cycles();
+    dispatch(regs);
+    if (static_key(KEY_STATS)) trace_syscall_done(nr, rdtsc_cycles() - t);
+    TRACE(TR_SYSCALL, EV_SYSRET, nr, regs->rax);
+}
+#endif
+
+void syscall_dispatch(struct registers* regs) {
+#if CONFIG_TRACE
+    if (static_key(KEY_SYSCALL)) {
+        dispatch_traced(regs);
+        return;
+    }
+#endif
+    dispatch(regs);
 }

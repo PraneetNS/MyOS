@@ -1,4 +1,5 @@
 #include "netdev.h"
+#include "trace.h"
 #include "arp.h"
 #include "errno.h"
 #include "io.h"
@@ -136,6 +137,7 @@ void netdev_set_link(netdev_t* dev, int up) {
 }
 
 void netdev_rx(netdev_t* dev, const void* frame, uint32_t len) {
+    TRACE(TR_NET, EV_NET_RX, len, 0);
     if (net_killswitch_active()) {
         dev->rx_dropped++;
         return;

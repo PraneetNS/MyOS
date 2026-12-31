@@ -36,6 +36,10 @@ SECTIONS
         __filesystems_start = .;
         KEEP(*(.filesystems))
         __filesystems_end = .;
+        . = ALIGN(8);
+        __trace_sites_start = .;
+        KEEP(*(.trace_sites))
+        __trace_sites_end = .;
     }
 
     .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) {

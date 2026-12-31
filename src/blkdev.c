@@ -10,6 +10,7 @@
 #include "timer.h"
 #include "serial.h"
 #include "errno.h"
+#include "trace.h"
 #include <string.h>
 
 /* Default ATA PIO fallback capacity (28-bit LBA max or 512MB = 1,048,576 sectors) */
@@ -194,7 +195,10 @@ int blkdev_read(uint64_t lba, uint32_t count, void* buf) {
     if (!buf || count == 0 || count > s_active_ops.max_sectors) return -EINVAL;
     if (lba >= s_active_ops.capacity_sectors) return -EINVAL;
     if ((uint64_t)count > s_active_ops.capacity_sectors - lba) return -EINVAL;
-    return s_active_ops.read(lba, count, buf);
+    TRACE(TR_BLOCK, EV_BLOCK, lba, count);
+    int rc = s_active_ops.read(lba, count, buf);
+    TRACE(TR_BLOCK, EV_BLOCK_END, lba, rc);
+    return rc;
 }
 
 int blkdev_write(uint64_t lba, uint32_t count, const void* buf) {
@@ -203,12 +207,18 @@ int blkdev_write(uint64_t lba, uint32_t count, const void* buf) {
     if (s_active_ops.read_only) return -EROFS;
     if (lba >= s_active_ops.capacity_sectors) return -EINVAL;
     if ((uint64_t)count > s_active_ops.capacity_sectors - lba) return -EINVAL;
-    return s_active_ops.write(lba, count, buf);
+    TRACE(TR_BLOCK, EV_BLOCK, lba, count | 1ULL << 32);
+    int rc = s_active_ops.write(lba, count, buf);
+    TRACE(TR_BLOCK, EV_BLOCK_END, lba, rc);
+    return rc;
 }
 
 int blkdev_flush(void) {
     if (!s_active_ops.flush) return 0;
-    return s_active_ops.flush();
+    TRACE(TR_BLOCK, EV_BLOCK, 0, 1ULL << 33);
+    int rc = s_active_ops.flush();
+    TRACE(TR_BLOCK, EV_BLOCK_END, 0, rc);
+    return rc;
 }
 
 const char* blkdev_name(void) { return s_active_ops.name ? s_active_ops.name : "none"; }

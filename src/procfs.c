@@ -28,6 +28,7 @@
 #include "kmutex.h"
 #include "stress.h"
 #include "bcache.h"
+#include "trace.h"
 
 static vnode_t proc_root_vnode;
 static vnode_t proc_meminfo_vnode;
@@ -1806,6 +1807,9 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_pci_vnode);
         return 0;
     }
+#if CONFIG_TRACE
+    if (trace_proc_lookup(name, out) == 0) return 0;
+#endif
     if (streq(name, "kmutex")) {
         *out = &proc_kmutex_vnode;
         vnode_ref(&proc_kmutex_vnode);
