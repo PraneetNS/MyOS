@@ -186,3 +186,9 @@ demo-codeint: all disk.img
 	./tools/record_demo.sh code-interpreter
 
 .PHONY: demo demo-organizer demo-researcher demo-redteam demo-codeint
+
+# Benchmarks against Alpine Linux on the same virtual machine, see docs/performance.md
+bench: $(ISO) disk.img
+	python3 tools/bench/run.py $(BENCH_ARGS)
+
+.PHONY: bench
