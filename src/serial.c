@@ -9,6 +9,7 @@
 #include "scheduler.h"
 #include "signal.h"
 #include "vfs.h"
+#include "timer.h"
 
 #define COM1 COM1_PORT
 
@@ -235,12 +236,86 @@ static void kvprintf(void (*out)(char), const char* fmt, va_list args) {
     }
 }
 
+/*
+ * The log of the kernel. Each character on the serial port costs several exits from a virtual machine, some
+ * 20 us in all, so nobody waits for them: messages go into a ring and out while the processor is idle. When
+ * the kernel stops for good, or its own memory is not to be trusted, everything goes out at once.
+ */
+#if CONFIG_VERBOSE
+#define LOG_SIZE 262144U
+static char s_log[LOG_SIZE];
+static uint32_t s_log_head, s_log_tail;    /* count up for ever */
+static uint32_t s_log_lost;
+static uint32_t s_log_drained;             /* tick of the last line that went out */
+static int s_log_now;                      /* no more waiting: see above */
+
+static void log_putc(char c) {
+    if (s_log_head - s_log_tail == LOG_SIZE) {
+        s_log_tail++;
+        s_log_lost++;
+    }
+    s_log[s_log_head++ % LOG_SIZE] = c;
+}
+
+/* One line, so that the output of programs does not land inside it. Interrupts are off. */
+static void log_out_line(void) {
+    char c = 0;
+    if (s_log_lost) {
+        const uint32_t lost = s_log_lost;
+        s_log_lost = 0;
+        while (s_log_tail != s_log_head && s_log[s_log_tail++ % LOG_SIZE] != '\n') { } /* the rest of a line without its start */
+        for (const char* t = "[log] too much at once, characters lost: "; *t; t++) serial_putc(*t);
+        print_number(serial_putc, lost, 10, 0, 0, ' ');
+        serial_putc('\n');
+    }
+    while (s_log_tail != s_log_head && c != '\n') {
+        c = s_log[s_log_tail++ % LOG_SIZE];
+        serial_putc(c);
+    }
+    s_log_drained = timer_get_ticks();
+}
+
+int serial_log_drain(void) {
+    const uint64_t f = irq_save();
+    const int some = s_log_tail != s_log_head;
+    if (some) log_out_line();
+    irq_restore(f);
+    return some;
+}
+
+/* If the processor is never idle, a line goes out now and then all the same */
+void serial_log_tick(void) {
+    if (s_log_tail != s_log_head && timer_get_ticks() - s_log_drained >= 10) log_out_line();
+}
+
+static int is_last_word(const char* fmt) {
+    static const char* const words[] = { "PANIC", "KERNEL PAGE FAULT", "ASSERTION", "System halted" };
+    for (unsigned w = 0; w < sizeof(words) / sizeof(words[0]); w++)
+        for (const char* p = fmt; *p; p++) {
+            int i = 0;
+            while (words[w][i] && p[i] == words[w][i]) i++;
+            if (!words[w][i]) return 1;
+        }
+    return 0;
+}
+
+/* Where a message goes. What was waiting goes first. */
+static void (*log_way(const char* fmt, int direct))(char) {
+    if (is_last_word(fmt)) s_log_now = 1;
+    if (!s_log_now && !direct && scheduler_is_started()) return log_putc;
+    while (s_log_tail != s_log_head) log_out_line();
+    return serial_putc;
+}
+#else
+#define log_way(fmt, direct) serial_putc
+#endif
+
 void (serial_printf)(const char* fmt, ...) {
     uint64_t saved_eflags = irq_save();
 
     va_list args;
     va_start(args, fmt);
-    kvprintf(serial_putc, fmt, args);
+    kvprintf(log_way(fmt, 0), fmt, args);
     va_end(args);
 
     irq_restore(saved_eflags);
@@ -256,6 +331,7 @@ void kprintf(const char* fmt, ...) {
 
     va_list args;
     va_start(args, fmt);
+    (void)log_way(fmt, 1);
     kvprintf(kprint_char, fmt, args);
     va_end(args);
 
@@ -264,6 +340,7 @@ void kprintf(const char* fmt, ...) {
 
 void kvprintf_all(const char* fmt, va_list args) {
     uint64_t flags = irq_save();
+    (void)log_way(fmt, 1);
     kvprintf(kprint_char, fmt, args);
     irq_restore(flags);
 }

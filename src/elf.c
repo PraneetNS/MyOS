@@ -317,7 +317,6 @@ int elf_load_into_ex(const uint8_t* image, uint64_t image_size, uint64_t file_si
                   interp_eh ? ", interp=" : "",
                   interp_eh ? (interp_path ? interp_path : "<interp>") : "");
 
-    uint64_t t_vma_start = rdtsc_cycles();
     uint64_t phdr_va = 0;
     if (map_elf_segments(eh, image, load_base, vn, main_path, &vmas, &phdr_va) != 0) {
         vma_free_list(vmas);
@@ -355,17 +354,13 @@ int elf_load_into_ex(const uint8_t* image, uint64_t image_size, uint64_t file_si
     }
 
     /* Map initial top stack page (and one page below if args+env need >2KB) */
-    uint64_t t_vma = rdtsc_cycles() - t_vma_start;
-    uint64_t t_stack_start = rdtsc_cycles();
     uint64_t top_frame_phys = vmm_map_user_page(as, top_page_vaddr);
     if (!top_frame_phys) {
         serial_printf("[elf] failed to map user stack\n");
         vma_free_list(vmas);
         return -1;
     }
-    uint64_t t_stack_map = rdtsc_cycles() - t_stack_start;
 
-    uint64_t t_auxv_start = rdtsc_cycles();
 
     if (argc < 0 || !argv) argc = 0;
     if (argc > 1024) argc = 1024;
@@ -538,10 +533,6 @@ int elf_load_into_ex(const uint8_t* image, uint64_t image_size, uint64_t file_si
 
     kfree(str_vaddrs);
     kfree(env_vaddrs);
-
-    uint64_t t_auxv = rdtsc_cycles() - t_auxv_start;
-    serial_printf("[ELF_LOAD_PROFILE] vma=%lu, stack_map=%lu, auxv=%lu\n",
-                  (unsigned long)t_vma, (unsigned long)t_stack_map, (unsigned long)t_auxv);
 
     *out_entry = interp_eh ? (interp_base + interp_eh->e_entry) : (load_base + eh->e_entry);
     *out_stack_top = cur_sp;

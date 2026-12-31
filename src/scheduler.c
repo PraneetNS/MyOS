@@ -39,6 +39,10 @@ int scheduler_is_started(void) { return started; }
 
 /* Called and returns with interrupts off */
 static void cpu_idle(void) {
+    if (serial_log_drain()) { /* one line, then let interrupts in and look again whether there is something to do */
+        asm volatile ("sti; nop; cli");
+        return;
+    }
     TRACE(TR_SCHED, EV_IDLE, 1, 0);
     asm volatile ("sti; hlt; cli");
     TRACE(TR_SCHED, EV_IDLE, 0, 0);
@@ -251,30 +255,6 @@ void scheduler_exit_current(int exit_status) {
         }
 
         console_on_process_exit(exiting_pid);
-
-        if (p->exec_read_bytes > 0) {
-            serial_printf("\n============================================================\n"
-                          "[EXEC_BREAKDOWN] Process: %s (PID %d)\n"
-                          "  Binary size       : %lu bytes\n"
-                          "  1. Path lookup    : %lu cycles\n"
-                          "  2. File read      : %lu cycles (%s / bcache: %lu hits, %lu misses)\n"
-                          "  3. ELF mapping    : %lu cycles\n"
-                          "  4. Page faults    : %lu faults, %lu cycles (bcache: %lu hits, %lu misses)\n"
-                          "  Total Execve Cost : %lu cycles\n"
-                          "============================================================\n\n",
-                          p->name, p->pid, (unsigned long)p->exec_read_bytes,
-                          (unsigned long)p->exec_lookup_cycles,
-                          (unsigned long)p->exec_read_cycles,
-                          blkdev_name(),
-                          (unsigned long)p->exec_bcache_hits,
-                          (unsigned long)p->exec_bcache_misses,
-                          (unsigned long)p->exec_map_cycles,
-                          (unsigned long)p->page_fault_count,
-                          (unsigned long)p->page_fault_cycles,
-                          (unsigned long)p->page_fault_bcache_hits,
-                          (unsigned long)p->page_fault_bcache_misses,
-                          (unsigned long)(p->exec_lookup_cycles + p->exec_read_cycles + p->exec_map_cycles));
-        }
 
         /* Reparent children to PID 1 (init / shell) */
         for (int i = 0; i < MAX_PROCESSES; i++) {

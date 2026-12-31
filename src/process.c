@@ -45,7 +45,7 @@ void kernel_idle_task(void) {
             }
         }
         scheduler_yield();
-        asm volatile ("sti; hlt");
+        if (!serial_log_drain()) asm volatile ("sti; hlt");
     }
 }
 

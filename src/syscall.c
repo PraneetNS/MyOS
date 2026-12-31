@@ -1088,7 +1088,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             ep->kname[ki] = '\0';
             ep->resolved_canon[0] = '\0';
 
-            uint64_t t_lookup_start = rdtsc_cycles();
             vnode_t* vn = 0;
             int has_slash = 0;
             for (int k = 0; ep->kname[k]; k++) {
@@ -1116,7 +1115,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
-            uint64_t t_lookup_cycles = rdtsc_cycles() - t_lookup_start;
 
             if (me->agent_id > 0 && ep->resolved_canon[0]) {
                 int aerr = agent_check_access(me, CAP_EXEC, ep->resolved_canon, "exec");
@@ -1252,17 +1250,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
-            uint64_t bc_hits_before = 0, bc_miss_before = 0;
-            bcache_get_stats(&bc_hits_before, &bc_miss_before);
-            uint64_t t_read_start = rdtsc_cycles();
 
             int n = vn->ops->read(vn, 0, buf, hdr_read_sz);
 
-            uint64_t t_read_cycles = rdtsc_cycles() - t_read_start;
-            uint64_t bc_hits_after = 0, bc_miss_after = 0;
-            bcache_get_stats(&bc_hits_after, &bc_miss_after);
-            uint64_t bc_hits = bc_hits_after - bc_hits_before;
-            uint64_t bc_misses = bc_miss_after - bc_miss_before;
 
             if (n <= 0) {
                 vnode_unref(vn);
@@ -1414,14 +1404,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOMEM;
                     break;
                 }
-                uint64_t ibh0 = 0, ibm0 = 0, ibh1 = 0, ibm1 = 0;
-                bcache_get_stats(&ibh0, &ibm0);
-                uint64_t tir0 = rdtsc_cycles();
                 int in_n = interp_vn->ops->read(interp_vn, 0, interp_buf, ihdr_sz);
-                t_read_cycles += (rdtsc_cycles() - tir0);
-                bcache_get_stats(&ibh1, &ibm1);
-                bc_hits += (ibh1 - ibh0);
-                bc_misses += (ibm1 - ibm0);
                 if (in_n <= 0) {
                     kfree(interp_buf);
                     vnode_unref(interp_vn);
@@ -1444,10 +1427,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            uint64_t t_map_start = rdtsc_cycles();
-            uint64_t t0 = t_map_start;
             address_space_t new_as = vmm_create_address_space(me->agent_id);
-            uint64_t t_pml4 = rdtsc_cycles() - t0;
             if (!new_as.pml4) {
                 if (interp_buf) kfree(interp_buf);
                 if (interp_vn) vnode_unref(interp_vn);
@@ -1459,18 +1439,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             me = scheduler_current();
-            uint64_t t1 = rdtsc_cycles();
             me->aslr_mmap_offset  = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_stack_offset = (((uint64_t)(random_u32() & 0x7FFULL)) << 12) | (((uint64_t)(random_u32() & 0x1FULL)) << 4);
             me->aslr_brk_offset   = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_pie_offset   = ((uint64_t)(random_u32() & 0x3FFFFULL)) << 12;
-            uint64_t t_aslr = rdtsc_cycles() - t1;
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
-            uint64_t t2 = rdtsc_cycles();
             const char* main_canon_path = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
             const char* ip_final = interp_canon[0] ? interp_canon : interp_path;
-            uint64_t main_full_size = vn->size;
             if (elf_load_into_ex(buf, (uint32_t) n, (uint64_t)vn->size, vn, main_canon_path,
                                  interp_buf, interp_size, interp_vn ? (uint64_t)interp_vn->size : 0,
                                  interp_vn, interp_vn ? ip_final : NULL,
@@ -1484,10 +1460,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) (pmm_can_allocate(4) ? -ENOEXEC : -ENOMEM);
                 break;
             }
-            uint64_t t_elf = rdtsc_cycles() - t2;
-            uint64_t t_map_cycles = rdtsc_cycles() - t_map_start;
-            serial_printf("[ELF_PROFILE] %s: pml4=%lu, aslr=%lu, elf_load=%lu (total=%lu)\n",
-                          ep->kname, (unsigned long)t_pml4, (unsigned long)t_aslr, (unsigned long)t_elf, (unsigned long)t_map_cycles);
             if (interp_buf) kfree(interp_buf);
             if (interp_vn) vnode_unref(interp_vn);
             vnode_unref(vn);
@@ -1498,22 +1470,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             me->gs_base = 0;
             me->clear_child_tid = 0;
 
-            me->exec_lookup_cycles = t_lookup_cycles;
-            me->exec_read_cycles   = t_read_cycles;
-            me->exec_read_bytes    = main_full_size;
-            me->exec_bcache_hits   = bc_hits;
-            me->exec_bcache_misses = bc_misses;
-            me->exec_map_cycles    = t_map_cycles;
-            me->page_fault_count   = 0;
-            me->page_fault_cycles  = 0;
-            me->page_fault_bcache_hits   = 0;
-            me->page_fault_bcache_misses = 0;
 
-            serial_printf("[EXEC_METRICS] %s (size: %lu bytes): lookup=%lu cycles, read=%lu cycles (bcache: %lu hits, %lu misses), map=%lu cycles\n",
-                          ep->kname, (unsigned long)n,
-                          (unsigned long)t_lookup_cycles, (unsigned long)t_read_cycles,
-                          (unsigned long)bc_hits, (unsigned long)bc_misses,
-                          (unsigned long)t_map_cycles);
 
             /* Close file descriptors marked with FD_CLOEXEC */
             for (int fd = 0; fd < MAX_FDS; fd++) {

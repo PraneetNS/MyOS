@@ -12,7 +12,12 @@ void serial_init(void);
 void serial_putc(char c);
 void serial_puts(const char* s);
 void serial_printf(const char* fmt, ...);
-#if !CONFIG_VERBOSE
+#if CONFIG_VERBOSE
+int serial_log_drain(void);     /* send one line of what is waiting; 0: nothing was */
+void serial_log_tick(void);     /* from the timer */
+#else
+static inline int serial_log_drain(void) { return 0; }
+static inline void serial_log_tick(void) { }
 /* Diagnostics are left out together with their texts, but still compiled */
 #define serial_printf(...) do { if (0) (serial_printf)(__VA_ARGS__); } while (0)
 #endif

@@ -7,6 +7,7 @@
 #include "agent.h"
 #include "epoll.h"
 #include "console.h"
+#include "serial.h"
 #include "trace.h"
 
 static volatile uint32_t tick_count = 0;
@@ -104,6 +105,7 @@ static void timer_callback(struct registers* regs) {
     if (++s_part < s_speed) return;
     s_part = 0;
     tick_count++;
+    serial_log_tick();
 
     process_t* cur = scheduler_current();
     if (cur && !cur->is_kernel_task) {

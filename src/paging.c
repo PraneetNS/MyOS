@@ -267,10 +267,6 @@ static void handle_page_fault(struct registers* regs) {
                     }
                 }
 
-                uint64_t pf_start = rdtsc_cycles();
-                uint64_t pf_bh_before = 0, pf_bm_before = 0;
-                bcache_get_stats(&pf_bh_before, &pf_bm_before);
-
 #if CONFIG_SHARE_FILE_PAGES
                 if (vma_share_file_page(proc, vma, page_va) == 0) {
                     invlpg_page(page_va);
@@ -330,15 +326,6 @@ static void handle_page_fault(struct registers* regs) {
 
                 invlpg_page(page_va);
                 irq_restore(mf);
-
-                uint64_t pf_bh_after = 0, pf_bm_after = 0;
-                bcache_get_stats(&pf_bh_after, &pf_bm_after);
-                if (proc) {
-                    proc->page_fault_count++;
-                    proc->page_fault_cycles += (rdtsc_cycles() - pf_start);
-                    proc->page_fault_bcache_hits += (pf_bh_after - pf_bh_before);
-                    proc->page_fault_bcache_misses += (pf_bm_after - pf_bm_before);
-                }
                 return;
             }
         }
