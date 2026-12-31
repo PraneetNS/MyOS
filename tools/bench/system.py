@@ -72,11 +72,46 @@ def frames_free(vm):
     return int(re.search(r"FramesFree:\s*(\d+)", ask(vm, "cat /proc/meminfo"))[1])
 
 
+def write(page, path):
+    with open(path) as f:
+        d = json.load(f)
+    g = d["guests"]
+    names = list(g)
+
+    def row(title, value):
+        return f"| {title} | " + " | ".join(value(n) for n in names) + " |\n"
+
+    def seconds(n, key):
+        v = g[n].get(key)
+        return f"{statistics.median(v):.2f} s ({min(v):.2f} to {max(v):.2f})" if v else ""
+
+    def kb(n, key):
+        v = g[n].get(key)
+        return "not measured" if v is None else f"{v / 1024:.1f} MB" if v > 4096 else f"{v:.0f} KB"
+    text = "| | " + " | ".join(names) + " |\n|:---|" + "---:|" * len(names) + "\n"
+    text += row("Start of QEMU to the prompt", lambda n: seconds(n, "boot_s"))
+    text += row("First line of the kernel to the prompt", lambda n: seconds(n, "boot_kernel_s"))
+    size = {k.split()[0]: v for k, v in d["image_bytes"].items()}
+    text += row("Kernel file", lambda n: f"{size[n] / 1024:.0f} KB" + (" (compressed)" if n == "linux" else ""))
+    text += row("RAM in use at the prompt", lambda n: kb(n, "ram_used_at_prompt_kb"))
+    text += row("RAM for each sleeping process", lambda n: kb(n, "ram_per_sleeping_process_kb"))
+    text += row("Host processor use while idle", lambda n: f"{g[n]['idle_host_cpu']:.1%}")
+    with open(page, encoding="utf-8") as f:
+        old = f.read()
+    new, n = re.subn(r"(<!-- system -->\n).*?(<!-- /system -->)", lambda m: m[1] + text + m[2], old, flags=re.S)
+    assert n == 1, "no place in the page"
+    with open(page, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=os.path.join(ROOT, "bench_results", datetime.date.today().isoformat()))
     ap.add_argument("--runs", type=int, default=10)
+    ap.add_argument("--write", nargs=2, metavar=("PAGE.md", "SYSTEM.json"), help="only put the table of a result into a page")
     args = ap.parse_args()
+    if args.write:
+        return write(*args.write)
     os.makedirs(args.out, exist_ok=True)
     result = {"host": bench.host(), "date": datetime.datetime.now().isoformat(timespec="seconds"), "system": bench.myos_version(), "guests": {}}
     with tempfile.TemporaryDirectory(dir="/var/tmp") as work:

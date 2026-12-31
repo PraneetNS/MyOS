@@ -3,14 +3,18 @@
 Compare two or more results of run.py.
 
     compare.py BASE.json OTHER.json [MORE.json...]    the first is what is judged, the others what it is held against
+    compare.py --write PAGE.md NAME BASE.json OTHER.json...    put the table between <!-- NAME --> and <!-- /NAME -->
     compare.py --gate TOLERANCES.json OLD.json NEW.json    exit status 1 if a key number got worse
 
 The number of a benchmark is the median of its samples. The verdict comes from the interval in which the ratio
 of the medians lies with 95 % (bootstrap): "faster" or "slower" only if all of it is more than 5 % away from 1.
 """
 
+import contextlib
+import io
 import json
 import random
+import re
 import statistics
 import sys
 
@@ -122,7 +126,23 @@ def gate(tolerances, old, new):
     return bad
 
 
+def write(page, name, files):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        table(files)
+    with open(page, encoding="utf-8") as f:
+        text = f.read()
+    new, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- /{name} -->)", lambda m: m[1] + out.getvalue() + m[2], text, flags=re.S)
+    if n != 1:
+        sys.exit(f"{page}: no place for {name}")
+    with open(page, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 5 and sys.argv[1] == "--write":
+        write(sys.argv[2], sys.argv[3], sys.argv[4:])
+        sys.exit(0)
     if len(sys.argv) == 5 and sys.argv[1] == "--gate":
         sys.exit(1 if gate(*sys.argv[2:]) else 0)
     if len(sys.argv) < 3:

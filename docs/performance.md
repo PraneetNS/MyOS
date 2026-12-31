@@ -1,94 +1,192 @@
-# MyOS Performance & Execve Cost Analysis
+# Performance
 
-> **Historical:** measurements from before v0.9.0, not repeated since.
+> **Verified against:** v0.11.0-26-gda3d555 (da3d555)
 
-## 1. Executive Summary & Overview
-This document details the micro-architectural execution cost breakdown of the `execve` system call and subsequent demand-paging runtime in MyOS. The measurements compare a lightweight utility binary (`hello.elf`, 85.6 KB) against a large multi-call binary (`busybox.elf`, 1.22 MB) on the x86-64 higher-half architecture across both QEMU TCG (emulation) and Linux KVM (`-enable-kvm`, hardware virtualization).
+How fast MyOS is, measured against Linux on the same virtual machine. **MyOS is slower in most rows, in some by a
+factor of hundreds.** Nothing has been optimized for these numbers yet: this is the starting point.
 
-> [!NOTE] Measurement Methodology: TCG vs KVM
-> `rdtsc` readings under **QEMU TCG** (Tiny Code Generator) do not measure real physical CPU cycles; rather, they reflect virtual cycles emulated by TCG translation blocks. In contrast, under **KVM** (`-enable-kvm`), `rdtsc` directly measures host hardware CPU clock cycles via hardware virtualization extensions (VT-x/SVM). Hardware I/O operations (such as ATA PIO `inw`/`outw`) under KVM cause VM-exits back to userspace QEMU, incurring real hypervisor intercept overhead.
+## Results
 
-All metrics are captured directly via hardware cycle counting (`rdtsc`) in the kernel across four distinct phases:
-1. **Path Lookup**: Resolution of the executable path via `vfs_resolve_path_ex()` and canonical path normalization.
-2. **File Read**: Reading the ELF binary image into memory through the VFS and FAT16 buffer cache (`bcache`), including ATA PIO sector transfer latency on cache misses.
-3. **ELF Mapping**: Allocation of a new PML4 address space (`vmm_create_address_space()`), parsing of ELF64 program headers (`PT_LOAD`), creation of file-backed VMAs, initial user stack frame mapping, and ASLR randomization.
-4. **Demand Page Faults**: Servicing `#PF` exceptions when the running binary touches mapped text, data, bss, and stack pages during execution until exit.
+AMD Ryzen 7 6800HS, QEMU 10.2.1, KVM inside WSL 2, one virtual processor, 1 GB, measured on 2026-12-31. Raw samples: [bench_results/2026-12-31](../bench_results/2026-12-31). *worst* is the slowest of 31 samples, *spread* the standard
+deviation. The first Linux column runs with `mitigations=off`, because MyOS has no protection against processor bugs such as
+Meltdown and Spectre either. The last one is Linux as Alpine starts it. Where MyOS wins only against that one, it wins by
+leaving out a protection, not by being faster.
 
----
+<!-- kvm -->
+| Benchmark | myos | worst | spread | linux | ratio | verdict | linux-default | ratio | verdict |
+|:---|---:|---:|---:|---:|---:|:---|---:|---:|:---|
+| syscall_null | 397 ns | 439 ns | 4% | 49 ns | 8.03 | slower | 175 ns | 2.27 | slower |
+| clock_gettime | 483 ns | 610 ns | 7% | 24 ns | 20 | slower | 27 ns | 18 | slower |
+| clock_gettime_syscall | 468 ns | 574 ns | 6% | 95 ns | 4.95 | slower | 279 ns | 1.68 | slower |
+| sleep_1ms | 9995.7 µs | 10.2 ms | 1% | 1114.9 µs | 8.97 | slower | 1129.4 µs | 8.85 | slower |
+| switch_process | 1808 ns | 2202 ns | 5% | 1007 ns | 1.79 | slower | 3121 ns | 0.58 | faster |
+| switch_thread | 1767 ns | 1975 ns | 3% | 859 ns | 2.06 | slower | 3370 ns | 0.52 | faster |
+| switch_futex | 1742 ns | 1913 ns | 3% | 782 ns | 2.23 | slower | 2701 ns | 0.64 | faster |
+| pipe_1B | 0.86 MB/s | 0.70 MB/s | 7% | 3.90 MB/s | 4.52 | slower | 1.34 MB/s | 1.56 | slower |
+| pipe_4KB | 349 MB/s | 302 MB/s | 3% | 5,889 MB/s | 17 | slower | 2,512 MB/s | 7.20 | slower |
+| pipe_1MB | 367 MB/s | 268 MB/s | 5% | 8,872 MB/s | 24 | slower | 5,174 MB/s | 14 | slower |
+| unix_rtt | 3663 ns | 4082 ns | 3% | 2886 ns | 1.27 | slower | 8168 ns | 0.45 | faster |
+| unix_64KB | 414 MB/s | 311 MB/s | 6% | 10,125 MB/s | 24 | slower | 6,524 MB/s | 16 | slower |
+| tcp_rtt | 5041 ns | 5454 ns | 2% | 5431 ns | 0.93 | faster | 13.5 µs | 0.37 | faster |
+| tcp_64KB | failed: not finished in 40 s |  |  | 7,831 MB/s |  | not comparable | 4,417 MB/s |  | not comparable |
+| fork_wait | 2293.9 µs | 2691.5 µs | 5% | 34.6 µs | 66 | slower | 62.4 µs | 37 | slower |
+| fork_exec_wait | 21.1 ms | 22.2 ms | 3% | 73.1 µs | 289 | slower | 133.0 µs | 159 | slower |
+| vfork_exec_wait | 21.0 ms | 25.3 ms | 6% | 48.7 µs | 431 | slower | 89.8 µs | 234 | slower |
+| posix_spawn_wait | 20.6 ms | 22.9 ms | 3% | 56.0 µs | 368 | slower | 100.4 µs | 205 | slower |
+| thread_create_join | 55.7 µs | 63.6 µs | 4% | 12.1 µs | 4.60 | slower | 28.0 µs | 1.99 | slower |
+| mmap_munmap | 1589 ns | 2250 ns | 9% | 1028 ns | 1.55 | slower | 2756 ns | 0.58 | faster |
+| fault_anon | 2676 ns | 4635 ns | 13% | 696 ns | 3.85 | slower | 1459 ns | 1.83 | slower |
+| fault_file | 25.6 µs | 65.2 µs | 38% | 86 ns | 297 | slower | 188 ns | 137 | slower |
+| fault_cow | 3850 ns | 3992 ns | 2% | 1148 ns | 3.36 | slower | 2199 ns | 1.75 | slower |
+| malloc_free | 124 ns | 138 ns | 3% | 107 ns | 1.16 | slower | 168 ns | 0.74 | faster |
+| memcpy_4KB | 103,859 MB/s | 92,060 MB/s | 2% | 102,217 MB/s | 0.98 | equal within noise | 103,244 MB/s | 0.99 | equal within noise |
+| memcpy_4MB | 44,441 MB/s | 29,861 MB/s | 8% | 51,879 MB/s | 1.17 | slower | 42,259 MB/s | 0.95 | equal within noise |
+| memset_4MB | 89,181 MB/s | 79,714 MB/s | 2% | 90,537 MB/s | 1.02 | equal within noise | 86,511 MB/s | 0.97 | equal within noise |
+| create_disk | 15.4 µs | 17.1 µs | 4% | 9789 ns | 1.57 | slower | 28.9 µs | 0.53 | faster |
+| unlink_disk | 4156 ns | 4738 ns | 3% | 2501 ns | 1.66 | slower | 9802 ns | 0.42 | faster |
+| create_tmpfs | 3643 ns | 5487 ns | 12% | 1337 ns | 2.72 | slower | 5859 ns | 0.62 | faster |
+| unlink_tmpfs | 918 ns | 968 ns | 2% | 1072 ns | 0.86 | faster | 6243 ns | 0.15 | faster |
+| create_unlink_10k_disk | 836.2 µs | 972.3 µs | 16% | 733.3 µs | 1.14 | too few samples | 2030.3 µs | 0.41 | too few samples |
+| create_unlink_10k_tmpfs | 263.2 µs | 277.4 µs | 3% | 3580 ns | 74 | slower | 8430 ns | 31 | slower |
+| stat_disk | 3318 ns | 3811 ns | 3% | 385 ns | 8.61 | slower | 1289 ns | 2.57 | slower |
+| stat_tmpfs | 692 ns | 722 ns | 2% | 310 ns | 2.23 | slower | 987 ns | 0.70 | faster |
+| readdir_disk | 1262 ns | 1314 ns | 2% | 76 ns | 17 | slower | 187 ns | 6.75 | slower |
+| readdir_tmpfs | 858 ns | 950 ns | 3% | 45 ns | 19 | slower | 101 ns | 8.46 | slower |
+| read_seq_disk | 613 MB/s | 540 MB/s | 5% | 23,947 MB/s | 39 | slower | 17,301 MB/s | 28 | slower |
+| write_seq_disk | 425 MB/s | 402 MB/s | 4% | 5,946 MB/s | 14 | slower | 4,839 MB/s | 11 | slower |
+| write_seq_fsync_disk | 261 MB/s | 180 MB/s | 11% | 508 MB/s | 1.95 | slower | 495 MB/s | 1.90 | slower |
+| read_rand4k_disk | 27 MB/s | 18 MB/s | 13% | 11,211 MB/s | 423 | slower | 5,843 MB/s | 220 | slower |
+| write_rand4k_disk | 34 MB/s | 29 MB/s | 42% | 4,115 MB/s | 122 | slower | 2,398 MB/s | 71 | slower |
+| read_seq_tmpfs | 26,298 MB/s | 16,009 MB/s | 21% | 20,697 MB/s | 0.79 | faster | 15,591 MB/s | 0.59 | faster |
+| write_seq_tmpfs | 24,983 MB/s | 15,584 MB/s | 14% | 14,806 MB/s | 0.59 | faster | 11,428 MB/s | 0.46 | faster |
+| read_rand4k_tmpfs | 7,132 MB/s | 5,301 MB/s | 10% | 13,501 MB/s | 1.89 | slower | 7,202 MB/s | 1.01 | equal within noise |
+| epoll_1 | 2136 ns | 2380 ns | 3% | 304 ns | 7.04 | slower | 1015 ns | 2.11 | slower |
+| epoll_100 | 2457 ns | 2828 ns | 5% | 313 ns | 7.85 | slower | 1093 ns | 2.25 | slower |
+| epoll_10k | failed: only 123 of 10000 descriptors: No file descriptors available |  |  | 469 ns |  | not comparable | 1386 ns |  | not comparable |
 
-## 2. Exec Cost Breakdown Measurements
+ratio: time of the first divided by time of the other, so 2.00 means twice as slow.
+myos against linux: 2 equal within noise, 4 faster, 2 not comparable, 39 slower, 1 too few samples
+myos against linux-default: 4 equal within noise, 14 faster, 2 not comparable, 27 slower, 1 too few samples
+<!-- /kvm -->
 
-### 2.1 Comparative Measurement Data (TCG vs KVM)
+Against Linux without mitigations, MyOS is faster in four rows: reading and writing large files in memory, deleting files there, and
+small TCP messages inside the machine.
 
-| Metric / Phase | `hello.elf` (TCG) | `hello.elf` (KVM) | `busybox.elf` (TCG) | `busybox.elf` (KVM) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Binary Size** | 85,592 bytes (~84 KB) | 85,592 bytes (~84 KB) | 1,218,368 bytes (~1.2 MB) | 1,218,368 bytes (~1.2 MB) |
-| **1. Path Lookup** | 7,515,040 cycles | 55,578,784 cycles | 3,558,111 cycles | 19,744,448 cycles |
-| **2. File Read** | 109,490,976 cycles | 1,117,545,024 cycles | 1,457,977,280 cycles | 15,875,118,080 cycles |
-| ↳ *bcache hits* | 40 hits | 40 hits | 590 hits | 590 hits |
-| ↳ *bcache misses (ATA PIO reads)* | 169 misses (84.5 KB) | 169 misses (84.5 KB) | 2,384 misses (1.19 MB) | 2,384 misses (1.19 MB) |
-| **3. ELF Mapping (Optimized)** | **1,087,584 cycles** | **8,590,048 cycles** | **1,112,448 cycles** | **8,697,537 cycles** |
-| ↳ *ELF Mapping (Prior to Fix)* | *192,983,072 cycles* | *—* | *194,214,240 cycles* | *—* |
-| **Total `execve` System Call Cost** | **118,093,600 cycles** | **1,181,713,856 cycles** | **1,462,647,839 cycles** | **15,903,560,065 cycles** |
-| **4. Demand Page Faults** | 6 faults, 21,973,952 cycles | 6 faults, 302,330,084 cycles | 22 faults, 141,540,320 cycles | 22 faults, 1,097,229,269 cycles |
-| ↳ *Mean cycles per page fault* | ~3,662,325 cycles | ~50,388,347 cycles | ~6,433,650 cycles | ~49,874,057 cycles |
-| ↳ *bcache hits during page faults* | 110 hits | 93 hits | 4,694 hits | 4,688 hits |
-| ↳ *bcache misses during page faults*| 24 misses | 41 misses | 154 misses | 160 misses |
+### Where MyOS is slower, and why
 
----
+The first row is proven by an experiment. The others are read from the source; the profiler that would prove their shares does not exist yet.
 
-## 3. Profiling & Optimization of ELF Mapping in `execve`
+| What | Against Linux | Reason |
+|:---|---:|:---|
+| Starting a program | 290 to 430 times | The kernel writes about 1 KB of statistics to the serial port for each program. With that log left out, `fork_exec_wait` takes 0.18 ms and not 21 ms, 2.5 times the time of Linux ([samples](../bench_results/2026-12-31/experiments/myos-without-kernel-log.json)) |
+| Random reads of a file | about 420 times | The disk cache has 2 MB. The file has 8 MB, so most reads go to the disk. Linux keeps the whole file in memory |
+| Page faults in a file | about 300 times | No page cache: each process reads the page again, through the 512-byte disk cache |
+| Folder with 10,000 files in tmpfs | about 70 times | Names are searched one after the other |
+| A TCP stream inside the machine | does not finish | The sender ignores how much room the receiver has. Lost packets are sent again only after up to 3 seconds |
+| Pipes and Unix sockets with large pieces | 17 to 24 times | They copy one byte at a time through a buffer of 4 KB |
+| `clock_gettime` | about 20 times | A system call; Linux answers it without one. The result also has steps of 10 ms |
+| A system call that does nothing | about 8 times | The return uses `iretq`, all registers are saved, and signals and the emergency stop are checked each time |
+| Sleeping 1 ms | takes 10 ms | The timer ticks 100 times a second |
+| 10,000 descriptors in `epoll` | not possible | A process can have 128 |
 
-### 3.1 Identification of the ~193M Cycle Bottleneck
-Profiling of the unoptimized `execve` revealed that ELF mapping consumed ~193M cycles even for an 85KB binary. Fine-grained instrumentation of `vmm_create_address_space()`, ASLR CSPRNG generation, `elf_load_into()`, and VMA setup isolated the sub-components:
+### The whole system
 
-| Sub-component | Cycles (TCG) | Cycles (KVM) | % of Mapping Cost |
-| :--- | :---: | :---: | :---: |
-| PML4 Allocation & Zeroing (`vmm_create_address_space`) | 73,952 cycles | 7,616 cycles | ~0.04% |
-| ASLR CSPRNG Entropy Generation (`random_u32` x4) | 33,312 cycles | 3,264 cycles | ~0.02% |
-| VMA Setup (`vma_create` / `vma_insert`) | 83,392 cycles | 8,064 cycles | ~0.04% |
-| Stack Page Allocation & Zeroing (`vmm_map_user_page`) | 228,000 cycles | 16,992 cycles | ~0.12% |
-| AUXV, argv, envp Array Construction | 24,768 cycles | 3,680 cycles | ~0.01% |
-| **Graphical Framebuffer VRAM Scroll (`fb_backend_scroll`)** | **~192,500,000 cycles** | **—** | **~99.77%** |
+<!-- system -->
+| | myos | myos-tiny | linux |
+|:---|---:|---:|---:|
+| Start of QEMU to the prompt | 0.85 s (0.81 to 0.92) | 0.23 s (0.20 to 0.28) | 0.69 s (0.62 to 0.94) |
+| First line of the kernel to the prompt | 0.34 s (0.34 to 0.36) | 0.11 s (0.09 to 0.14) |  |
+| Kernel file | 746 KB | 315 KB | 13204 KB (compressed) |
+| RAM in use at the prompt | 15.9 MB | 696 KB | 129.0 MB |
+| RAM for each sleeping process | 124 KB | not measured | not measured |
+| Host processor use while idle | 1.3% | 1.2% | 4.2% |
+<!-- /system -->
 
-**Root Cause**: In `src/elf.c`, binary validation diagnostics were emitted via `terminal_writestring()` (`[elf] valid ELF64/x86-64 binary, type=... \n`) to the active graphical framebuffer text console. Every newline character triggered `fb_backend_scroll()`, which performed a 3.1 MB shadow buffer shift (`memmove` of 1024x768x32bpp) followed by a synchronous 3.1 MB MMIO write over the PCI bus to VESA video RAM (`0xffffffffa0000000`).
+## With emulation (TCG)
 
-### 3.2 Resolution & Verified Speedup
-- **Fix**: Replaced graphical framebuffer writes in Ring 0 binary loading hot paths with `serial_printf()`.
-- **Outcome**: ELF mapping overhead dropped from **192,983,072 cycles to 1,087,584 cycles** under TCG (a **177x speedup**) and **8,590,048 cycles** under KVM.
+**These are numbers of the emulator, not of a processor.** They show what somebody without KVM sees.
 
----
+<!-- tcg -->
+| Benchmark | myos | worst | spread | linux | ratio | verdict |
+|:---|---:|---:|---:|---:|---:|:---|
+| syscall_null | 8281 ns | 12.4 µs | 11% | 521 ns | 16 | slower |
+| clock_gettime | 8420 ns | 9952 ns | 12% | 77 ns | 109 | slower |
+| clock_gettime_syscall | 8225 ns | 9119 ns | 4% | 738 ns | 11 | slower |
+| sleep_1ms | 9998.7 µs | 10.3 ms | 1% | 1193.1 µs | 8.38 | slower |
+| switch_process | 58.8 µs | 65.9 µs | 5% | 51.2 µs | 1.15 | equal within noise |
+| switch_thread | 59.9 µs | 69.5 µs | 6% | 13.7 µs | 4.36 | slower |
+| switch_futex | 51.2 µs | 57.8 µs | 4% | 10.7 µs | 4.79 | slower |
+| pipe_1B | 0.10 MB/s | 0.03 MB/s | 17% | 0.22 MB/s | 2.33 | slower |
+| pipe_4KB | 25 MB/s | 22 MB/s | 4% | 75 MB/s | 3.03 | slower |
+| pipe_1MB | 27 MB/s | 25 MB/s | 3% | 92 MB/s | 3.37 | slower |
+| unix_rtt | 123.8 µs | 152.1 µs | 6% | 162.4 µs | 0.76 | faster |
+| unix_64KB | 51 MB/s | 41 MB/s | 7% | 101 MB/s | 1.97 | slower |
+| tcp_rtt | 144.7 µs | 235.7 µs | 16% | 259.8 µs | 0.56 | faster |
+| tcp_64KB | failed: not finished in 40 s |  |  | 94 MB/s |  | not comparable |
+| fork_wait | 1726.0 µs | 2253.5 µs | 10% | 1436.2 µs | 1.20 | slower |
+| fork_exec_wait | 7137.4 µs | 9524.8 µs | 8% | 3149.2 µs | 2.27 | slower |
+| vfork_exec_wait | 7103.8 µs | 10.2 ms | 13% | 2093.7 µs | 3.39 | slower |
+| posix_spawn_wait | 6997.2 µs | 8185.0 µs | 6% | 2411.1 µs | 2.90 | slower |
+| thread_create_join | 894.3 µs | 1271.7 µs | 10% | 465.2 µs | 1.92 | slower |
+| mmap_munmap | 26.6 µs | 42.0 µs | 20% | 21.1 µs | 1.26 | slower |
+| fault_anon | 33.3 µs | 39.6 µs | 6% | 16.5 µs | 2.02 | slower |
+| fault_file | 101.4 µs | 226.9 µs | 38% | 1501 ns | 68 | slower |
+| fault_cow | 44.1 µs | 47.6 µs | 4% | 32.9 µs | 1.34 | slower |
+| malloc_free | 1165 ns | 1377 ns | 8% | 1785 ns | 0.65 | faster |
+| memcpy_4KB | 3,825 MB/s | 3,405 MB/s | 5% | 3,823 MB/s | 1.00 | equal within noise |
+| memcpy_4MB | 3,882 MB/s | 3,197 MB/s | 5% | 2,740 MB/s | 0.71 | faster |
+| memset_4MB | 4,286 MB/s | 3,803 MB/s | 4% | 3,543 MB/s | 0.83 | faster |
+| create_disk | 239.9 µs | 263.4 µs | 3% | 246.3 µs | 0.97 | equal within noise |
+| unlink_disk | 62.5 µs | 81.6 µs | 9% | 75.4 µs | 0.83 | faster |
+| create_tmpfs | 46.1 µs | 60.7 µs | 10% | 32.9 µs | 1.40 | slower |
+| unlink_tmpfs | 15.2 µs | 16.7 µs | 6% | 28.5 µs | 0.53 | faster |
+| create_unlink_10k_disk | failed: not finished in 40 s |  |  | failed |  | not comparable |
+| create_unlink_10k_tmpfs | 1543.6 µs | 1543.6 µs | 0% | 69.5 µs | 22 | too few samples |
+| stat_disk | 46.6 µs | 64.0 µs | 13% | 6603 ns | 7.05 | slower |
+| stat_tmpfs | 14.0 µs | 17.0 µs | 15% | 4992 ns | 2.81 | slower |
+| readdir_disk | 22.8 µs | 25.9 µs | 7% | 1324 ns | 17 | slower |
+| readdir_tmpfs | 12.5 µs | 21.9 µs | 17% | 636 ns | 20 | slower |
+| read_seq_disk | 264 MB/s | 192 MB/s | 7% | 340 MB/s | 1.29 | slower |
+| write_seq_disk | 206 MB/s | 150 MB/s | 11% | 345 MB/s | 1.67 | slower |
+| write_seq_fsync_disk | 172 MB/s | 125 MB/s | 10% | 172 MB/s | 1.00 | equal within noise |
+| read_rand4k_disk | 6.23 MB/s | 5.37 MB/s | 7% | 338 MB/s | 54 | slower |
+| write_rand4k_disk | 6.52 MB/s | 5.05 MB/s | 13% | 303 MB/s | 47 | slower |
+| read_seq_tmpfs | 2,285 MB/s | 1,894 MB/s | 9% | 414 MB/s | 0.18 | faster |
+| write_seq_tmpfs | 2,605 MB/s | 1,986 MB/s | 8% | 386 MB/s | 0.15 | faster |
+| read_rand4k_tmpfs | 512 MB/s | 407 MB/s | 6% | 356 MB/s | 0.70 | faster |
+| epoll_1 | 34.8 µs | 43.8 µs | 10% | 3690 ns | 9.44 | slower |
+| epoll_100 | 45.7 µs | 51.1 µs | 9% | 4076 ns | 11 | slower |
+| epoll_10k | failed: only 123 of 10000 descriptors: No file descriptors available |  |  | 5216 ns |  | not comparable |
 
-## 4. Stage A.2 & A.3 Implemented Optimizations (Deferred FB Flush + VirtIO-Blk DMA + 2MB Bcache)
+ratio: time of the first divided by time of the other, so 2.00 means twice as slow.
+myos against linux: 4 equal within noise, 10 faster, 3 not comparable, 30 slower, 1 too few samples
+<!-- /tcg -->
 
-The optimizations projected above have now been implemented and measured on both QEMU TCG and KVM:
+## Method
 
-### 4.1 Console Hot-Path & Deferred Framebuffer Flush (A.2)
-- Routine kernel diagnostics (`execve`, `fork`, `scheduler`, syscalls, drivers, daemons) were moved to serial/ring-buffer only, leaving the framebuffer exclusively for boot/panic/userland TTY output.
-- The graphical framebuffer console (`src/console.c`) now scrolls in a RAM shadow buffer using 64-bit `rep movsq`/`rep stosq` and marks dirty text rows, flushing dirty rows to VRAM at most once per timer tick (100 Hz) or idle.
-- **10,000-line print flood vs concurrent 50ms sleeper (`conbench.elf`, KVM)**:
-  - **Before**: `total_ms=52000`, `max_sched_overshoot_ms=80`, `mean_sched_overshoot_ms=80` (88.79s wall)
-  - **After**: `total_ms=12600`, `max_sched_overshoot_ms=60`, `mean_sched_overshoot_ms=10` (25.17s wall; **4.1x faster print throughput, 8x lower mean scheduler latency**)
+`make bench` (needs KVM, `musl-gcc`, `xorriso`, `unsquashfs`, `mtools`; it downloads Alpine once and compares its checksum).
 
-### 4.2 Legacy VirtIO-Blk PCI Driver, 2 MB Hash+LRU Bcache & Header-Only ELF Load (A.3)
-- Implemented `src/virtio_blk.c` behind `src/blkdev.c` (DMA virtqueue, shared PCI IRQ 11 chaining with `virtio-net`, sleep wait-queue completion, multi-sector chained transfers up to 128 KB, `VIRTIO_BLK_T_FLUSH`, strict bounds validation; ATA PIO preserved as automatic fallback).
-- Expanded `bcache` (`src/bcache.c`) to 2048 KB configurable (4096 × 512 B blocks, 2048-bucket O(1) hash + LRU, 16–32 KB sequential read-ahead, coalesced 128 KB dirty writeback) and switched `SYS_EXEC` to header-only 16 KB ELF inspection with demand-paged segments.
+- **One program**, [tools/bench/bench.c](../tools/bench/bench.c), a static musl binary. The same file runs in both guests, on the same FAT32 disk image.
+- **Equal machines**: `-machine pc -smp 1 -m 1024 -cpu host`, KVM, `virtio-blk-pci`. The options are in each result file. The virtual processor
+  has a host core of its own, the rest of QEMU another one.
+- **Time** is the cycle counter of the processor, because the clock of MyOS has steps of 10 ms. The counter runs at a constant rate and both guests read the same one.
+- Each benchmark runs in a process of its own. It first looks for a number of rounds that takes about 8 ms, which also warms up the caches, and then takes 31 samples. Slow ones stop after 10 seconds with fewer, and everything ends after 40.
+- **Verdict**: "faster" or "slower" only if the 95 % interval of the ratio (bootstrap over the samples) lies more than 5 % away from 1.
 
-#### 100 MB Sequential Raw Disk Throughput (`blktest.elf`, `verify_errs=0`)
-| Driver & Accel | Transfer Size | Write Time (Throughput) | Read Time (Throughput) | Completion |
-| :--- | :---: | :---: | :---: | :---: |
-| **virtio-blk (KVM)** | 100 MB | **240 ms (416.6 MB/s)** | **140 ms (714.2 MB/s)** | 1,706 reqs / 1,706 IRQs (DMA) |
-| **virtio-blk (TCG)** | 100 MB | **190 ms (526.3 MB/s)** | **180 ms (555.5 MB/s)** | 1,706 reqs / 1,706 IRQs (DMA) |
-| **ata-pio (TCG)** | 100 MB | 19,280 ms (5.1 MB/s) | 18,910 ms (5.2 MB/s) | Per-word PIO |
-| **ata-pio (KVM)** | 10 MB* | 34,220 ms (0.29 MB/s) | 37,880 ms (0.26 MB/s) | ~5.2M PIO VMEXITs |
+### What to keep in mind
 
-*\*ATA PIO under KVM incurs ~262,144 `inw`/`outw` VMEXITs per 512 KB (~721s projected for 100 MB); measured at 10 MB.*
+- The host is WSL 2, itself a virtual machine. Leaving the guest costs more there than on bare Linux, and MyOS leaves it more often.
+- Linux uses FAT32 here because MyOS does. On ext4 it would do better.
+- "RAM in use" of Linux contains its start-up file system, which stays in memory in this setup.
+- One processor only: MyOS does not use more.
 
-#### Dynamic Binary `execve` & Per-Page-Fault Cost (`hello_dyn` & `busybox_dyn true`): BEFORE vs AFTER
-| Binary & Mode | `execve` Cycles (BEFORE: ATA PIO) | `execve` Cycles (AFTER: virtio-blk + 2MB bcache + hdr-only) | Speedup | Mean Cycles/Page Fault (BEFORE → AFTER) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`hello_dyn` (KVM)** | 10,294,918,081 | **51,639,008** | **199x** | 45,709,995 → **654,435** (70x) |
-| **`busybox_dyn true` (KVM)** | 24,629,941,503 | **12,786,623** | **1,926x** | 49,590,799 → **251,994** (197x) |
-| **`hello_dyn` (TCG)** | 1,127,680,117 | **15,657,216** | **72x** | 6,266,155 → **995,334** (6.3x) |
-| **`busybox_dyn true` (TCG)** | 2,620,180,725 | **8,542,165** | **307x** | 6,758,566 → **823,664** (8.2x) |
+### In CI
 
+- **Each pull request**: [tools/bench/ci.sh](../tools/bench/ci.sh) builds the base branch too and measures both kernels in turns on the same machine. The build fails if a key
+  number gets worse by more than its tolerance in [tolerances.json](../tools/bench/tolerances.json), with the friendly end of the 95 % interval.
+- **Each night**: all benchmarks against Alpine. The table is in the summary of the run, the samples are an artifact.
+
+## Not measured yet
+
+Calls over the intent bus, reading a file through a skill, creating agents, what the capability checks, the audit log and flow control cost,
+the model server, the time to the desktop, and the largest number of processes.
