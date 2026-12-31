@@ -321,7 +321,8 @@ static int tmpfs_op_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int tmpfs_op_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int tmpfs_op_read(vnode_t* node, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     if (!node || !node->fs_data || !buf) return -EINVAL;
     tmpfs_node_t* tnode = (tmpfs_node_t*) node->fs_data;
     tmpfs_fs_t* fs = tnode->fs;
@@ -333,7 +334,7 @@ static int tmpfs_op_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t 
         return 0;
     }
 
-    if (offset + count > tnode->size) {
+    if (count > tnode->size - offset) {
         count = tnode->size - offset;
     }
 
@@ -364,7 +365,8 @@ static int tmpfs_op_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t 
     return (int) bytes_read;
 }
 
-static int tmpfs_op_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int tmpfs_op_write(vnode_t* node, uint64_t offset64, const uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, -EFBIG);
     if (!node || !node->fs_data || !buf) return -EINVAL;
     tmpfs_node_t* tnode = (tmpfs_node_t*) node->fs_data;
     tmpfs_fs_t* fs = tnode->fs;
@@ -706,7 +708,8 @@ static int tmpfs_op_rename(vnode_t* old_dir, const char* old_name, vnode_t* new_
     return 0;
 }
 
-static int tmpfs_op_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int tmpfs_op_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     if (!dir || !dir->fs_data || !entry) return -EINVAL;
     tmpfs_node_t* dir_node = (tmpfs_node_t*) dir->fs_data;
     tmpfs_fs_t* fs = dir_node->fs;
@@ -756,7 +759,8 @@ static int tmpfs_op_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) 
     return 0;
 }
 
-static int tmpfs_op_truncate(vnode_t* node, uint32_t length) {
+static int tmpfs_op_truncate(vnode_t* node, uint64_t length64) {
+    FS_POS32(length, length64, -EFBIG);
     if (!node || !node->fs_data) return -EINVAL;
     tmpfs_node_t* tnode = (tmpfs_node_t*) node->fs_data;
     tmpfs_fs_t* fs = tnode->fs;

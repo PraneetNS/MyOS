@@ -314,7 +314,8 @@ out:
     return rc;
 }
 
-static int ext_readdir(vnode_t* vn, uint32_t index, struct dirent* entry) {
+static int ext_readdir(vnode_t* vn, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     ext_inode_t* dir = vn->fs_data;
     uint32_t next = 0;
     if (!S_ISDIR(dir->raw.mode)) return -ENOTDIR;
@@ -338,7 +339,8 @@ static uint8_t* copy_buffer(uint32_t count, uint32_t* size) {
     }
 }
 
-static int ext_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int ext_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     ext_inode_t* ei = vn->fs_data;
     ext_fs_t* fs = ei->fs;
     if (S_ISDIR(ei->raw.mode)) return -EISDIR;
@@ -366,7 +368,8 @@ static int ext_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) 
     return done ? (int)done : rc;
 }
 
-static int ext_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int ext_write(vnode_t* vn, uint64_t offset64, const uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, -EFBIG);
     ext_inode_t* ei = vn->fs_data;
     ext_fs_t* fs = ei->fs;
     if (fs->ro) return -EROFS;
@@ -397,7 +400,8 @@ static int ext_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t 
     return done ? (int)done : rc;
 }
 
-static int ext_truncate(vnode_t* vn, uint32_t length) {
+static int ext_truncate(vnode_t* vn, uint64_t length64) {
+    FS_POS32(length, length64, -EFBIG);
     ext_inode_t* ei = vn->fs_data;
     if (S_ISDIR(ei->raw.mode)) return -EISDIR;
     if (!S_ISREG(ei->raw.mode)) return -EINVAL;

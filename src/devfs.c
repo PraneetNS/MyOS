@@ -45,7 +45,7 @@ static tty_t* get_effective_tty(vnode_t* vn) {
     return global_tty;
 }
 
-static int console_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int console_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) offset;
     int flags = vfs_get_current_flags();
     int nonblock = (flags & (O_NONBLOCK | O_NONBLOCK_LINUX)) ? 1 : 0;
@@ -53,7 +53,7 @@ static int console_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t cou
     return tty_read(tty, (char*) buf, count, nonblock);
 }
 
-static int console_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int console_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) offset;
     tty_t* tty = get_effective_tty(vn);
     return tty_write(tty, (const char*) buf, count);
@@ -69,7 +69,7 @@ static int console_ioctl(vnode_t* vn, unsigned long req, void* argp) {
     return tty_ioctl(tty, req, argp);
 }
 
-static int null_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int null_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     (void) buf;
@@ -77,7 +77,7 @@ static int null_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count)
     return 0; /* EOF */
 }
 
-static int null_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int null_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     (void) buf;
@@ -90,7 +90,7 @@ static short null_poll(vnode_t* vn, short events, void** chan_out) {
     return (POLLIN | POLLOUT) & events;
 }
 
-static int zero_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int zero_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     for (uint32_t i = 0; i < count; i++) {
@@ -99,7 +99,7 @@ static int zero_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count)
     return (int) count;
 }
 
-static int zero_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int zero_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     (void) buf;
@@ -112,7 +112,7 @@ static short zero_poll(vnode_t* vn, short events, void** chan_out) {
     return (POLLIN | POLLOUT) & events;
 }
 
-static int serial0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int serial0_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     if (count == 0) return 0;
@@ -134,7 +134,7 @@ static int serial0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t cou
     return (int) n;
 }
 
-static int serial0_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int serial0_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     for (uint32_t i = 0; i < count; i++) {
@@ -194,7 +194,7 @@ static const struct fs_ops serial0_ops = {
     .poll = serial0_poll
 };
 
-static int serial1_dev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int serial1_dev_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     int flags = vfs_get_current_flags();
@@ -202,7 +202,7 @@ static int serial1_dev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
     return serial1_read(buf, count, nonblock);
 }
 
-static int serial1_dev_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int serial1_dev_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     return serial1_write(buf, count);
@@ -270,7 +270,8 @@ struct fb_fix_screeninfo {
     uint16_t reserved[2];
 };
 
-static int fb0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int fb0_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     if (!fb_is_present() || !g_fb_info.virt_addr) return -ENODEV;
     uint32_t smem_len = g_fb_info.pitch * g_fb_info.height;
@@ -280,7 +281,8 @@ static int fb0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) 
     return (int) count;
 }
 
-static int fb0_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int fb0_write(vnode_t* vn, uint64_t offset64, const uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, -EFBIG);
     (void) vn;
     if (!fb_is_present() || !g_fb_info.virt_addr) return -ENODEV;
     uint32_t smem_len = g_fb_info.pitch * g_fb_info.height;
@@ -411,7 +413,7 @@ static int streq(const char* a, const char* b) {
 /* /dev/input/mice                                                      */
 /* ------------------------------------------------------------------ */
 
-static int mice_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int mice_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
     int flags = vfs_get_current_flags();
@@ -419,7 +421,7 @@ static int mice_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count)
     return input_read_mice(buf, count, nonblock);
 }
 
-static int mice_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int mice_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset; (void) buf;
     return (int) count; /* silently ignore writes like Linux does */
 }
@@ -460,7 +462,7 @@ static const struct fs_ops mice_ops = {
 /* /dev/input/mouse0                                                   */
 /* ------------------------------------------------------------------ */
 
-static int mouse0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int mouse0_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     int flags = vfs_get_current_flags();
     int nonblock = (flags & (O_NONBLOCK | O_NONBLOCK_LINUX)) ? 1 : 0;
@@ -494,7 +496,7 @@ static const struct fs_ops mouse0_ops = {
 
 #define KBD_IOC_GETMODS 0x4B60
 
-static int kbd0_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int kbd0_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     int flags = vfs_get_current_flags();
     int nonblock = (flags & (O_NONBLOCK | O_NONBLOCK_LINUX)) ? 1 : 0;
@@ -570,7 +572,8 @@ static int input_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int input_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int input_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (!entry) return -EINVAL;
     if (index == 0) {
@@ -676,7 +679,8 @@ static int pts_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return 0;
 }
 
-static int pts_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int pts_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (!entry) return -EINVAL;
 
@@ -766,13 +770,13 @@ static const struct {
 
 #define NUM_ROOT_DEV_ENTRIES (sizeof(root_dev_entries) / sizeof(root_dev_entries[0]))
 
-static int random_dev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int random_dev_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     random_get_bytes(buf, count);
     return (int) count;
 }
 
-static int random_dev_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int random_dev_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     random_add_entropy(buf, count);
     return (int) count;
@@ -791,12 +795,12 @@ static const struct fs_ops random_dev_ops = {
 };
 
 /* /dev/dsp: exists only with a sound card */
-static int dsp_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int dsp_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset; (void) buf; (void) count;
     return -EINVAL; /* no recording */
 }
 
-static int dsp_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int dsp_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     return ac97_write(buf, count, (vfs_get_current_flags() & (O_NONBLOCK | O_NONBLOCK_LINUX)) != 0);
 }
@@ -818,7 +822,7 @@ static const struct fs_ops dsp_ops = {
 static vnode_t dsp_node = { .type = VNODE_CONSOLE, .ops = &dsp_ops, .refcount = 1000, .parent = &dev_root_node };
 
 /* /dev/<disk>: raw access to a block device */
-static int blockdev_io(vnode_t* vn, uint32_t offset, uint8_t* rbuf, const uint8_t* wbuf, uint32_t count) {
+static int blockdev_io(vnode_t* vn, uint64_t offset, uint8_t* rbuf, const uint8_t* wbuf, uint32_t count) {
     block_device_t* d = vn->fs_data;
     uint64_t size = d->sectors * BLOCK_SECTOR;
     if (offset >= size) return wbuf ? -ENOSPC : 0;
@@ -827,11 +831,11 @@ static int blockdev_io(vnode_t* vn, uint32_t offset, uint8_t* rbuf, const uint8_
     return rc != 0 ? rc : (int)count;
 }
 
-static int blockdev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int blockdev_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     return blockdev_io(vn, offset, buf, 0, count);
 }
 
-static int blockdev_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int blockdev_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     return blockdev_io(vn, offset, 0, buf, count);
 }
 
@@ -930,14 +934,15 @@ static int devfs_lookup(vnode_t* dir, const char* name, vnode_t** out) {
             block_release(disk);
             return -ENFILE;
         }
-        vn->size = disk->sectors > 0x7FFFFF ? 0xFFFFFE00U : (uint32_t)(disk->sectors * 512);
+        vn->size = disk->sectors * 512;
         *out = vn;
         return 0;
     }
     return -ENOENT;
 }
 
-static int devfs_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int devfs_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (!entry) return -EINVAL;
 

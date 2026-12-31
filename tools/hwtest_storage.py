@@ -204,6 +204,23 @@ def test_many_disks(tmp):
         vm.poweroff()
 
 
+def test_large_disk(tmp):
+    """Positions behind 4 GB must not start again at 0"""
+    path = os.path.join(tmp, "large.img")
+    with open(path, "wb") as f:                     # takes no space where nothing is written
+        f.truncate(6 << 30)
+    put(path, 1 << 30, b"LOW-1GB!")
+    put(path, 5 << 30, b"HIGH-5GB")
+    with KernelVM(extra=drive("large", path) + ["-device", "nvme,serial=a,drive=large"]) as vm:
+        vm.check("blktest large /dev/nvme0n1", "BLKTEST_LARGE_OK", timeout=60)
+        healthy(vm)
+        vm.poweroff()
+    for at, want in ((5 << 30, b"HIGH-5GB"), ((5 << 30) + 100, b"written"), ((4 << 30) - 3, b"border"),
+                     (1 << 30, b"LOW-1GB!"), ((1 << 30) + 100, bytes(7)), (0, bytes(8))):
+        if get(path, at, len(want)) != want:
+            raise AssertionError(f"wrong data on the disk at {at}: {get(path, at, len(want))}")
+
+
 def test_errors(tmp):
     """Bad sectors: an I/O error for the reader, and the disk works afterwards"""
     path = {n: os.path.join(tmp, "bad_" + n) for n in ("sata", "nvme", "conf")}
@@ -406,7 +423,7 @@ def main():
         run(sys.argv[1:])
     else: # two virtual machines at a time
         with concurrent.futures.ProcessPoolExecutor(2) as pool:
-            for job in [pool.submit(run, names) for names in (["test_boot"], ["test_many_disks", "test_errors", "test_ata"])]:
+            for job in [pool.submit(run, names) for names in (["test_boot", "test_large_disk"], ["test_many_disks", "test_errors", "test_ata"])]:
                 job.result()
     print("ALL STORAGE TESTS PASSED")
 

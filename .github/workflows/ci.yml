@@ -18,9 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage fonts-dejavu-core
+        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage fonts-dejavu-core
 
       - name: Enable KVM
         # Without this rule the runner's user cannot open /dev/kvm, and all tests run in slow software emulation
@@ -185,9 +183,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage ovmf fonts-dejavu-core bzip2 zip curl xz-utils cmake
+        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage ovmf fonts-dejavu-core bzip2 zip curl xz-utils cmake
 
       - name: Enable KVM
         # Without this rule the runner's user cannot open /dev/kvm, and all tests run in slow software emulation
@@ -339,6 +335,9 @@ jobs:
         timeout-minutes: 20
         run: |
           ./tools/canary_bugs.sh
+
+      - name: Nightly MyFS Power Cuts and Model (full)
+        run: python3 tools/hwtest_myfs.py --full
 
       - name: Nightly High-Volume Syscall Fuzzing (100,000 calls, Fresh Seed)
         timeout-minutes: 15

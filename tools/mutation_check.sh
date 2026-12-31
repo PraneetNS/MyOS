@@ -128,7 +128,44 @@ done
 touch "$previous"
 make -j"$(nproc)" > /dev/null 2>&1
 
+# A process that ends while another one reads its /proc files
+touch src/kstack.c
+make MYOS_MUTATE=PROC_RACE -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 || ! grep -q "KERNEL PAGE FAULT" "$LOG_FILE"; then
+    echo "PROC_RACE FAIL: reading a freed kernel stack was not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "PROC_RACE PASS: $(grep -m1 "KERNEL PAGE FAULT" "$LOG_FILE")"
+fi
+rm -f "$LOG_FILE"
+touch src/kstack.c
+make -j"$(nproc)" > /dev/null 2>&1
+
+# Packets that cannot be sent for a moment: uploads stay intact, and without the check they do not
+for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
+    IFS=: read -r name flag <<< "$entry"
+    touch src/net/tcp.c src/net/ethernet.c
+    make EXTRA_CFLAGS="-DMYOS_NET_FAULTS $flag" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    python3 tools/hwtest_net.py --uploads > "$LOG_FILE" 2>&1 && RC=0 || RC=$?
+    if [ "$name" = correct ] && [ "$RC" -eq 0 ]; then
+        echo "NET_FAULTS PASS: $(tail -1 "$LOG_FILE")"
+    elif [ "$name" != correct ] && grep -q "UPLOADS FAILED" "$LOG_FILE"; then
+        echo "$name PASS: $(grep "UPLOADS FAILED" "$LOG_FILE" | cut -c1-80)"
+    else
+        echo "$name FAIL: uploads with packets that cannot be sent (rc $RC)"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/net/tcp.c src/net/ethernet.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 bash tools/test_flow_mutants.sh || ALL_MUTANTS_PASSED=0
+python3 tools/hwtest_myfs.py --bugs || ALL_MUTANTS_PASSED=0
 
 echo ""
 if [ "$ALL_MUTANTS_PASSED" -eq 1 ]; then

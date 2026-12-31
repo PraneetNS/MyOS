@@ -392,7 +392,8 @@ static int squash_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return rc;
 }
 
-static int squash_readdir(vnode_t* dir, uint32_t index, struct dirent* out) {
+static int squash_readdir(vnode_t* dir, uint64_t index64, struct dirent* out) {
+    FS_POS32(index, index64, 0);
     sqnode_t* d = dir->fs_data;
     squash_t* fs = d->fs;
     if (d->type != T_DIR) return -ENOTDIR;
@@ -471,7 +472,8 @@ static int get_fragment(squash_t* fs, uint32_t number, slot_t** out) {
     return rc != 0 ? rc : get_data(fs, le64(b), le32(b + 8), out);
 }
 
-static int squash_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int squash_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     sqnode_t* n = vn->fs_data;
     squash_t* fs = n->fs;
     if (n->type == T_DIR) return -EISDIR;

@@ -12,6 +12,8 @@
  * - A NULL op means "not supported". On a read-only mount, writing ops return -EROFS.
  * - readdir(dir, index, entry) returns 0 at the end, -errno, or how far to advance index for the
  *   next entry (usually 1). Where files can be removed, an index must stay valid, or rm -r skips files.
+ *   Instead, a driver can set entry->d_next to the index of the next entry and return 1.
+ * - Positions and sizes have 64 bits. A driver with 32 starts its operations with FS_POS32 (vfs.h).
  * - A symbolic link is a VNODE_FILE whose stat has S_IFLNK and whose read gives the target.
  * - cleanup(node) runs when the last reference is gone; free fs_data there.
  * - Treat everything on the disk as hostile: check every offset, length and loop.

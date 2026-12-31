@@ -442,7 +442,8 @@ void block_init(void) {
 }
 
 static int loop_io(vnode_t* f, uint64_t lba, uint32_t count, uint8_t* rbuf, const uint8_t* wbuf) {
-    uint32_t off = (uint32_t)(lba * 512), len = count * 512;
+    uint64_t off = lba * 512;
+    uint32_t len = count * 512;
     while (len > 0) {
         int n = rbuf ? f->ops->read(f, off, rbuf, len) : f->ops->write(f, off, wbuf, len);
         if (n <= 0) return n < 0 ? n : -EIO;

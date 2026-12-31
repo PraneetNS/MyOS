@@ -1827,7 +1827,8 @@ static int fat16_locked_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return r;
 }
 
-static int fat16_locked_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int fat16_locked_read(vnode_t* node, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     kmutex_lock(&fat_mutex);
     kmutex_begin_long_op(&fat_mutex);
     int r = fat16_read(node, offset, buf, count);
@@ -1876,7 +1877,8 @@ static int fat_grow_in_steps(vnode_t* node, uint32_t length) {
     return r;
 }
 
-static int fat16_locked_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int fat16_locked_write(vnode_t* node, uint64_t offset64, const uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, -EFBIG);
     int grown = count ? fat_grow_in_steps(node, offset) : 0;
     if (grown != 0) return grown;
     kmutex_lock(&fat_mutex);
@@ -1924,14 +1926,16 @@ static int fat16_locked_rename(vnode_t* old_dir, const char* old_name, vnode_t* 
     return r;
 }
 
-static int fat16_locked_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int fat16_locked_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     kmutex_lock(&fat_mutex);
     int r = fat16_readdir(dir, index, entry);
     kmutex_unlock(&fat_mutex);
     return r;
 }
 
-static int fat16_locked_truncate(vnode_t* node, uint32_t length) {
+static int fat16_locked_truncate(vnode_t* node, uint64_t length64) {
+    FS_POS32(length, length64, -EFBIG);
     int grown = fat_grow_in_steps(node, length);
     if (grown != 0) return grown;
     kmutex_lock(&fat_mutex);

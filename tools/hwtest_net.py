@@ -272,11 +272,30 @@ def test_no_card(tmp):
         vm.poweroff()
 
 
+def test_uploads(port):
+    """For a kernel built with MYOS_NET_FAULTS, where every 40th packet cannot be sent: no byte may change"""
+    with KernelVM(extra=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]) as vm:
+        vm.run("dhcp")
+        for n in range(4):
+            vm.run(f"/usr/bin/wget -q -O /tmp/text http://10.0.2.2:{port}/text", timeout=40)
+            vm.run(f"/usr/bin/wget -q -O /tmp/answer --post-file=/tmp/text http://10.0.2.2:{port}/up{n}", timeout=20)
+            need(Handler.uploads.get(f"/up{n}") == TEXT, f"upload {n} is not what was sent")
+        healthy(vm)
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     only = sys.argv[1:]
+    if only == ["--uploads"]:
+        try:
+            test_uploads(port)
+        except AssertionError as e:
+            print(f"UPLOADS FAILED: {str(e)[-1500:]}")
+            sys.exit(1)
+        print("UPLOADS PASSED")
+        return
     with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp, ThreadPoolExecutor(2) as pool:
         jobs = {c: pool.submit(test_card, c, port, tmp) for c in CARDS if not only or c in only}
         for name, test in (("two cards", test_two_cards), ("other network", test_other_network), ("wire", test_wire),

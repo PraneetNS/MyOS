@@ -14,15 +14,15 @@ static kmutex_t pty_table_lock;
 
 static void pty_slave_output_char(tty_t* tty, char c);
 
-static int pty_master_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count);
-static int pty_master_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count);
+static int pty_master_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count);
+static int pty_master_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count);
 static short pty_master_poll(vnode_t* vn, short events, void** chan_out);
 static int pty_master_ioctl(vnode_t* vn, unsigned long req, void* argp);
 static int pty_master_stat(vnode_t* vn, struct stat* st);
 static int pty_master_cleanup(vnode_t* vn);
 
-static int pty_slave_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count);
-static int pty_slave_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count);
+static int pty_slave_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count);
+static int pty_slave_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count);
 static short pty_slave_poll(vnode_t* vn, short events, void** chan_out);
 static int pty_slave_ioctl(vnode_t* vn, unsigned long req, void* argp);
 static int pty_slave_stat(vnode_t* vn, struct stat* st);
@@ -197,7 +197,7 @@ void pty_slave_close(pty_t* pty) {
 
 /* Master Vnode Operations */
 
-static int pty_master_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int pty_master_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) offset;
     if (!vn || !vn->fs_data || !buf) return -EINVAL;
     if (count == 0) return 0;
@@ -229,7 +229,7 @@ static int pty_master_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t 
     return (int) n;
 }
 
-static int pty_master_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int pty_master_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) offset;
     if (!vn || !vn->fs_data || (!buf && count > 0)) return -EINVAL;
     if (count == 0) return 0;
@@ -305,7 +305,7 @@ static int pty_master_stat(vnode_t* vn, struct stat* st) {
     (void) vn;
     if (!st) return -EINVAL;
     st->st_dev = 0;
-    st->st_ino = (uint32_t) vn;
+    st->st_ino = (uint32_t)(uintptr_t) vn;
     st->st_mode = S_IFCHR | 0666;
     st->st_nlink = 1;
     st->st_size = 0;
@@ -322,7 +322,7 @@ static int pty_master_cleanup(vnode_t* vn) {
 
 /* Slave Vnode Operations */
 
-static int pty_slave_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int pty_slave_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     (void) offset;
     if (!vn || !vn->fs_data || !buf) return -EINVAL;
     if (count == 0) return 0;
@@ -335,7 +335,7 @@ static int pty_slave_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t c
     return tty_read(&pty->slave_tty, (char*) buf, count, nonblock);
 }
 
-static int pty_slave_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int pty_slave_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) offset;
     if (!vn || !vn->fs_data || (!buf && count > 0)) return -EINVAL;
     if (count == 0) return 0;
@@ -371,7 +371,7 @@ static int pty_slave_ioctl(vnode_t* vn, unsigned long req, void* argp) {
 static int pty_slave_stat(vnode_t* vn, struct stat* st) {
     if (!vn || !vn->fs_data || !st) return -EINVAL;
     st->st_dev = 0;
-    st->st_ino = (uint32_t) vn;
+    st->st_ino = (uint32_t)(uintptr_t) vn;
     st->st_mode = S_IFCHR | 0620;
     st->st_nlink = 1;
     st->st_size = 0;

@@ -23,6 +23,7 @@
 #include "console.h"
 #include "serial.h"
 #include "kstack.h"
+#include "io.h"
 #include "kheap.h"
 #include "kmutex.h"
 #include "stress.h"
@@ -164,7 +165,8 @@ static int procfs_read_helper(const char* text, int len, uint32_t offset, uint8_
 }
 
 /* /proc/meminfo */
-static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[768];
     int pos = 0;
@@ -222,7 +224,8 @@ static int proc_meminfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
 }
 
 /* /proc/uptime */
-static int proc_uptime_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_uptime_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[64];
     int pos = 0;
@@ -245,7 +248,8 @@ static int proc_uptime_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 #ifndef MYOS_COMPILER_NAME
 #define MYOS_COMPILER_NAME "x86_64-elf-gcc"
 #endif
-static int proc_version_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_version_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[160];
     int len = ksnprintf(text, sizeof(text),
@@ -254,7 +258,8 @@ static int proc_version_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
 }
 
 /* /proc/stat (single-CPU UP accounting) */
-static int proc_stat_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_stat_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[512];
     int pos = 0;
@@ -292,7 +297,8 @@ static inline void proc_cpuid(uint32_t code, uint32_t* a, uint32_t* b, uint32_t*
 }
 
 /* /proc/cpuinfo */
-static int proc_cpuinfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_cpuinfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[512];
     int pos = 0;
@@ -333,8 +339,24 @@ static int proc_cpuinfo_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
     return procfs_read_helper(text, pos, offset, buf, count);
 }
 
+/*
+ * Another process can end, or change its memory and files, whenever the timer interrupts us.
+ * What these two return may be used only until interrupts are on again.
+ */
+static vma_t* areas_of(process_t* p) {
+    if (!p->group || p->exiting || p->state == PROC_UNUSED || p->state == PROC_EXITED || p->state == PROC_ZOMBIE) return 0;
+    return p->group->vma_list;
+}
+
+static open_file_t* file_of(process_t* p, int fd) {
+    if (!p || !p->group || p->exiting || p->state == PROC_UNUSED || p->state == PROC_EXITED || p->state == PROC_ZOMBIE) return 0;
+    open_file_t* of = fd >= 0 && fd < MAX_FDS ? p->group->fds[fd] : 0;
+    return of && of->refcount > 0 ? of : 0;
+}
+
 /* /proc/<pid>/status */
-static int proc_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_status_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
     if (!p || p->state == PROC_UNUSED) return -ENOENT;
@@ -353,16 +375,14 @@ static int proc_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
     }
 
     uint32_t vm_pages = 0;
-    vma_t* v = p->vma_list;
-    while (v) {
-        vm_pages += (v->end - v->start) / 4096;
-        v = v->next;
-    }
-
     int fds_count = 0;
+    uint64_t irq = irq_save();
+    for (vma_t* v = areas_of(p); v; v = v->next) vm_pages += (v->end - v->start) / 4096;
     for (int i = 0; i < MAX_FDS; i++) {
-        if (p->fds[i]) fds_count++;
+        if (file_of(p, i)) fds_count++;
     }
+    int threads = p->group ? p->group->num_threads : 1;
+    irq_restore(irq);
 
     append_str(text, &pos, sizeof(text), "Name:\t");
     append_str(text, &pos, sizeof(text), p->name);
@@ -373,7 +393,7 @@ static int proc_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
     append_str(text, &pos, sizeof(text), "\nPid:\t");
     append_int(text, &pos, sizeof(text), p->tid);
     append_str(text, &pos, sizeof(text), "\nThreads:\t");
-    append_int(text, &pos, sizeof(text), p->group ? p->group->num_threads : 1);
+    append_int(text, &pos, sizeof(text), threads);
     append_str(text, &pos, sizeof(text), "\nPPid:\t");
     append_int(text, &pos, sizeof(text), p->ppid);
     append_str(text, &pos, sizeof(text), "\nPgid:\t");
@@ -394,7 +414,8 @@ static int proc_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 }
 
 /* /proc/<pid>/cmdline */
-static int proc_cmdline_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_cmdline_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
     if (!p || p->state == PROC_UNUSED) return -ENOENT;
@@ -408,7 +429,8 @@ static int proc_cmdline_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_
 }
 
 /* /proc/cmdline */
-static int proc_global_cmdline_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_global_cmdline_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     extern const char* kernel_get_cmdline(void);
     const char* s = kernel_get_cmdline();
@@ -453,7 +475,8 @@ static int procfs_dir_stat(vnode_t* vn, struct stat* st) {
     return 0;
 }
 
-static int proc_kmutex_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_kmutex_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     static char text[2048];
     int pos = kmutex_format_stats(text, sizeof(text));
@@ -465,7 +488,8 @@ static const struct fs_ops kmutex_proc_ops = {
     .stat = procfs_file_stat
 };
 
-static int proc_stress_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_stress_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     static char text[1024];
     int pos = stress_format_stats(text, sizeof(text));
@@ -497,7 +521,8 @@ static const struct fs_ops stat_ops = {
     .stat = procfs_file_stat
 };
 
-static int proc_mounts_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_mounts_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(1024);
     if (!text) return -ENOMEM;
@@ -522,7 +547,8 @@ static int proc_mounts_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
     return res;
 }
 
-static int proc_partitions_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_partitions_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(4096);
     if (!text) return -ENOMEM;
@@ -544,7 +570,8 @@ static int proc_partitions_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint
     return res;
 }
 
-static int proc_filesystems_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_filesystems_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[512];
     int pos = 0;
@@ -594,7 +621,8 @@ static void append_hex64(char* buf, int* pos, int max, uint64_t val, int width) 
 }
 
 /* /proc/<pid>/exe */
-static int proc_exe_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_exe_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
     if (!p || p->state == PROC_UNUSED) return -ENOENT;
@@ -635,7 +663,8 @@ static const struct fs_ops exe_ops = {
 };
 
 /* /proc/<pid>/maps */
-static int proc_maps_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_maps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
     if (!p || p->state == PROC_UNUSED) return -ENOENT;
@@ -643,7 +672,8 @@ static int proc_maps_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t c
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
     int pos = 0;
-    vma_t* v = p->vma_list;
+    uint64_t irq = irq_save();
+    vma_t* v = areas_of(p);
     while (v && pos < 2048 - 128) {
         append_hex64(text, &pos, 2048, v->start, 12);
         append_char(text, &pos, 2048, '-');
@@ -667,6 +697,7 @@ static int proc_maps_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t c
         append_char(text, &pos, 2048, '\n');
         v = v->next;
     }
+    irq_restore(irq);
 
     int res = procfs_read_helper(text, pos, offset, buf, count);
     kfree(text);
@@ -679,7 +710,8 @@ static const struct fs_ops maps_ops = {
 };
 
 /* /proc/net and /proc/net/unix operations */
-static int net_unix_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_unix_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
@@ -721,7 +753,8 @@ static const struct fs_ops net_unix_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_dev_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_dev_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
@@ -747,7 +780,8 @@ static const struct fs_ops net_dev_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_tcp_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_tcp_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(4096);
     if (!text) return -ENOMEM;
@@ -762,7 +796,8 @@ static const struct fs_ops net_tcp_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_udp_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_udp_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(4096);
     if (!text) return -ENOMEM;
@@ -777,7 +812,8 @@ static const struct fs_ops net_udp_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_arp_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_arp_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
@@ -792,7 +828,8 @@ static const struct fs_ops net_arp_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_route_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_route_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
@@ -807,7 +844,8 @@ static const struct fs_ops net_route_ops = {
     .stat = procfs_file_stat
 };
 
-static int proc_pci_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_pci_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char* text = (char*) kmalloc(2048);
     if (!text) return -ENOMEM;
@@ -833,14 +871,15 @@ static const struct fs_ops proc_pci_ops = {
     .stat = procfs_file_stat
 };
 
-static int net_killswitch_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_killswitch_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     char text[8];
     int len = ksnprintf(text, sizeof(text), "%d\n", net_killswitch_active());
     return procfs_read_helper(text, len, offset, buf, count);
 }
 
-static int net_killswitch_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int net_killswitch_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     process_t* me = scheduler_current();
     if (me && me->agent_id != 0) {
@@ -866,7 +905,8 @@ static const struct fs_ops net_killswitch_ops = {
 };
 
 /* "eth0 52:54:00:12:34:56 10.0.2.15 255.255.255.0 10.0.2.2 10.0.2.3": card, address, mask, gateway, DNS server */
-static int net_address_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int net_address_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     (void) vn;
     netdev_t* d = netdev_get_default();
     if (d->flags & NETDEV_FLAG_LOOPBACK) return 0; /* no card */
@@ -883,7 +923,7 @@ static int net_address_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t
 }
 
 /* Takes address, mask, gateway and DNS server in one write; 0.0.0.0 means that there is none of the last two */
-static int net_address_write(vnode_t* vn, uint32_t offset, const uint8_t* buf, uint32_t count) {
+static int net_address_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn; (void) offset;
     process_t* me = scheduler_current();
     if (me && me->agent_id != 0) {
@@ -947,7 +987,8 @@ static int proc_sys_net_dir_lookup(vnode_t* dir, const char* name, vnode_t** out
     return -ENOENT;
 }
 
-static int proc_sys_net_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_sys_net_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -998,7 +1039,8 @@ static int proc_sys_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int proc_sys_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_sys_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1074,7 +1116,8 @@ static int proc_net_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int proc_net_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_net_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1131,17 +1174,21 @@ static const struct fs_ops proc_net_dir_ops = {
 };
 
 /* /proc/<pid>/fd operations */
-static int proc_fd_entry_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_fd_entry_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     uint32_t val = (uint32_t)(uintptr_t) vn->fs_data;
     int slot = (int)(int16_t)(val >> 16);
     int fd = (int)(int16_t)(val & 0xFFFF);
 
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-    if (!p || fd < 0 || fd >= MAX_FDS || !p->fds[fd]) return -EBADF;
-
-    open_file_t* of = p->fds[fd];
-    char text[128];
+    char text[300]; /* a path has up to 255 */
     int pos = 0;
+    uint64_t irq = irq_save();
+    open_file_t* of = file_of(p, fd);
+    if (!of) {
+        irq_restore(irq);
+        return -EBADF;
+    }
 
     if (of->type == OPEN_FILE_SOCKET && of->sock) {
         socket_t* s = (socket_t*) of->sock;
@@ -1164,6 +1211,7 @@ static int proc_fd_entry_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32
     } else {
         append_str(text, &pos, sizeof(text), "unknown\n");
     }
+    irq_restore(irq);
 
     return procfs_read_helper(text, pos, offset, buf, count);
 }
@@ -1174,7 +1222,7 @@ static int proc_fd_entry_stat(vnode_t* vn, struct stat* st) {
     int fd = (int)(int16_t)(val & 0xFFFF);
 
     process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-    if (!p || fd < 0 || fd >= MAX_FDS || !p->fds[fd]) return -EBADF;
+    if (!file_of(p, fd)) return -EBADF;
 
     st->st_dev = 0;
     st->st_ino = 3000 + fd;
@@ -1210,7 +1258,7 @@ static int proc_fd_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     if (is_all_digits(name)) {
         int fd = parse_int(name);
         process_t* p = (slot < 0) ? scheduler_current() : process_table_entry(slot);
-        if (p && fd >= 0 && fd < MAX_FDS && p->fds[fd]) {
+        if (file_of(p, fd)) {
             uint32_t data = ((uint32_t)(int16_t)slot << 16) | (uint32_t)(uint16_t)fd;
             vnode_t* vn = vnode_alloc(VNODE_FILE, &proc_fd_entry_ops, (void*)(uintptr_t)data);
             if (!vn) return -ENOMEM;
@@ -1223,7 +1271,8 @@ static int proc_fd_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int proc_fd_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_fd_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     int slot = (int)(uintptr_t)dir->fs_data;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1241,7 +1290,7 @@ static int proc_fd_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entr
 
     int start_fd = (int)(index - 2);
     for (int i = start_fd; i < MAX_FDS; i++) {
-        if (p->fds[i]) {
+        if (file_of(p, i)) {
             entry->d_ino = 2000 + i;
             entry->d_type = 1;
             entry->d_size = 0;
@@ -1315,7 +1364,8 @@ static int proc_pid_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int proc_pid_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_pid_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1362,7 +1412,8 @@ static const struct fs_ops proc_pid_dir_ops = {
 };
 
 /* /proc/agents/log read */
-static int proc_agents_log_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_agents_log_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     return agent_audit_read((uint32_t)(uintptr_t) vn->fs_data, offset, buf, count);
 }
 
@@ -1375,7 +1426,8 @@ static agent_info_t s_proc_agent_info;
 static char s_proc_agent_text[2048];
 
 /* /proc/agents/<id>/status read */
-static int proc_agent_status_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_agent_status_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     if (agent_get_info(slot + 1, &s_proc_agent_info) != 0) return -ENOENT;
 
@@ -1420,7 +1472,8 @@ static const struct fs_ops agent_status_ops = {
 };
 
 /* /proc/agents/<id>/caps read */
-static int proc_agent_caps_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_agent_caps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     if (agent_get_info(slot + 1, &s_proc_agent_info) != 0) return -ENOENT;
 
@@ -1513,7 +1566,8 @@ static const struct fs_ops agent_caps_ops = {
 };
 
 /* /proc/agents/<id>/budget read */
-static int proc_agent_budget_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int proc_agent_budget_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     int slot = (int)(uintptr_t)vn->fs_data;
     if (agent_get_info(slot + 1, &s_proc_agent_info) != 0) return -ENOENT;
 
@@ -1573,7 +1627,8 @@ static int proc_agent_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) 
     return -ENOENT;
 }
 
-static int proc_agent_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_agent_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1638,7 +1693,8 @@ static int proc_agents_dir_lookup(vnode_t* dir, const char* name, vnode_t** out)
     return -ENOENT;
 }
 
-static int proc_agents_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_agents_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     if (index == 0) {
         entry->d_ino = 1; entry->d_type = 2; entry->d_size = 0;
@@ -1786,7 +1842,8 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return -ENOENT;
 }
 
-static int proc_root_readdir(vnode_t* dir, uint32_t index, struct dirent* entry) {
+static int proc_root_readdir(vnode_t* dir, uint64_t index64, struct dirent* entry) {
+    FS_POS32(index, index64, 0);
     (void) dir;
     process_t* me = scheduler_current();
     if (index == 0) {

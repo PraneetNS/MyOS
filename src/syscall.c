@@ -296,18 +296,18 @@ static void kernel_stat_to_linux_stat64(const struct stat* ks, struct linux_stat
     ls->st_ino = ks->st_ino;
     ls->st_mode = ks->st_mode;
     ls->st_nlink = ks->st_nlink;
-    ls->st_uid = 0;
-    ls->st_gid = 0;
+    ls->st_uid = ks->st_uid;
+    ls->st_gid = ks->st_gid;
     ls->st_rdev = 0;
     ls->st_size = ks->st_size;
     ls->st_blksize = ks->st_blksize ? ks->st_blksize : 512;
     ls->st_blocks = ks->st_blocks;
     ls->st_atim.tv_sec = ks->st_atime;
-    ls->st_atim.tv_nsec = 0;
+    ls->st_atim.tv_nsec = ks->st_atime_nsec;
     ls->st_mtim.tv_sec = ks->st_mtime;
-    ls->st_mtim.tv_nsec = 0;
+    ls->st_mtim.tv_nsec = ks->st_mtime_nsec;
     ls->st_ctim.tv_sec = ks->st_ctime;
-    ls->st_ctim.tv_nsec = 0;
+    ls->st_ctim.tv_nsec = ks->st_ctime_nsec;
 }
 
 static int resolve_dirfd_base(process_t* me, int dirfd, const char* path, const char** base_out) {
@@ -417,10 +417,12 @@ static int do_sys_openat(int dirfd, const char* path, int flags, int mode) {
     vnode_t* vn = 0;
     char resolved_canon[PATH_MAX];
     resolved_canon[0] = '\0';
-    int follow = (flags & O_NOFOLLOW) ? 0 : 1;
+    /* A file that must be new: a link with that name counts as "exists", wherever it points */
+    int must_be_new = (flags & O_CREAT) && (flags & O_EXCL);
+    int follow = (flags & O_NOFOLLOW) || must_be_new ? 0 : 1;
     int ret = vfs_resolve_path_ex(path, base_cwd, &vn, follow, resolved_canon, sizeof(resolved_canon));
     if (ret == 0 && vn) {
-        if ((flags & O_NOFOLLOW) && vfs_is_symlink(vn, 0, 0) > 0) {
+        if ((flags & O_NOFOLLOW) && !must_be_new && vfs_is_symlink(vn, 0, 0) > 0) {
             vnode_unref(vn);
             return -ELOOP;
         }
@@ -769,7 +771,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_WRITE: {
             int fd = (int) regs->ebx;
             const void* buf = (const void*) regs->ecx;
-            uint32_t len = regs->edx;
+            uint32_t len = regs->edx > 0x7FFFF000ULL ? 0x7FFFF000U : (uint32_t) regs->edx; /* as Linux */
 
             int err = validate_user_buffer(buf, len, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -900,7 +902,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
         case SYS_READ: {
             int fd = (int) regs->ebx;
             void* buf = (void*) regs->ecx;
-            uint32_t len = regs->edx;
+            uint32_t len = regs->edx > 0x7FFFF000ULL ? 0x7FFFF000U : (uint32_t) regs->edx; /* as Linux */
 
             int err = validate_user_buffer(buf, len, 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1467,7 +1469,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             uint64_t t2 = rdtsc_cycles();
             const char* main_canon_path = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
             const char* ip_final = interp_canon[0] ? interp_canon : interp_path;
-            uint32_t main_full_size = vn->size;
+            uint64_t main_full_size = vn->size;
             if (elf_load_into_ex(buf, (uint32_t) n, (uint64_t)vn->size, vn, main_canon_path,
                                  interp_buf, interp_size, interp_vn ? (uint64_t)interp_vn->size : 0,
                                  interp_vn, interp_vn ? ip_final : NULL,
@@ -1497,7 +1499,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             me->exec_lookup_cycles = t_lookup_cycles;
             me->exec_read_cycles   = t_read_cycles;
-            me->exec_read_bytes    = (uint64_t)main_full_size;
+            me->exec_read_bytes    = main_full_size;
             me->exec_bcache_hits   = bc_hits;
             me->exec_bcache_misses = bc_misses;
             me->exec_map_cycles    = t_map_cycles;
@@ -1536,8 +1538,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         }
                         if (other->agent_id > 0) agent_thread_exited(other->agent_id);
                         if (other->kernel_stack_base) {
+                            other->kernel_stack_base = 0; /* first: see kstack_get_hwm */
                             kstack_free(other->kstack_slot);
-                            other->kernel_stack_base = 0;
                         }
                         other->state = PROC_UNUSED;
                     }
@@ -1837,7 +1839,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* buf = (void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
-            if (pos > 0xFFFFFFFFLL) { regs->eax = 0; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1845,8 +1846,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) { regs->eax = (uint32_t) -EBADF; break; }
             open_file_t* of = me->fds[fd];
             if (of->type != OPEN_FILE_VNODE || !of->vnode) { regs->eax = (uint32_t) -ESPIPE; break; }
-            uint32_t old_off = of->offset;
-            of->offset = (uint32_t) pos;
+            uint64_t old_off = of->offset;
+            of->offset = (uint64_t) pos;
             int n = vfs_read(of, buf, count);
             of->offset = old_off;
             regs->eax = (uint32_t) n;
@@ -1858,7 +1859,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             const void* buf = (const void*) regs->ecx;
             uint32_t count = (uint32_t) regs->edx;
             int64_t pos = (int64_t) regs->esi;
-            if (pos > 0xFFFFFFFFLL) { regs->eax = (uint32_t) -EFBIG; break; } /* open_file offsets have 32 bits */
             if (pos < 0) { regs->eax = (uint32_t) -EINVAL; break; }
             int err = validate_user_buffer(buf, count, 0);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
@@ -1866,8 +1866,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) { regs->eax = (uint32_t) -EBADF; break; }
             open_file_t* of = me->fds[fd];
             if (of->type != OPEN_FILE_VNODE || !of->vnode) { regs->eax = (uint32_t) -ESPIPE; break; }
-            uint32_t old_off = of->offset;
-            of->offset = (uint32_t) pos;
+            uint64_t old_off = of->offset;
+            of->offset = (uint64_t) pos;
             int n = vfs_write(of, buf, count);
             of->offset = old_off;
             regs->eax = (uint32_t) n;
@@ -1891,14 +1891,20 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             uint8_t kbuf[512];
             uint32_t total = 0;
-            uint32_t saved_off = me->fds[in_fd]->offset;
-            if (offset_ptr) me->fds[in_fd]->offset = (uint32_t)(*offset_ptr);
+            int problem = 0; /* reported only if nothing was copied; otherwise the next call meets it again */
+            uint64_t saved_off = me->fds[in_fd]->offset;
+            if (offset_ptr) {
+                int64_t from = *offset_ptr;
+                if (from < 0) { regs->eax = (uint32_t) -EINVAL; break; }
+                me->fds[in_fd]->offset = (uint64_t) from;
+            }
             while (total < count) {
                 uint32_t chunk = (count - total > sizeof(kbuf)) ? sizeof(kbuf) : (count - total);
                 int r = vfs_read(me->fds[in_fd], kbuf, chunk);
-                if (r <= 0) break;
+                if (r <= 0) { problem = r; break; }
                 int w = vfs_write(me->fds[out_fd], kbuf, (uint32_t)r);
-                if (w <= 0) break;
+                if (w < r) me->fds[in_fd]->offset -= (uint32_t)(w > 0 ? r - w : r); /* what was not written is not used up */
+                if (w <= 0) { problem = w; break; }
                 total += (uint32_t)w;
                 if (w < r) break;
             }
@@ -1906,7 +1912,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 *offset_ptr = (int64_t)me->fds[in_fd]->offset;
                 me->fds[in_fd]->offset = saved_off;
             }
-            regs->eax = total;
+            regs->eax = total ? total : (uint32_t) problem;
             break;
         }
 
@@ -1963,13 +1969,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
         case SYS_TRUNCATE: {
             const char* path = (const char*) regs->ebx;
-            int32_t length = (int32_t) regs->ecx;
+            int64_t length = (int64_t) regs->ecx;
 
-            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
-                regs->eax = (uint32_t) -EFBIG;
-                break;
-            }
-            if ((int64_t) regs->ecx < 0) {
+            if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
@@ -2007,7 +2009,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 #endif
 
-            ret = vfs_truncate(vn, (uint32_t) length);
+            ret = vfs_truncate(vn, (uint64_t) length);
             vnode_unref(vn);
             regs->eax = (uint32_t) ret;
             break;
@@ -2015,13 +2017,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
         case SYS_FTRUNCATE: {
             int fd = (int) regs->ebx;
-            int32_t length = (int32_t) regs->ecx;
+            int64_t length = (int64_t) regs->ecx;
 
-            if ((int64_t) regs->ecx > 0x7FFFFFFFLL) { /* do not cut the file at the low 32 bits */
-                regs->eax = (uint32_t) -EFBIG;
-                break;
-            }
-            if ((int64_t) regs->ecx < 0) {
+            if (length < 0) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
@@ -2050,7 +2048,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 #endif
 
-            int ret = vfs_truncate(of->vnode, (uint32_t) length);
+            int ret = vfs_truncate(of->vnode, (uint64_t) length);
             regs->eax = (uint32_t) ret;
             break;
         }
@@ -2081,7 +2079,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             while (bytes_written < count) {
                 struct dirent k_ent;
                 memset(&k_ent, 0, sizeof(k_ent));
-                uint32_t prev_off = me->fds[fd]->offset;
+                uint64_t prev_off = me->fds[fd]->offset;
                 int ret = vfs_readdir(me->fds[fd], &k_ent);
                 if (ret <= 0) {
                     if (ret < 0 && bytes_written == 0) {

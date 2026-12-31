@@ -129,7 +129,8 @@ int fs_read_range(const fs_entry_t* entry, uint32_t offset, uint8_t* buffer, uin
 
 #include "vfs.h"
 
-static int myfs_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int myfs_read(vnode_t* node, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     const fs_entry_t* entry = (const fs_entry_t*) node->fs_data;
     return fs_read_range(entry, offset, buf, count);
 }
@@ -171,9 +172,10 @@ static int myfs_dir_lookup(vnode_t* dir, const char* name, vnode_t** out) {
     return 0;
 }
 
-static int myfs_dir_readdir(vnode_t* dir, uint32_t index, struct dirent* dent) {
+static int myfs_dir_readdir(vnode_t* dir, uint64_t index64, struct dirent* dent) {
     (void) dir;
-    if ((int)index >= entry_count) return 0;
+    if (index64 >= (uint64_t)entry_count) return 0;
+    uint32_t index = (uint32_t)index64;
     dent->d_ino = 100 + index;
     dent->d_type = 1;
     dent->d_size = entries[index].size_bytes;

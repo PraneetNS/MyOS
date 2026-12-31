@@ -73,6 +73,14 @@ vnode_t* vnode_alloc(vnode_type_t type, const struct fs_ops* ops, void* data) {
     return 0;
 }
 
+int vfs_readdir_at(vnode_t* dir, uint64_t* pos, struct dirent* entry) {
+    entry->d_next = 0;
+    int rc = dir->ops->readdir(dir, *pos, entry);
+    if (rc <= 0) return rc;
+    *pos = entry->d_next ? entry->d_next : *pos + (uint32_t)rc;
+    return 1;
+}
+
 void vnode_ref(vnode_t* v) {
     if (v->refcount <= 0) fail("reference to a dead vnode", 0);
     v->refcount++;

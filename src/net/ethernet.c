@@ -40,6 +40,11 @@ int ethernet_send(netdev_t* dev, pbuf_t* pbuf, const uint8_t* dst_mac, uint16_t 
         return -1;
     }
 
+#ifdef MYOS_NET_FAULTS
+    /* For tests: what happens when a card or a buffer is busy for a moment */
+    static uint32_t s_sent;
+    if (dev->send && ethertype == ETHERTYPE_IPV4 && !(dev->flags & NETDEV_FLAG_LOOPBACK) && ++s_sent % 40 == 0) return -1;
+#endif
     if (pbuf->len + sizeof(struct eth_hdr) > PBUF_PAYLOAD_SIZE) {
         dev->tx_errors++;
         return -1;

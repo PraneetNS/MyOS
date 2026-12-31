@@ -157,7 +157,8 @@ static int minix_lookup(vnode_t* dir, const char* want, vnode_t** out) {
     }
 }
 
-static int minix_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
+static int minix_readdir(vnode_t* dir, uint64_t index64, struct dirent* e) {
+    FS_POS32(index, index64, 0);
     mxnode_t* d = dir->fs_data;
     minix_t* fs = d->fs;
     if (!S_ISDIR(d->mode)) return -ENOTDIR;
@@ -186,7 +187,8 @@ static int minix_readdir(vnode_t* dir, uint32_t index, struct dirent* e) {
     }
 }
 
-static int minix_read(vnode_t* vn, uint32_t offset, uint8_t* buf, uint32_t count) {
+static int minix_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
+    FS_POS32(offset, offset64, 0);
     mxnode_t* n = vn->fs_data;
     return S_ISDIR(n->mode) ? -EISDIR : read_node(n, offset, buf, count);
 }

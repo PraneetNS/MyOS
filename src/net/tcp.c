@@ -452,6 +452,13 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
 
     const uint8_t* ptr = (const uint8_t*) buf;
     uint32_t remaining = len;
+    int failures = 0;
+    /* What the other side has is never reported as an error: the program would send it a second time */
+#ifdef MYOS_MUTATE_TCP_RESEND
+    #define SENT_OR(error) (error)
+#else
+    #define SENT_OR(error) (ptr != (const uint8_t*) buf ? (int)(ptr - (const uint8_t*) buf) : (error))
+#endif
 
     while (remaining > 0) {
         uint32_t chunk = (remaining > TCP_MSS) ? TCP_MSS : remaining;
@@ -459,7 +466,7 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
         if (sock->inet_data != tcb || tcb->state != TCP_STATE_ESTABLISHED) {
             irq_restore(sf);
             kmutex_unlock(&sock->lock);
-            return -ENOTCONN;
+            return SENT_OR(-ENOTCONN);
         }
         uint32_t seq = tcb->snd_nxt;
         uint32_t expected_ack = seq + chunk;
@@ -472,15 +479,20 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
         irq_restore(sf);
 
         int ret = tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, cur_rcv_nxt, ptr, chunk);
+#ifdef MYOS_MUTATE_TCP_RESEND
         if (ret < 0) {
+#else
+        if (ret < 0 && net_killswitch_active()) {
+#endif
             sf = irq_save();
             if (sock->inet_data == tcb && tcb->snd_nxt == expected_ack) {
                 tcb->snd_nxt = seq;
             }
             irq_restore(sf);
             kmutex_unlock(&sock->lock);
-            return ret;
+            return SENT_OR(ret);
         }
+        /* Any other failure, such as no free buffer for a moment, is like a packet that got lost: it is sent again below */
 
         /* Wait for ACK or retransmit with exponential backoff */
         uint32_t send_tick = timer_get_ticks();
@@ -497,7 +509,10 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
             irq_restore(sf);
 
             if (timer_get_ticks() - send_tick > current_rto) {
-                tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, rtx_ack, ptr, chunk);
+                if (tcp_send_segment(sock, TCP_ACK | TCP_PSH, seq, rtx_ack, ptr, chunk) < 0 && ++failures > 8) {
+                    kmutex_unlock(&sock->lock); /* the network is gone, not only busy */
+                    return SENT_OR(-ETIMEDOUT);
+                }
                 sf = irq_save();
                 if (sock->inet_data == tcb) {
                     tcb->rto_backoff = (tcb->rto_backoff < 8) ? (tcb->rto_backoff * 2) : 16;
@@ -529,13 +544,15 @@ static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
             tcb = (tcp_cb_t*) sock->inet_data;
             if (!tcb || tcb->state != TCP_STATE_ESTABLISHED) {
                 kmutex_unlock(&sock->lock);
-                return -ENOTCONN;
+                return SENT_OR(-ENOTCONN);
             }
         }
 
         ptr += chunk;
         remaining -= chunk;
+        failures = 0;
     }
+    #undef SENT_OR
 
     kmutex_unlock(&sock->lock);
     return (int)len;

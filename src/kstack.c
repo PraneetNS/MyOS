@@ -1,7 +1,9 @@
 #include "kstack.h"
+#include "io.h"
 #include "paging.h"
 #include "pmm.h"
 #include "process.h"
+#include "scheduler.h"
 #include "serial.h"
 #include "string.h"
 
@@ -136,12 +138,25 @@ void kstack_free(int slot) {
 }
 
 size_t kstack_get_hwm(process_t* p) {
-    if (!p || !p->kernel_stack_base) return 0;
+    if (!p) return 0;
     uint8_t* ptr = p->kernel_stack_base;
     size_t unused = 0;
-    while (unused < PROC_KERNEL_STACK_SIZE && ptr[unused] == KSTACK_PAINT_BYTE) {
-        unused++;
+    /* The process can end while we look, which frees its stack. So look at one page at a time without interrupts. */
+    for (size_t end = 4096; ptr && end <= PROC_KERNEL_STACK_SIZE && unused == end - 4096; end += 4096) {
+        uint64_t f = irq_save();
+#ifndef MYOS_MUTATE_PROC_RACE
+        if (p->kernel_stack_base != ptr) {
+            irq_restore(f);
+            return 0;
+        }
+#endif
+        while (unused < end && ptr[unused] == KSTACK_PAINT_BYTE) unused++;
+        irq_restore(f);
+#if defined(MYOS_STRESS) || defined(MYOS_MUTATE_PROC_RACE)
+        if (p != scheduler_current()) scheduler_yield(); /* what the timer does here once in a while */
+#endif
     }
+    if (!ptr) return 0;
     return PROC_KERNEL_STACK_SIZE - unused;
 }
 
