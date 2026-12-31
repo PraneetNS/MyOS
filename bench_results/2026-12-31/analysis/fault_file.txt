@@ -1,0 +1,63 @@
+fault_file
+
+Profile: 1839 samples of all processes; khz=3194664 lost=0 by=counter period=798666
+
+    own  with callees  function
+  36.4%         36.4%  pmm_alloc_frame_[k]
+  12.1%         12.1%  irq11_[k]
+  11.7%         31.0%  kernel_idle_task_[k]
+   6.6%         11.0%  irq_handler_[k]
+   4.3%          4.3%  e1000_irq_[k]
+   4.0%          4.0%  serial_putc_[k]
+   3.8%          3.9%  virtio_blk_irq_[k]
+   3.7%          3.7%  memcpy_[k]
+   3.5%          8.8%  serial_drain_to_tty_[k]
+   2.1%          2.1%  vblk_kick_[k]
+   1.9%          1.9%  memset_[k]
+   1.8%          1.8%  irq15_[k]
+   1.1%         51.1%  r_touch
+   1.0%          5.8%  bcache_read_sectors_[k]
+
+Trace: 63633 events in 648.68 ms
+
+Processor
+   64.9%     421280.4 us  idle
+   31.5%     204476.7 us  bench-fork (170)
+    3.5%      22400.9 us  bench (169)
+    0.0%        288.5 us  trace.elf (168)
+    0.0%         67.2 us  intentd.elf (2)
+    0.0%         67.0 us  memd.elf (5)
+    0.0%         56.6 us  uibridge.elf (4)
+    0.0%         24.3 us  indexd.elf (6)
+    0.0%          8.8 us  /sbin/init (1)
+    0.0%          4.9 us  netd.elf (7)
+    0.0%          1.9 us  myfs (-2)
+
+What                                  count     total us   average us   longest us
+  syscall: wait4                           3    1267617.8    422539.25     648399.9
+  fault: page fault                    16443     604958.4        36.79       5875.3
+  disk: read                            3289     469114.3       142.63       5863.8
+  syscall: poll                            2     399908.9    199954.44     199971.1
+  syscall: nanosleep                       2     399852.9    199926.45     199935.5
+  irq: interrupt 11                     3347      79808.8        23.84        452.6
+  disk: write                             57       8065.6       141.50        259.9
+  syscall: write                          32       5529.5       172.80        269.7
+  syscall: sync                            1       5253.9      5253.89       5253.9
+  disk: flush                              1       4618.2      4618.22       4618.2
+  syscall: writev                          4       1552.8       388.21       1000.2
+  irq: interrupt 0                        40       1209.3        30.23        150.4
+  syscall: munmap                         33        945.9        28.66         51.5
+  syscall: fork                            2        380.6       190.32        199.2
+  syscall: unlink                          1        300.8       300.84        300.8
+  syscall: mmap                           34        191.6         5.63          6.4
+  irq: interrupt 15                     3347         40.1         0.01          0.7
+  syscall: madvise                        64         35.6         0.56          8.9
+  syscall: socket                          3         21.1         7.04          7.3
+  syscall: open                            3         19.6         6.55         11.9
+  syscall: clock_gettime                   6          7.7         1.29          2.2
+  syscall: connect                         3          7.2         2.38          2.6
+  syscall: close                           5          6.8         1.35          1.7
+  syscall: rt_sigprocmask                  7          2.7         0.38          0.4
+  syscall: ioctl                           2          2.3         1.13          1.3
+
+Events: fault 16443, fault_end 16443, irq 6759, irq_end 6759, switch 6710, wake 3357, block 3347, block_end 3347, syscall 227, sysret 218, name 23

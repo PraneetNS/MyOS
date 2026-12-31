@@ -1,0 +1,53 @@
+syscall_null
+
+Profile: 1156 samples of all processes; khz=3194664 lost=0 by=counter period=798666
+
+    own  with callees  function
+  31.7%         31.7%  scheduler_reap_zombie_threads_[k]
+  13.0%         92.0%  syscall
+   9.2%          9.2%  syscall_policy_lookup_[k]
+   8.9%          8.9%  kmutex_assert_none_held_by_[k]
+   8.0%         85.6%  syscall_entry_[k]
+   6.7%          6.7%  process_table_entry_[k]
+   6.2%          6.2%  serial_putc_[k]
+   5.4%         63.9%  dispatch_[k]
+   2.3%          2.3%  scheduler_current_[k]
+   1.9%         58.1%  syscall_handler_internal_[k]
+   1.3%          1.3%  agent_killswitch_check_deferred_[k]
+   1.3%          1.3%  in_interrupt_[k]
+   1.0%          1.0%  signal_has_deliverable_[k]
+   0.6%          0.6%  __syscall_ret
+
+Trace: 524288 events in 160.80 ms, 423930 older ones were lost
+
+Processor
+   82.4%     132429.5 us  bench-fork (356)
+    8.8%      14215.8 us  idle
+    8.7%      14048.4 us  bench (355)
+    0.0%         46.5 us  trace.elf (354)
+    0.0%         21.1 us  uibridge.elf (4)
+    0.0%         14.8 us  intentd.elf (2)
+    0.0%          9.1 us  memd.elf (5)
+    0.0%          7.8 us  indexd.elf (6)
+    0.0%          4.8 us  netd.elf (7)
+
+What                                  count     total us   average us   longest us
+  syscall: getppid                    262045      87811.4         0.34        950.7
+  syscall: sync                            1      14496.4     14496.36      14496.4
+  disk: flush                              1      13014.3     13014.27      13014.3
+  syscall: writev                          3       1552.9       517.62       1077.1
+  disk: write                              6       1397.0       232.83        305.9
+  irq: interrupt 0                        16        488.5        30.53         51.7
+  irq: interrupt 11                        7        279.6        39.94         69.4
+  fault: page fault                       16        109.2         6.82         12.3
+  syscall: socket                          1          7.7         7.67          7.7
+  syscall: open                            1          4.1         4.12          4.1
+  syscall: close                           2          3.8         1.90          2.3
+  syscall: connect                         1          2.8         2.77          2.8
+  syscall: munmap                          1          2.7         2.74          2.7
+  syscall: clock_gettime                   2          2.2         1.11          1.7
+  syscall: ioctl                           1          1.5         1.49          1.5
+  syscall: lseek                           1          1.0         1.00          1.0
+  irq: interrupt 15                        7          0.2         0.03          0.0
+
+Events: syscall 262067, sysret 262061, irq 30, irq_end 30, switch 25, name 17, fault 16, fault_end 16, wake 12, block 7, block_end 7
