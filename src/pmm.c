@@ -14,7 +14,8 @@
 #define MAX_SUPPORTED_RAM_BYTES CONFIG_MAX_RAM
 #define MAX_FRAMES (MAX_SUPPORTED_RAM_BYTES / FRAME_SIZE)
 
-static uint8_t frame_bitmap[MAX_FRAMES / 8];
+static uint8_t frame_bitmap[MAX_FRAMES / 8] __attribute__((aligned(8)));
+static uint64_t first_free = 0; /* no frame below this one is free */
 static uint16_t* frame_refcount = 0;
 static uint8_t* frame_owner = 0;
 _Static_assert(MAX_AGENTS <= UINT8_MAX, "agent IDs must fit in the frame owner table");
@@ -47,8 +48,33 @@ void pmm_set_emergency(int on) {
 }
 
 static inline void bitmap_set(uint64_t frame)   { frame_bitmap[frame / 8] |=  (1 << (frame % 8)); }
-static inline void bitmap_clear(uint64_t frame) { frame_bitmap[frame / 8] &= ~(1 << (frame % 8)); }
+static inline void bitmap_clear(uint64_t frame) {
+    frame_bitmap[frame / 8] &= ~(1 << (frame % 8));
+    if (frame < first_free) first_free = frame;
+}
 static inline int  bitmap_test(uint64_t frame)  { return frame_bitmap[frame / 8] & (1 << (frame % 8)); }
+
+/* The first free frame from here on, or a number above `last` */
+static uint64_t next_free(uint64_t frame, uint64_t last) {
+    typedef uint64_t __attribute__((may_alias)) word_t;
+    while (frame <= last) {
+        uint64_t free_here = ~((const word_t*)frame_bitmap)[frame / 64] & (~0ULL << (frame % 64));
+        if (free_here) return (frame & ~63ULL) + (uint64_t)__builtin_ctzll(free_here);
+        frame = (frame & ~63ULL) + 64;
+    }
+    return frame;
+}
+
+/* The caller has interrupts off and has checked that there is enough. Returns 0 if there is none up to `last`. */
+static uint64_t take_frame(uint64_t last) {
+    uint64_t frame = next_free(first_free, last);
+    if (frame > last) return 0;
+    first_free = frame + 1;
+    bitmap_set(frame);
+    if (frame_refcount) frame_refcount[frame] = 1;
+    free_frames--;
+    return frame * FRAME_SIZE;
+}
 
 static void mark_region_free(uint64_t base, uint64_t len) {
     uint64_t start_frame = base / FRAME_SIZE;
@@ -201,17 +227,9 @@ uint64_t pmm_alloc_frame(void) {
         irq_restore(flags);
         return 0;
     }
-    for (uint64_t frame = 0; frame <= highest_frame; frame++) {
-        if (!bitmap_test(frame)) {
-            bitmap_set(frame);
-            if (frame_refcount) frame_refcount[frame] = 1;
-            free_frames--;
-            irq_restore(flags);
-            return frame * FRAME_SIZE;
-        }
-    }
+    uint64_t phys = take_frame(highest_frame);
     irq_restore(flags);
-    return 0; /* out of memory */
+    return phys;
 }
 
 uint64_t pmm_alloc_agent_frame(int agent_id, const char* detail) {
@@ -246,17 +264,9 @@ uint64_t pmm_alloc_frame_low(void) {
     uint64_t limit_frame = (4ULL * 1024ULL * 1024ULL * 1024ULL) / FRAME_SIZE;
     if (limit_frame > highest_frame) limit_frame = highest_frame;
 
-    for (uint64_t frame = 0; frame <= limit_frame; frame++) {
-        if (!bitmap_test(frame)) {
-            bitmap_set(frame);
-            if (frame_refcount) frame_refcount[frame] = 1;
-            free_frames--;
-            irq_restore(flags);
-            return frame * FRAME_SIZE;
-        }
-    }
+    uint64_t phys = take_frame(limit_frame);
     irq_restore(flags);
-    return 0;
+    return phys;
 }
 
 uint64_t pmm_alloc_contiguous_frames(size_t count) {
@@ -271,7 +281,7 @@ uint64_t pmm_alloc_contiguous_frames(size_t count) {
     uint64_t consecutive = 0;
     uint64_t start_frame = 0;
 
-    for (uint64_t frame = 0; frame <= highest_frame; frame++) {
+    for (uint64_t frame = next_free(first_free, highest_frame); frame <= highest_frame; frame++) {
         if (!bitmap_test(frame)) {
             if (consecutive == 0) {
                 start_frame = frame;
@@ -288,6 +298,7 @@ uint64_t pmm_alloc_contiguous_frames(size_t count) {
             }
         } else {
             consecutive = 0;
+            frame = next_free(frame, highest_frame) - 1;
         }
     }
     irq_restore(flags);
