@@ -66,13 +66,20 @@ int tty_is_canonical(tty_t* tty) {
     return (tty->termios.c_lflag & ICANON) != 0;
 }
 
-static void tty_emit_char(tty_t* tty, char c) {
+static void tty_put_char(tty_t* tty, char c) {
     if (tty && tty->output_char) {
         tty->output_char(tty, c);
         return;
     }
     terminal_putchar(c);
-    serial_putc(c);
+    serial_out(c); /* the caller has interrupts off and ends with serial_out_end() */
+}
+
+static void tty_emit_char(tty_t* tty, char c) {
+    const uint64_t f = irq_save();
+    tty_put_char(tty, c);
+    serial_out_end();
+    irq_restore(f);
 }
 
 static void tty_echo_char(tty_t* tty, char c) {
@@ -348,14 +355,17 @@ int tty_write(tty_t* tty, const char* buf, uint32_t count) {
             char c = kbuf[j];
             if (tty && (tty->termios.c_oflag & OPOST)) {
                 if (c == '\n' && (tty->termios.c_oflag & ONLCR)) {
-                    tty_emit_char(tty, '\r');
-                    tty_emit_char(tty, '\n');
+                    tty_put_char(tty, '\r');
+                    tty_put_char(tty, '\n');
                     continue;
                 }
             }
-            tty_emit_char(tty, c);
+            tty_put_char(tty, c);
         }
-        if (!tty || !tty->output_char) irq_restore(f);
+        if (!tty || !tty->output_char) {
+            serial_out_end();
+            irq_restore(f);
+        }
     }
     return (int) count;
 }

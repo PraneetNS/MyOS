@@ -10,6 +10,8 @@
 
 void serial_init(void);
 void serial_putc(char c);
+void serial_out(char c);        /* the same for many, then serial_out_end(), all with interrupts off */
+void serial_out_end(void);
 void serial_puts(const char* s);
 void serial_printf(const char* fmt, ...);
 #if CONFIG_VERBOSE

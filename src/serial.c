@@ -30,6 +30,9 @@ static void serial_callback(struct registers* regs) {
     serial_drain_to_tty();
 }
 
+static char s_out[16];
+static uint32_t s_out_max = 1;
+
 void serial_init(void) {
     outb(COM1 + 1, 0x00);    /* Disable all interrupts initially */
     outb(COM1 + 3, 0x80);    /* Enable DLAB (set baud rate divisor) */
@@ -38,6 +41,7 @@ void serial_init(void) {
     outb(COM1 + 3, 0x03);    /* 8 bits, no parity, one stop bit (8N1) */
     outb(COM1 + 2, 0x07);    /* Enable 16-byte FIFO, clear, 1-byte trigger for max RX headroom */
     outb(COM1 + 4, 0x0B);    /* IRQs enabled, RTS/DSR set */
+    if ((inb(COM1 + 2) & 0xC0) == 0xC0) s_out_max = sizeof(s_out); /* its buffer works */
 }
 
 void serial_install_irq(void) {
@@ -66,6 +70,30 @@ void serial_putc(char c) {
     }
     while (serial_is_transmit_empty() == 0);
     outb(COM1, c);
+}
+
+/*
+ * For more than one character: a chip with a buffer takes 16 at a time when it says that it is empty, and in a
+ * virtual machine a string of them costs no more than one. serial_out_end() sends the rest. Interrupts are off.
+ */
+static uint32_t s_out_n;
+
+void serial_out_end(void) {
+    if (!s_out_n) return;
+    while (serial_is_transmit_empty() == 0);
+    const char* from = s_out;
+    uint64_t n = s_out_n;
+    asm volatile ("rep outsb" : "+S"(from), "+c"(n) : "d"((uint16_t)COM1) : "memory");
+    s_out_n = 0;
+}
+
+void serial_out(char c) {
+    if (c == '\n') {
+        s_out[s_out_n++] = '\r';
+        if (s_out_n == s_out_max) serial_out_end();
+    }
+    s_out[s_out_n++] = c;
+    if (s_out_n == s_out_max) serial_out_end();
 }
 
 void serial_puts(const char* s) {
@@ -264,14 +292,15 @@ static void log_out_line(void) {
         const uint32_t lost = s_log_lost;
         s_log_lost = 0;
         while (s_log_tail != s_log_head && s_log[s_log_tail++ % LOG_SIZE] != '\n') { } /* the rest of a line without its start */
-        for (const char* t = "[log] too much at once, characters lost: "; *t; t++) serial_putc(*t);
-        print_number(serial_putc, lost, 10, 0, 0, ' ');
-        serial_putc('\n');
+        for (const char* t = "[log] too much at once, characters lost: "; *t; t++) serial_out(*t);
+        print_number(serial_out, lost, 10, 0, 0, ' ');
+        serial_out('\n');
     }
     while (s_log_tail != s_log_head && c != '\n') {
         c = s_log[s_log_tail++ % LOG_SIZE];
-        serial_putc(c);
+        serial_out(c);
     }
+    serial_out_end();
     s_log_drained = timer_get_ticks();
 }
 
@@ -309,10 +338,10 @@ static void (*log_way(const char* fmt, int direct))(char) {
     if (is_last_word(fmt)) s_log_now = 1;
     if (!s_log_now && !direct && scheduler_is_started()) return log_putc;
     while (s_log_tail != s_log_head) log_out_line();
-    return serial_putc;
+    return serial_out;
 }
 #else
-#define log_way(fmt, direct) serial_putc
+#define log_way(fmt, direct) serial_out
 #endif
 
 void (serial_printf)(const char* fmt, ...) {
@@ -321,6 +350,7 @@ void (serial_printf)(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     kvprintf(log_way(fmt, 0), fmt, args);
+    serial_out_end();
     va_end(args);
 
     irq_restore(saved_eflags);
@@ -328,7 +358,7 @@ void (serial_printf)(const char* fmt, ...) {
 
 static void kprint_char(char c) {
     terminal_putchar(c);
-    serial_putc(c);
+    serial_out(c);
 }
 
 void kprintf(const char* fmt, ...) {
@@ -338,6 +368,7 @@ void kprintf(const char* fmt, ...) {
     va_start(args, fmt);
     (void)log_way(fmt, 1);
     kvprintf(kprint_char, fmt, args);
+    serial_out_end();
     va_end(args);
 
     irq_restore(saved_eflags);
@@ -347,6 +378,7 @@ void kvprintf_all(const char* fmt, va_list args) {
     uint64_t flags = irq_save();
     (void)log_way(fmt, 1);
     kvprintf(kprint_char, fmt, args);
+    serial_out_end();
     irq_restore(flags);
 }
 
