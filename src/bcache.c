@@ -41,6 +41,8 @@ static uint32_t       s_base_pages = 0;      /* those that stay */
 static uint32_t       s_num_pages = 0;       /* entries of s_frames in use */
 static uint32_t       s_max_pages = 0;
 static uint32_t       s_extra_pages = 0;     /* frames on top of the first ones, right now */
+static uint8_t*       s_meta_pages = NULL;   /* how many of the 16 frames that each description frame covers are there */
+static uint32_t       s_extra_meta = 0;      /* description frames on top of the first ones */
 static uint32_t       s_gone_page = 0;       /* first of the list of gone frames, + 1 */
 #define FRAME_GONE    0x80000000U
 static uint32_t       s_configured_kb = 0;
@@ -66,7 +68,6 @@ static uint64_t       bcache_bypass_sectors = 0;
 /* Sequential read-ahead tracking */
 static uint32_t       s_last_miss_end = 0;
 static uint32_t       s_seq_streak = 0;
-static uint32_t       s_stream = 0;    /* sectors in a row that were read around the cache or could have been */
 
 static inline bcache_meta_t* meta(int32_t slot) {
     return &s_meta_frames[(uint32_t)slot / META_PER_FRAME][(uint32_t)slot % META_PER_FRAME];
@@ -178,11 +179,13 @@ static int32_t add_page(uint64_t phys) {
         if (!frame) { pmm_free_frame(phys); return -1; }
         memset(P2V(frame), 0, FRAME_SIZE);
         s_meta_frames[page * 8U / META_PER_FRAME] = (bcache_meta_t*) P2V(frame);
+        s_extra_meta++;
     }
     if (s_gone_page) s_gone_page = s_frames[page] & ~FRAME_GONE;
     else s_num_pages++;
     s_frames[page] = (uint32_t)(phys / FRAME_SIZE);
     s_extra_pages++;
+    s_meta_pages[page * 8U / META_PER_FRAME]++;
     return (int32_t)(page * 8U);
 }
 
@@ -245,16 +248,18 @@ void bcache_init(void) {
     const size_t meta_bytes = (s_max_pages * 8U / META_PER_FRAME + 1U) * sizeof(bcache_meta_t*);
     s_meta_frames = (bcache_meta_t**) kmalloc(meta_bytes);
     s_frames = (uint32_t*) kmalloc(s_max_pages * sizeof(uint32_t));
+    s_meta_pages = (uint8_t*) kmalloc(s_max_pages * 8U / META_PER_FRAME + 1U);
     s_hash_head = (int32_t*) kmalloc(s_hash_buckets * sizeof(int32_t));
     s_io_buf = (uint8_t*) kmalloc(BLKDEV_MAX_SECTORS * BCACHE_BLOCK_SIZE);
     s_evict_buf = (uint8_t*) kmalloc(BCACHE_EVICT_SECTORS * BCACHE_BLOCK_SIZE);
     s_dirty_slots = (uint32_t*) kmalloc(sizeof(uint32_t) * DIRTY_SLOTS);
-    if (!s_meta_frames || !s_frames || !s_hash_head || !s_io_buf || !s_evict_buf || !s_dirty_slots) {
+    if (!s_meta_frames || !s_meta_pages || !s_frames || !s_hash_head || !s_io_buf || !s_evict_buf || !s_dirty_slots) {
         kprintf("[bcache] no memory\n");
         s_io_buf = NULL;
         return;
     }
     memset(s_meta_frames, 0, meta_bytes);
+    memset(s_meta_pages, 0, s_max_pages * 8U / META_PER_FRAME + 1U);
     for (uint32_t i = 0; i < s_hash_buckets; i++) s_hash_head[i] = -1;
 
     s_lru_head = -1;
@@ -262,7 +267,7 @@ void bcache_init(void) {
     s_num_pages = s_extra_pages = s_gone_page = s_ndirty = 0;
     while (s_num_pages < first_pages && add_page(pmm_alloc_frame()) >= 0) { }
     s_base_pages = s_num_pages;
-    s_extra_pages = 0;
+    s_extra_pages = s_extra_meta = 0;
     s_free_next = 0;
     s_free_end = (int32_t)(s_base_pages * 8U);
     s_last_miss_end = 0;
@@ -276,7 +281,17 @@ void bcache_init(void) {
 }
 
 #if CONFIG_BCACHE_GROW_SHARE
-uint32_t bcache_reclaimable(void) { return s_extra_pages; }
+uint32_t bcache_reclaimable(void) { return s_extra_pages + s_extra_meta; }
+
+/* The last frame of the 16 that description frame `m` covers is gone */
+static int drop_meta(uint32_t m) {
+    bcache_meta_t* const all = s_meta_frames[m];
+    for (uint32_t k = 0; k < META_PER_FRAME; k++) if (all[k].listed) return 0; /* write_dirty() will look at it */
+    s_meta_frames[m] = NULL;
+    s_extra_meta--;
+    pmm_free_frame(V2P(all));
+    return 1;
+}
 
 /*
  * Gives back frames whose blocks are all on the disk, those that were not used for the longest time first.
@@ -308,6 +323,7 @@ uint32_t bcache_reclaim(uint32_t want) {
             s_extra_pages--;
             got++;
             pmm_free_frame(phys);
+            if (--s_meta_pages[page * 8U / META_PER_FRAME] == 0) got += (uint32_t)drop_meta(page * 8U / META_PER_FRAME);
         }
         slot = next;
     }
@@ -389,7 +405,16 @@ static void insert_clean_block(uint32_t lba, const uint8_t* data) {
     enter_block(slot, lba, 0);
 }
 
+/* How large a file may be so that all of it is kept: larger ones would push everything else out */
+uint32_t bcache_keep_limit(void) {
+    return s_max_pages > s_base_pages ? s_max_pages * (FRAME_SIZE / 2U) : 0;
+}
+
 int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
+    return bcache_read_file(lba, count, out, 0);
+}
+
+int bcache_read_file(uint32_t lba, uint32_t count, uint8_t* out, int keep) {
     if (!out || count == 0) return 0;
     if (!s_io_buf) return -1;
 
@@ -428,10 +453,8 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
                 kmutex_unlock(&bcache_mutex);
                 return -1;
             }
-            s_stream = cur_lba == s_last_miss_end ? s_stream + miss_cnt : miss_cnt;
             s_last_miss_end = cur_lba + miss_cnt;
-            /* A file that fits is kept, a longer stream would only push everything else out */
-            if (s_max_pages > s_base_pages && s_stream <= s_max_pages * 4U) {
+            if (keep) {
                 for (uint32_t k = 0; k < miss_cnt; k++)
                     insert_clean_block(cur_lba + k, out + (i + k) * BCACHE_BLOCK_SIZE);
             }

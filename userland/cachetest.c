@@ -66,12 +66,12 @@ static void verify(const char* path, uint32_t seed, int blocks) {
 
 int main(void) {
     const long total = meminfo("MemTotal:"), free_before = meminfo("MemFree:");
-    const int blocks = (int)(total / 5 / 64); /* a fifth of the memory */
+    const int blocks = (int)(total / 9 / 64); /* larger files are not kept as a whole */
     put("/home/cache.a", 1, blocks);
     verify("/home/cache.a", 1, blocks);
     verify("/home/cache.a", 1, blocks);
     const long cached = meminfo("Cached:"), free_full = meminfo("MemFree:");
-    if (cached < total / 8) fail("the cache did not grow", cached, total);
+    if (cached < total / 10) fail("the cache did not grow", cached, total);
     if (free_before - free_full > total / 32) fail("the cache counts as used memory", free_before, free_full);
 
     const pid_t files = fork();

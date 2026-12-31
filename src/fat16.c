@@ -1115,7 +1115,7 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
                 run_secs += add;
             }
 
-            if (bcache_read_sectors(start_lba, run_secs, buf + done) != 0) break;
+            if (bcache_read_file(start_lba, run_secs, buf + done, node->size <= bcache_keep_limit()) != 0) break;
             uint32_t bytes_read = run_secs * 512;
             done += bytes_read;
 

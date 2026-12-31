@@ -28,6 +28,9 @@ void bcache_get_ext_stats(uint64_t* evictions, uint64_t* bypass_sectors);
 void bcache_reset_stats(void);
 uint32_t bcache_size_kb(void);
 
+/* Part of a file. Large pieces go around the cache unless `keep` is set, see bcache_keep_limit(). */
+int bcache_read_file(uint32_t lba, uint32_t count, uint8_t* out, int keep);
+uint32_t bcache_keep_limit(void);   /* bytes */
 int bcache_read_word(uint32_t lba, uint32_t offset, uint32_t* word);
 
 #if CONFIG_BCACHE_GROW_SHARE
