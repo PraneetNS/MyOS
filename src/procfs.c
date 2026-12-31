@@ -169,7 +169,7 @@ static int procfs_read_helper(const char* text, int len, uint32_t offset, uint8_
 static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
     FS_POS32(offset, offset64, 0);
     (void) vn;
-    char text[768];
+    char text[832];
     int pos = 0;
     uint32_t total_frames = pmm_total_count();
     uint32_t free_frames  = pmm_free_frame_count();
@@ -183,6 +183,8 @@ static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint3
     append_uint(text, &pos, sizeof(text), total_kb);
     append_str(text, &pos, sizeof(text), " kB\nMemFree:        ");
     append_uint(text, &pos, sizeof(text), free_kb);
+    append_str(text, &pos, sizeof(text), " kB\nCached:         ");
+    append_uint(text, &pos, sizeof(text), bcache_reclaimable() * 4U);
     append_str(text, &pos, sizeof(text), " kB\nFramesTotal:    ");
     append_uint(text, &pos, sizeof(text), total_frames);
     append_str(text, &pos, sizeof(text), "\nFramesFree:     ");

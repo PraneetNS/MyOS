@@ -5,12 +5,20 @@
 #include "kheap.h"
 #include "kmutex.h"
 #include "serial.h"
+#include "vga.h"
+#include "io.h"
 #include <string.h>
 
-#define BCACHE_HASH_BUCKETS  CONFIG_BCACHE_BUCKETS
-#define BCACHE_HASH_MASK     (BCACHE_HASH_BUCKETS - 1U)
-#define BCACHE_MAX_BLOCKS    ((BCACHE_MAX_KB * 1024U) / BCACHE_BLOCK_SIZE)
-#define BCACHE_MAX_PAGES     (BCACHE_MAX_BLOCKS / 8U)
+/*
+ * Blocks of 512 bytes, eight in a frame. The first frames are there from the start and stay. More come one by one
+ * as they are needed, up to a share of the RAM, and go back when frames get short, see bcache_reclaim().
+ *
+ * That can happen at any moment, also while somebody holds the lock and waits for the disk or for the memory of a
+ * program. So the lists change only with interrupts off, and the block that is being copied is marked in s_pin.
+ */
+#define BCACHE_HASH_MASK     (s_hash_buckets - 1U)
+#define META_PER_FRAME       128U    /* descriptions of the blocks of 16 frames in one frame */
+#define DIRTY_MAX            4096U   /* 2 MB at most wait to be written, so that a crash cannot cost more */
 #define BCACHE_EVICT_SECTORS (BLKDEV_MAX_SECTORS < 32U ? BLKDEV_MAX_SECTORS : 32U)
 
 typedef struct {
@@ -21,22 +29,32 @@ typedef struct {
     int32_t  lru_next;
     uint8_t  valid;
     uint8_t  dirty;
+    uint8_t  listed;     /* in s_dirty_slots */
 } bcache_meta_t;
+_Static_assert(sizeof(bcache_meta_t) * META_PER_FRAME <= FRAME_SIZE, "descriptions do not fit");
 
-static bcache_meta_t* s_meta = NULL;
-static uint8_t*       s_pages[BCACHE_MAX_PAGES];
-static int32_t        s_hash_head[BCACHE_HASH_BUCKETS];
-static uint32_t       s_num_blocks = 0;
-static uint32_t       s_num_pages = 0;
+static bcache_meta_t** s_meta_frames = NULL; /* NULL as long as none of its blocks was used */
+static uint32_t*      s_frames = NULL;       /* frame numbers; for a frame that is gone FRAME_GONE + the next such */
+static int32_t*       s_hash_head = NULL;
+static uint32_t       s_hash_buckets = 0;
+static uint32_t       s_base_pages = 0;      /* those that stay */
+static uint32_t       s_num_pages = 0;       /* entries of s_frames in use */
+static uint32_t       s_max_pages = 0;
+static uint32_t       s_extra_pages = 0;     /* frames on top of the first ones, right now */
+static uint32_t       s_gone_page = 0;       /* first of the list of gone frames, + 1 */
+#define FRAME_GONE    0x80000000U
 static uint32_t       s_configured_kb = 0;
 
 static int32_t        s_lru_head = -1; /* Most recently used */
 static int32_t        s_lru_tail = -1; /* Least recently used */
-static int32_t        s_free_next = 0; /* Bump index for never-used slots */
+static int32_t        s_free_next = 0; /* unused blocks: from here */
+static int32_t        s_free_end = 0;  /* to here */
 
 static uint8_t*       s_io_buf = NULL;    /* 128 KB staging buffer for multi-sector DMA */
 static uint8_t*       s_evict_buf = NULL; /* 16 KB buffer for dirty victim eviction (separate from s_io_buf) */
 static uint32_t*      s_dirty_slots = NULL;
+static int32_t        s_pin = -1;      /* the holder of the lock works with this block */
+static uint32_t       s_ndirty = 0;    /* entries, some of which may be written already */
 
 static kmutex_t       bcache_mutex;
 static uint64_t       bcache_hits = 0;
@@ -48,9 +66,14 @@ static uint64_t       bcache_bypass_sectors = 0;
 /* Sequential read-ahead tracking */
 static uint32_t       s_last_miss_end = 0;
 static uint32_t       s_seq_streak = 0;
+static uint32_t       s_stream = 0;    /* sectors in a row that were read around the cache or could have been */
+
+static inline bcache_meta_t* meta(int32_t slot) {
+    return &s_meta_frames[(uint32_t)slot / META_PER_FRAME][(uint32_t)slot % META_PER_FRAME];
+}
 
 static inline uint8_t* slot_data(int32_t slot) {
-    return s_pages[(uint32_t)slot >> 3] + (((uint32_t)slot & 7U) * BCACHE_BLOCK_SIZE);
+    return (uint8_t*) P2V((uint64_t)s_frames[(uint32_t)slot >> 3] * FRAME_SIZE) + (((uint32_t)slot & 7U) * BCACHE_BLOCK_SIZE);
 }
 
 void bcache_configure_kb(uint32_t kb) {
@@ -62,7 +85,7 @@ void bcache_configure_kb(uint32_t kb) {
 }
 
 uint32_t bcache_size_kb(void) {
-    return (s_num_blocks * BCACHE_BLOCK_SIZE) / 1024U;
+    return (s_base_pages + s_extra_pages) * (FRAME_SIZE / 1024U);
 }
 
 void bcache_get_stats(uint64_t* hits, uint64_t* misses) {
@@ -84,20 +107,20 @@ void bcache_reset_stats(void) {
 }
 
 static void lru_remove(int32_t slot) {
-    int32_t p = s_meta[slot].lru_prev;
-    int32_t n = s_meta[slot].lru_next;
-    if (p >= 0) s_meta[p].lru_next = n;
+    int32_t p = meta(slot)->lru_prev;
+    int32_t n = meta(slot)->lru_next;
+    if (p >= 0) meta(p)->lru_next = n;
     else if (s_lru_head == slot) s_lru_head = n;
-    if (n >= 0) s_meta[n].lru_prev = p;
+    if (n >= 0) meta(n)->lru_prev = p;
     else if (s_lru_tail == slot) s_lru_tail = p;
-    s_meta[slot].lru_prev = -1;
-    s_meta[slot].lru_next = -1;
+    meta(slot)->lru_prev = -1;
+    meta(slot)->lru_next = -1;
 }
 
 static void lru_push_head(int32_t slot) {
-    s_meta[slot].lru_prev = -1;
-    s_meta[slot].lru_next = s_lru_head;
-    if (s_lru_head >= 0) s_meta[s_lru_head].lru_prev = slot;
+    meta(slot)->lru_prev = -1;
+    meta(slot)->lru_next = s_lru_head;
+    if (s_lru_head >= 0) meta(s_lru_head)->lru_prev = slot;
     else s_lru_tail = slot;
     s_lru_head = slot;
 }
@@ -109,22 +132,22 @@ static void lru_touch(int32_t slot) {
 }
 
 static void hash_remove(int32_t slot) {
-    uint32_t b = s_meta[slot].lba & BCACHE_HASH_MASK;
-    int32_t p = s_meta[slot].hash_prev;
-    int32_t n = s_meta[slot].hash_next;
-    if (p >= 0) s_meta[p].hash_next = n;
+    uint32_t b = meta(slot)->lba & BCACHE_HASH_MASK;
+    int32_t p = meta(slot)->hash_prev;
+    int32_t n = meta(slot)->hash_next;
+    if (p >= 0) meta(p)->hash_next = n;
     else if (s_hash_head[b] == slot) s_hash_head[b] = n;
-    if (n >= 0) s_meta[n].hash_prev = p;
-    s_meta[slot].hash_prev = -1;
-    s_meta[slot].hash_next = -1;
+    if (n >= 0) meta(n)->hash_prev = p;
+    meta(slot)->hash_prev = -1;
+    meta(slot)->hash_next = -1;
 }
 
 static void hash_insert(int32_t slot) {
-    uint32_t b = s_meta[slot].lba & BCACHE_HASH_MASK;
+    uint32_t b = meta(slot)->lba & BCACHE_HASH_MASK;
     int32_t head = s_hash_head[b];
-    s_meta[slot].hash_prev = -1;
-    s_meta[slot].hash_next = head;
-    if (head >= 0) s_meta[head].hash_prev = slot;
+    meta(slot)->hash_prev = -1;
+    meta(slot)->hash_next = head;
+    if (head >= 0) meta(head)->hash_prev = slot;
     s_hash_head[b] = slot;
 }
 
@@ -132,12 +155,68 @@ static int32_t find_slot(uint32_t lba) {
     uint32_t b = lba & BCACHE_HASH_MASK;
     int32_t cur = s_hash_head[b];
     while (cur >= 0) {
-        if (s_meta[cur].valid && s_meta[cur].lba == lba) {
+        if (meta(cur)->valid && meta(cur)->lba == lba) {
             return cur;
         }
-        cur = s_meta[cur].hash_next;
+        cur = meta(cur)->hash_next;
     }
     return -1;
+}
+
+/* The entry s_dirty_slots needs: one write call can make up to 63 more blocks dirty after the limit was looked at */
+#define DIRTY_SLOTS (DIRTY_MAX + 64U)
+
+/* Takes a frame in, returns the number of its first block or -1 */
+static int32_t add_page(uint64_t phys) {
+    if (!phys) return -1;
+    uint32_t page;
+    for (;;) {
+        page = s_gone_page ? s_gone_page - 1U : s_num_pages;
+        if (page >= s_max_pages) { pmm_free_frame(phys); return -1; }
+        if (s_meta_frames[page * 8U / META_PER_FRAME]) break;
+        const uint64_t frame = pmm_alloc_frame(); /* this can take frames away from us: look again */
+        if (!frame) { pmm_free_frame(phys); return -1; }
+        memset(P2V(frame), 0, FRAME_SIZE);
+        s_meta_frames[page * 8U / META_PER_FRAME] = (bcache_meta_t*) P2V(frame);
+    }
+    if (s_gone_page) s_gone_page = s_frames[page] & ~FRAME_GONE;
+    else s_num_pages++;
+    s_frames[page] = (uint32_t)(phys / FRAME_SIZE);
+    s_extra_pages++;
+    return (int32_t)(page * 8U);
+}
+
+/* The block with this sector becomes the last one to go, and stays where it is until unpin() */
+static int32_t find_and_pin(uint32_t lba) {
+    const uint64_t f = irq_save();
+    const int32_t slot = find_slot(lba);
+    if (slot >= 0) {
+        lru_touch(slot);
+        s_pin = slot;
+    }
+    irq_restore(f);
+    return slot;
+}
+
+static inline void unpin(void) { s_pin = -1; }
+
+static int is_cached(uint32_t lba) {
+    const uint64_t f = irq_save();
+    const int32_t slot = find_slot(lba);
+    irq_restore(f);
+    return slot >= 0;
+}
+
+/* A block from pick_victim() that has its contents by now */
+static void enter_block(int32_t slot, uint32_t lba, int dirty) {
+    const uint64_t f = irq_save();
+    meta(slot)->lba = lba;
+    meta(slot)->valid = 1;
+    meta(slot)->dirty = (uint8_t)dirty;
+    hash_insert(slot);
+    lru_push_head(slot);
+    unpin();
+    irq_restore(f);
 }
 
 void bcache_init(void) {
@@ -154,110 +233,163 @@ void bcache_init(void) {
     if (target_kb < BCACHE_MIN_KB) target_kb = BCACHE_MIN_KB;
     if (target_kb > BCACHE_MAX_KB) target_kb = BCACHE_MAX_KB;
 
-    uint32_t target_pages = target_kb / 4U;
-    if (target_pages > BCACHE_MAX_PAGES) target_pages = BCACHE_MAX_PAGES;
+    const uint32_t first_pages = target_kb / 4U;
+    s_max_pages = first_pages;
+#if CONFIG_BCACHE_GROW_SHARE
+    const uint64_t share = pmm_total_count() / CONFIG_BCACHE_GROW_SHARE;
+    if (!s_configured_kb && share > s_max_pages) s_max_pages = share < 1048576U ? (uint32_t)share : 1048576U;
+#endif
+    s_hash_buckets = CONFIG_BCACHE_BUCKETS;
+    while (s_hash_buckets < s_max_pages * 2U) s_hash_buckets *= 2U;
 
-    s_num_pages = 0;
-    for (uint32_t i = 0; i < target_pages; i++) {
-        uint64_t phys = pmm_alloc_frame();
-        if (!phys) break;
-        s_pages[s_num_pages] = (uint8_t*) P2V(phys);
-        s_num_pages++;
-    }
-    s_num_blocks = s_num_pages * 8U;
-
-    s_meta = (bcache_meta_t*) kmalloc(sizeof(bcache_meta_t) * s_num_blocks);
+    const size_t meta_bytes = (s_max_pages * 8U / META_PER_FRAME + 1U) * sizeof(bcache_meta_t*);
+    s_meta_frames = (bcache_meta_t**) kmalloc(meta_bytes);
+    s_frames = (uint32_t*) kmalloc(s_max_pages * sizeof(uint32_t));
+    s_hash_head = (int32_t*) kmalloc(s_hash_buckets * sizeof(int32_t));
     s_io_buf = (uint8_t*) kmalloc(BLKDEV_MAX_SECTORS * BCACHE_BLOCK_SIZE);
     s_evict_buf = (uint8_t*) kmalloc(BCACHE_EVICT_SECTORS * BCACHE_BLOCK_SIZE);
-    s_dirty_slots = (uint32_t*) kmalloc(sizeof(uint32_t) * s_num_blocks);
-
-    for (uint32_t i = 0; i < BCACHE_HASH_BUCKETS; i++) {
-        s_hash_head[i] = -1;
+    s_dirty_slots = (uint32_t*) kmalloc(sizeof(uint32_t) * DIRTY_SLOTS);
+    if (!s_meta_frames || !s_frames || !s_hash_head || !s_io_buf || !s_evict_buf || !s_dirty_slots) {
+        kprintf("[bcache] no memory\n");
+        s_io_buf = NULL;
+        return;
     }
-    for (uint32_t i = 0; i < s_num_blocks; i++) {
-        s_meta[i].lba = 0;
-        s_meta[i].hash_next = -1;
-        s_meta[i].hash_prev = -1;
-        s_meta[i].lru_prev = -1;
-        s_meta[i].lru_next = -1;
-        s_meta[i].valid = 0;
-        s_meta[i].dirty = 0;
-    }
+    memset(s_meta_frames, 0, meta_bytes);
+    for (uint32_t i = 0; i < s_hash_buckets; i++) s_hash_head[i] = -1;
 
     s_lru_head = -1;
     s_lru_tail = -1;
+    s_num_pages = s_extra_pages = s_gone_page = s_ndirty = 0;
+    while (s_num_pages < first_pages && add_page(pmm_alloc_frame()) >= 0) { }
+    s_base_pages = s_num_pages;
+    s_extra_pages = 0;
     s_free_next = 0;
+    s_free_end = (int32_t)(s_base_pages * 8U);
     s_last_miss_end = 0;
     s_seq_streak = 0;
     bcache_hits = 0;
     bcache_misses = 0;
     bcache_ra_sectors = 0;
 
-    serial_printf("[bcache] Initialized %u KB (%u x 512B blocks, hash=%u buckets, read-ahead enabled)\n",
-                  bcache_size_kb(), s_num_blocks, BCACHE_HASH_BUCKETS);
+    serial_printf("[bcache] Initialized %u KB, can grow to %u KB (blocks of 512 B, hash=%u buckets, read-ahead enabled)\n",
+                  bcache_size_kb(), s_max_pages * 4U, s_hash_buckets);
 }
 
-static int32_t pick_victim(void) {
-    if ((uint32_t)s_free_next < s_num_blocks) {
-        return s_free_next++;
+#if CONFIG_BCACHE_GROW_SHARE
+uint32_t bcache_reclaimable(void) { return s_extra_pages; }
+
+/*
+ * Gives back frames whose blocks are all on the disk, those that were not used for the longest time first.
+ * pmm.c calls this with interrupts off when frames get short. Returns how many.
+ */
+uint32_t bcache_reclaim(uint32_t want) {
+    if (!s_extra_pages) return 0;
+    uint32_t got = 0;
+    int32_t slot = s_lru_tail;
+    for (uint32_t steps = 0; slot >= 0 && got < want && steps < 65536U; steps++) {
+        const uint32_t page = (uint32_t)slot >> 3;
+        const int32_t first = (int32_t)(page * 8U);
+        int32_t next = meta(slot)->lru_prev;
+        int busy = page < s_base_pages || (s_pin >= 0 && (uint32_t)s_pin >> 3 == page) || (s_free_next < s_free_end && (uint32_t)s_free_next >> 3 == page);
+        for (int32_t k = first; k < first + 8 && !busy; k++) busy = meta(k)->valid && meta(k)->dirty;
+        if (!busy) {
+            while (next >= 0 && (uint32_t)next >> 3 == page) next = meta(next)->lru_prev;
+            for (int32_t k = first; k < first + 8; k++) {
+                if (!meta(k)->valid) continue;
+                hash_remove(k);
+                lru_remove(k);
+                meta(k)->valid = 0;
+            }
+            const uint64_t phys = (uint64_t)s_frames[page] * FRAME_SIZE;
+            s_frames[page] = FRAME_GONE | s_gone_page;
+            s_gone_page = page + 1U;
+            s_extra_pages--;
+            got++;
+            pmm_free_frame(phys);
+        }
+        slot = next;
     }
+    return got;
+}
+#endif
+
+/* An unused block, with s_pin on it. enter_block() makes it known. */
+static int32_t pick_victim(void) {
+    uint64_t f = irq_save();
+    if (s_free_next < s_free_end) {
+        s_pin = s_free_next++;
+        irq_restore(f);
+        return s_pin;
+    }
+#if CONFIG_BCACHE_GROW_SHARE
+    if (s_base_pages + s_extra_pages < s_max_pages && pmm_plenty()) {
+        const int32_t first = add_page(pmm_alloc_frame_high());
+        if (first >= 0) {
+            s_free_next = first + 1;
+            s_free_end = first + 8;
+            s_pin = first;
+            irq_restore(f);
+            return first;
+        }
+    }
+#endif
 
     int32_t victim = s_lru_tail;
+    s_pin = victim;
+    irq_restore(f);
     if (victim < 0) return -1;
 
-    if (s_meta[victim].dirty) {
+    if (meta(victim)->dirty) {
         /* Opportunistically coalesce adjacent dirty blocks starting at victim->lba */
-        uint32_t base_lba = s_meta[victim].lba;
+        uint32_t base_lba = meta(victim)->lba;
         int32_t flush_slots[BCACHE_EVICT_SECTORS];
         uint32_t run = 0;
         while (run < BCACHE_EVICT_SECTORS) {
+            uint64_t g = irq_save();
             int32_t sl = (run == 0) ? victim : find_slot(base_lba + run);
-            if (sl < 0 || !s_meta[sl].dirty) break;
+            irq_restore(g);
+            if (sl < 0 || !meta(sl)->dirty) break;
             memcpy(s_evict_buf + run * BCACHE_BLOCK_SIZE, slot_data(sl), BCACHE_BLOCK_SIZE);
             flush_slots[run] = sl;
             run++;
         }
         kmutex_begin_long_op(&bcache_mutex);
         if (blkdev_write(base_lba, run, s_evict_buf) != 0) {
+            unpin();
             return -1;
         }
         for (uint32_t k = 0; k < run; k++) {
-            s_meta[flush_slots[k]].dirty = 0;
+            meta(flush_slots[k])->dirty = 0;
         }
     }
 
+    f = irq_save();
     hash_remove(victim);
     lru_remove(victim);
-    s_meta[victim].valid = 0;
-    s_meta[victim].dirty = 0;
+    meta(victim)->valid = 0;
+    meta(victim)->dirty = 0;
+    irq_restore(f);
     bcache_evictions++;
     return victim;
 }
 
-static int32_t insert_clean_block(uint32_t lba, const uint8_t* data) {
-    int32_t existing = find_slot(lba);
-    if (existing >= 0) {
+static void insert_clean_block(uint32_t lba, const uint8_t* data) {
+    int32_t slot = find_and_pin(lba);
+    if (slot >= 0) {
         /* Never clobber dirty cached data */
-        if (!s_meta[existing].dirty) {
-            memcpy(slot_data(existing), data, BCACHE_BLOCK_SIZE);
-        }
-        lru_touch(existing);
-        return existing;
+        if (!meta(slot)->dirty) memcpy(slot_data(slot), data, BCACHE_BLOCK_SIZE);
+        unpin();
+        return;
     }
-    int32_t slot = pick_victim();
-    if (slot < 0) return -1;
+    slot = pick_victim();
+    if (slot < 0) return;
     memcpy(slot_data(slot), data, BCACHE_BLOCK_SIZE);
-    s_meta[slot].lba = lba;
-    s_meta[slot].valid = 1;
-    s_meta[slot].dirty = 0;
-    hash_insert(slot);
-    lru_push_head(slot);
-    return slot;
+    enter_block(slot, lba, 0);
 }
 
 int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
     if (!out || count == 0) return 0;
-    if (!s_meta || !s_io_buf) return -1;
+    if (!s_io_buf) return -1;
 
     kmutex_lock(&bcache_mutex);
 
@@ -268,11 +400,11 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
     uint32_t i = 0;
     while (i < count) {
         uint32_t cur_lba = lba + i;
-        int32_t slot = find_slot(cur_lba);
+        int32_t slot = find_and_pin(cur_lba);
         if (slot >= 0) {
             bcache_hits++;
-            lru_touch(slot);
             memcpy(out + i * BCACHE_BLOCK_SIZE, slot_data(slot), BCACHE_BLOCK_SIZE);
+            unpin();
             i++;
             continue;
         }
@@ -280,7 +412,7 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
         /* Count contiguous missing sectors within the caller's request */
         uint32_t miss_cnt = 1;
         while (i + miss_cnt < count && miss_cnt < max_req) {
-            if (find_slot(cur_lba + miss_cnt) >= 0) break;
+            if (is_cached(cur_lba + miss_cnt)) break;
             miss_cnt++;
         }
 
@@ -294,7 +426,13 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
                 kmutex_unlock(&bcache_mutex);
                 return -1;
             }
+            s_stream = cur_lba == s_last_miss_end ? s_stream + miss_cnt : miss_cnt;
             s_last_miss_end = cur_lba + miss_cnt;
+            /* A file that fits is kept, a longer stream would only push everything else out */
+            if (s_max_pages > s_base_pages && s_stream <= s_max_pages * 4U) {
+                for (uint32_t k = 0; k < miss_cnt; k++)
+                    insert_clean_block(cur_lba + k, out + (i + k) * BCACHE_BLOCK_SIZE);
+            }
             i += miss_cnt;
             continue;
         }
@@ -310,7 +448,7 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
         if (i + miss_cnt == count) {
             uint32_t ra_target = 0;
             if (blkdev_is_dma()) {
-                ra_target = (s_seq_streak >= 1U) ? 64U : 32U; /* 16-32 KB read-ahead */
+                ra_target = s_seq_streak >= 4U ? 240U : s_seq_streak >= 1U ? 64U : 32U; /* 16-120 KB read-ahead */
             } else if (s_seq_streak >= 2U) {
                 ra_target = 16U; /* Modest 8KB read-ahead on ATA PIO */
             }
@@ -320,7 +458,7 @@ int bcache_read_sectors(uint32_t lba, uint32_t count, uint8_t* out) {
                 max_fetch = (uint32_t)(disk_cap - cur_lba);
             }
             while (fetch_cnt < max_fetch) {
-                if (find_slot(cur_lba + fetch_cnt) >= 0) break;
+                if (is_cached(cur_lba + fetch_cnt)) break;
                 fetch_cnt++;
             }
         }
@@ -354,9 +492,67 @@ int bcache_read(uint32_t lba, uint8_t* out) {
     return bcache_read_sectors(lba, 1, out);
 }
 
+/* Writes all that waits, in the order of the disk. The caller holds the lock. */
+static int write_dirty(void) {
+    kmutex_begin_long_op(&bcache_mutex);
+    uint32_t ndirty = 0;
+    for (uint32_t i = 0; i < s_ndirty; i++) {
+        const int32_t slot = (int32_t)s_dirty_slots[i];
+        if (meta(slot)->valid && meta(slot)->dirty) s_dirty_slots[ndirty++] = (uint32_t)slot;
+        else meta(slot)->listed = 0;
+    }
+
+    /* Shell sort dirty slots by ascending LBA so adjacent dirty sectors coalesce into 128KB DMA writes */
+    for (uint32_t gap = ndirty / 2; gap > 0; gap /= 2) {
+        for (uint32_t i = gap; i < ndirty; i++) {
+            uint32_t tmp = s_dirty_slots[i];
+            uint32_t tmp_lba = meta(tmp)->lba;
+            uint32_t j = i;
+            while (j >= gap && meta(s_dirty_slots[j - gap])->lba > tmp_lba) {
+                s_dirty_slots[j] = s_dirty_slots[j - gap];
+                j -= gap;
+            }
+            s_dirty_slots[j] = tmp;
+        }
+    }
+
+    int err = 0;
+    uint32_t kept = 0;
+    uint32_t max_req = blkdev_max_sectors();
+    if (max_req > BLKDEV_MAX_SECTORS) max_req = BLKDEV_MAX_SECTORS;
+
+    uint32_t idx = 0;
+    while (idx < ndirty) {
+        uint32_t start_lba = meta(s_dirty_slots[idx])->lba;
+        uint32_t run = 1;
+        while (idx + run < ndirty && run < max_req) {
+            if (meta(s_dirty_slots[idx + run])->lba != start_lba + run) break;
+            run++;
+        }
+        for (uint32_t k = 0; k < run; k++) {
+            memcpy(s_io_buf + k * BCACHE_BLOCK_SIZE,
+                   slot_data((int32_t)s_dirty_slots[idx + k]),
+                   BCACHE_BLOCK_SIZE);
+        }
+        if (blkdev_write(start_lba, run, s_io_buf) != 0) {
+            err = -1;
+            for (uint32_t k = 0; k < run; k++) s_dirty_slots[kept++] = s_dirty_slots[idx + k]; /* tried again next time */
+        } else {
+            for (uint32_t k = 0; k < run; k++) {
+                meta(s_dirty_slots[idx + k])->dirty = 0;
+                meta(s_dirty_slots[idx + k])->listed = 0;
+            }
+        }
+        idx += run;
+    }
+
+    s_ndirty = kept;
+    return err;
+}
+
 int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
     if (!in || count == 0) return 0;
-    if (!s_meta || !s_io_buf) return -1;
+    if (!s_io_buf) return -1;
 
     kmutex_lock(&bcache_mutex);
     /* Streaming bypass: large contiguous writes (>= 32 KB) DMA directly in up-to-128KB bursts so
@@ -376,10 +572,11 @@ int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
             done += chunk;
         }
         for (uint32_t i = 0; i < count; i++) {
-            int32_t slot = find_slot(lba + i);
+            int32_t slot = find_and_pin(lba + i);
             if (slot >= 0) {
                 memcpy(slot_data(slot), in + i * BCACHE_BLOCK_SIZE, BCACHE_BLOCK_SIZE);
-                s_meta[slot].dirty = 0;
+                meta(slot)->dirty = 0;
+                unpin();
             }
         }
         bcache_bypass_sectors += count;
@@ -387,24 +584,35 @@ int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
         return 0;
     }
 
+    if (s_ndirty >= DIRTY_MAX) {
+        write_dirty();
+        if (s_ndirty >= DIRTY_MAX) { /* the disk takes nothing any more */
+            kmutex_unlock(&bcache_mutex);
+            return -1;
+        }
+    }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cur_lba = lba + i;
-        int32_t slot = find_slot(cur_lba);
-        if (slot < 0) {
+        int32_t slot = find_and_pin(cur_lba);
+        const int known = slot >= 0;
+        if (!known) {
             slot = pick_victim();
             if (slot < 0) {
                 kmutex_unlock(&bcache_mutex);
                 return -1;
             }
-            s_meta[slot].lba = cur_lba;
-            s_meta[slot].valid = 1;
-            hash_insert(slot);
-            lru_push_head(slot);
-        } else {
-            lru_touch(slot);
         }
         memcpy(slot_data(slot), in + i * BCACHE_BLOCK_SIZE, BCACHE_BLOCK_SIZE);
-        s_meta[slot].dirty = 1;
+        if (known) {
+            meta(slot)->dirty = 1;
+            unpin();
+        } else {
+            enter_block(slot, cur_lba, 1);
+        }
+        if (!meta(slot)->listed) {
+            meta(slot)->listed = 1;
+            s_dirty_slots[s_ndirty++] = (uint32_t)slot;
+        }
     }
     kmutex_unlock(&bcache_mutex);
     return 0;
@@ -417,59 +625,11 @@ int bcache_write(uint32_t lba, const uint8_t* in) {
 extern void fat16_sync_fsinfo(void);
 
 int bcache_sync(void) {
-    if (!s_meta || !s_io_buf || !s_dirty_slots) return 0;
+    if (!s_io_buf) return 0;
 
     fat16_sync_fsinfo();
     kmutex_lock(&bcache_mutex);
-    kmutex_begin_long_op(&bcache_mutex);
-    uint32_t ndirty = 0;
-    for (uint32_t i = 0; i < s_num_blocks; i++) {
-        if (s_meta[i].valid && s_meta[i].dirty) {
-            s_dirty_slots[ndirty++] = i;
-        }
-    }
-
-    /* Shell sort dirty slots by ascending LBA so adjacent dirty sectors coalesce into 128KB DMA writes */
-    for (uint32_t gap = ndirty / 2; gap > 0; gap /= 2) {
-        for (uint32_t i = gap; i < ndirty; i++) {
-            uint32_t tmp = s_dirty_slots[i];
-            uint32_t tmp_lba = s_meta[tmp].lba;
-            uint32_t j = i;
-            while (j >= gap && s_meta[s_dirty_slots[j - gap]].lba > tmp_lba) {
-                s_dirty_slots[j] = s_dirty_slots[j - gap];
-                j -= gap;
-            }
-            s_dirty_slots[j] = tmp;
-        }
-    }
-
-    int err = 0;
-    uint32_t max_req = blkdev_max_sectors();
-    if (max_req > BLKDEV_MAX_SECTORS) max_req = BLKDEV_MAX_SECTORS;
-
-    uint32_t idx = 0;
-    while (idx < ndirty) {
-        uint32_t start_lba = s_meta[s_dirty_slots[idx]].lba;
-        uint32_t run = 1;
-        while (idx + run < ndirty && run < max_req) {
-            if (s_meta[s_dirty_slots[idx + run]].lba != start_lba + run) break;
-            run++;
-        }
-        for (uint32_t k = 0; k < run; k++) {
-            memcpy(s_io_buf + k * BCACHE_BLOCK_SIZE,
-                   slot_data((int32_t)s_dirty_slots[idx + k]),
-                   BCACHE_BLOCK_SIZE);
-        }
-        if (blkdev_write(start_lba, run, s_io_buf) != 0) {
-            err = -1;
-        } else {
-            for (uint32_t k = 0; k < run; k++) {
-                s_meta[s_dirty_slots[idx + k]].dirty = 0;
-            }
-        }
-        idx += run;
-    }
-
+    int err = write_dirty();
     kmutex_end_long_op(&bcache_mutex);
     kmutex_unlock(&bcache_mutex);
 
@@ -479,4 +639,24 @@ int bcache_sync(void) {
         err = -1;
     }
     return err;
+}
+
+/* Four bytes of a block, for the table of a FAT, which is read four bytes at a time */
+int bcache_read_word(uint32_t lba, uint32_t offset, uint32_t* word) {
+    const uint64_t f = irq_save();
+    if (s_io_buf) {
+        const int32_t slot = find_slot(lba);
+        if (slot >= 0) {
+            bcache_hits++;
+            lru_touch(slot);
+            *word = *(const uint32_t*)(slot_data(slot) + offset);
+            irq_restore(f);
+            return 0;
+        }
+    }
+    irq_restore(f);
+    uint8_t buf[BCACHE_BLOCK_SIZE];
+    if (bcache_read(lba, buf) != 0) return -1;
+    *word = *(const uint32_t*)(buf + offset);
+    return 0;
 }

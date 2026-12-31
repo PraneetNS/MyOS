@@ -75,6 +75,8 @@
 #define CONFIG_BCACHE_MAX_KB     1024
 #define CONFIG_BCACHE_RAM_SHARE  48         /* use at most 1/48 of the RAM */
 #define CONFIG_BCACHE_BUCKETS    64U
+#define CONFIG_BCACHE_GROW_SHARE 0          /* stays as it is */
+#define CONFIG_FAT_RUNS          4
 #define CONFIG_BLOCK_CACHE_PAGES 4          /* per mounted device other than the root disk */
 
 #else /* normal build */
@@ -133,7 +135,9 @@
 #define CONFIG_BCACHE_DEFAULT_KB 2048
 #define CONFIG_BCACHE_MAX_KB     4096
 #define CONFIG_BCACHE_RAM_SHARE  0
-#define CONFIG_BCACHE_BUCKETS    2048U
+#define CONFIG_BCACHE_BUCKETS    2048U      /* at least; a quarter of the blocks it can have */
+#define CONFIG_BCACHE_GROW_SHARE 4          /* grows to 1/4 of the RAM while there is plenty, and gives it back */
+#define CONFIG_FAT_RUNS          16
 #define CONFIG_BLOCK_CACHE_PAGES 32
 
 #endif

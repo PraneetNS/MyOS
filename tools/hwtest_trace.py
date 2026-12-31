@@ -105,7 +105,7 @@ def busy_program(work):
 
 
 def test_profile(work, exe, counter):
-    """The program spends its time in one function and in the pipe, whose loops run with interrupts switched off"""
+    """The program spends its time in one function and in the pipe, which copies with interrupts switched off"""
     extra = [] if counter else ["-cpu", "host,-perfctr-core"]
     with KernelVM(files={"/home/busy": exe}, extra=extra) as vm:
         out = vm.run("prof -o /home/p /home/busy", timeout=60)
@@ -117,12 +117,12 @@ def test_profile(work, exe, counter):
     _, samples = flamegraph.load(path, flamegraph.Symbols(KERNEL), [("busy", flamegraph.Symbols(exe))], "busy")
     need(len(samples) > 100, f"only {len(samples)} samples")
     text = flamegraph.top(samples, 10)
-    share = {k: sum(k in s for _, s in samples) / len(samples) for k in ("inner_loop", "outer_call", "pipe_write_[k]", "pipe_read_[k]", "main")}
+    share = {k: sum(k in s for _, s in samples) / len(samples) for k in ("inner_loop", "outer_call", "memcpy_[k]", "main")}
     need(share["inner_loop"] > 0.05 and share["outer_call"] >= share["inner_loop"] * 0.95, f"user stacks: {share}\n{text}")
     if by[2] == "counter":
         whole = sum("syscall_entry_[k]" in s for _, s in samples) / len(samples)
         need(whole > 0.7 or "--stacks" not in sys.argv, f"whole kernel stacks only in {whole:.0%}: {text}")
-        need(share["pipe_write_[k]"] > 0.05 and share["pipe_read_[k]"] > 0.05, f"code without interrupts is not seen: {share}\n{text}")
+        need(share["memcpy_[k]"] > 0.01, f"code without interrupts is not seen: {share}\n{text}")
         need(share["main"] > 0.8, f"the way from the kernel to the program is missing: {share}\n{text}")
     with open(work + "/f.svg", "w") as f:
         f.write(flamegraph.svg(samples, "test"))

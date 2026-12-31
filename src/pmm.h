@@ -7,7 +7,9 @@
 #define FRAME_SIZE 4096
 
 void     pmm_init(uint64_t mb_info_addr);
-uint64_t pmm_alloc_frame(void);   /* returns physical address of a free 4KB frame with refcount=1, or 0 */
+uint64_t pmm_alloc_frame(void);
+uint64_t pmm_alloc_frame_high(void);
+int pmm_plenty(void); /* so much is free that caches may grow */   /* returns physical address of a free 4KB frame with refcount=1, or 0 */
 uint64_t pmm_alloc_contiguous_frames(size_t count);
 uint64_t pmm_alloc_agent_frame(int agent_id, const char* detail);
 int      pmm_frame_agent_id(uint64_t phys_addr);

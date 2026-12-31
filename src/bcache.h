@@ -28,4 +28,14 @@ void bcache_get_ext_stats(uint64_t* evictions, uint64_t* bypass_sectors);
 void bcache_reset_stats(void);
 uint32_t bcache_size_kb(void);
 
+int bcache_read_word(uint32_t lba, uint32_t offset, uint32_t* word);
+
+#if CONFIG_BCACHE_GROW_SHARE
+uint32_t bcache_reclaim(uint32_t want);     /* give up to this many frames back */
+uint32_t bcache_reclaimable(void);          /* frames that it could give back */
+#else
+static inline uint32_t bcache_reclaim(uint32_t want) { (void)want; return 0; }
+static inline uint32_t bcache_reclaimable(void) { return 0; }
+#endif
+
 #endif
