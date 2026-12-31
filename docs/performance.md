@@ -1,6 +1,6 @@
 # Performance
 
-> **Verified against:** v0.11.0-31-gf5c5ba8 (f5c5ba8)
+> **Verified against:** v0.11.0-35-ga327560 (a327560)
 
 How fast MyOS is, measured against Linux on the same virtual machine. **MyOS is slower in most rows, in some by a
 factor of hundreds.** Nothing has been optimized for these numbers yet: this is the starting point.
@@ -74,18 +74,18 @@ small TCP messages inside the machine.
 
 ### Where MyOS is slower, and why
 
-The first row is proven by an experiment. The others are read from the source; the profiler that would prove their shares does not exist yet.
+Measured with the profiler and the tracer. The details are in [performance_analysis.md](performance_analysis.md).
 
 | What | Against Linux | Reason |
 |:---|---:|:---|
 | Starting a program | 290 to 430 times | The kernel writes about 1 KB of statistics to the serial port for each program. With that log left out, `fork_exec_wait` takes 0.18 ms and not 21 ms, 2.5 times the time of Linux ([samples](../bench_results/2026-12-31/experiments/myos-without-kernel-log.json)) |
-| Random reads of a file | about 420 times | The disk cache has 2 MB. The file has 8 MB, so most reads go to the disk. Linux keeps the whole file in memory |
-| Page faults in a file | about 300 times | No page cache: each process reads the page again, through the 512-byte disk cache |
-| Folder with 10,000 files in tmpfs | about 70 times | Names are searched one after the other |
-| A TCP stream inside the machine | does not finish | The sender ignores how much room the receiver has. Lost packets are sent again only after up to 3 seconds |
-| Pipes and Unix sockets with large pieces | 17 to 24 times | They copy one byte at a time through a buffer of 4 KB |
+| Random reads of a file | about 420 times | Three of four reads go to the disk, because the cache has 2 MB and the file 8. Each takes 150 µs. Finding the place in the file, by following the chain of the FAT from its start, takes another 30 % of the processor time |
+| Page faults in a file | about 300 times | No page cache, so the processor waits for the disk 65 % of the time. More than a third of the rest is the search for a free page, which starts at the first page of the memory each time |
+| Folder with 10,000 files in tmpfs | about 70 times | `kmalloc` goes through all blocks of the heap one by one: 85 % of the time. Searching the names takes 4 % |
+| A TCP stream inside the machine | does not finish | When the buffer of the receiver is almost full, it takes a part of a packet. The sender repeats the whole packet, the receiver drops it as unexpected and says nothing, forever |
+| Pipes and Unix sockets with large pieces | 17 to 24 times | They copy one byte at a time: two thirds of the time |
 | `clock_gettime` | about 20 times | A system call; Linux answers it without one. The result also has steps of 10 ms |
-| A system call that does nothing | about 8 times | The return uses `iretq`, all registers are saved, and signals and the emergency stop are checked each time |
+| A system call that does nothing | about 8 times | Each one looks through the whole process table for ended threads (a third of the time), and searches its number in the list of rules (9 %) |
 | Sleeping 1 ms | takes 10 ms | The timer ticks 100 times a second |
 | 10,000 descriptors in `epoll` | not possible | A process can have 128 |
 
@@ -156,7 +156,9 @@ What this says:
 - **Capability checks** cost little: the calls inside and outside an agent differ by 0.6 µs at most, and sometimes the agent is the faster one.
 - **Flow control** too: a byte through a pipe takes 1.17 µs, and 1.14 µs in a kernel where flow control does nothing.
 - Reading 1 KB through the `fs.read` skill takes about 1,000 times as long as reading it directly, and still about 90 times without the log.
-- **The way to a model on the host** takes 57 ms, with or without the log. The reason is not known yet.
+- **The way to a model on the host** takes 57 ms, but 37 of them are not MyOS: QEMU passes the bytes of the serial port on in small pieces, and
+  TCP on the host holds them back for 40 ms. With `nodelay=on` behind the address of `-serial tcp:...` a call takes 18 ms. 12 ms of these are one
+  interrupt that reads the answer byte by byte.
 
 ### Language models
 
@@ -180,11 +182,34 @@ of answer. In each pair of requests the second starts like the first, so the wor
 | Memory, as the worker reports it | 495 MB | 611 MB | |
 <!-- /models -->
 
-- **Writing is slower in MyOS**, by about a fifth with the small model and by 40 % with the larger one. The reason is not known yet. The speed also
+- **Writing is slower in MyOS**, by about a fifth with the small model and by 40 % with the larger one. llama.cpp takes and returns memory for each word, and page faults
+  cost it a third of its time ([analysis](performance_analysis.md)). The speed also
   changes from start to start: a [second run](../bench_results/2026-12-31/myos-models-second-run.json) gave 69 against 84 and 14 against 23 tokens per second.
 - **Reading a prompt** is equally fast.
 - **Keeping what was read** makes a prompt with the same start about 25 times faster to read, in both systems.
 - Both systems wrote exactly the same texts. The clock of MyOS has steps of 10 ms, which matters for the shortest times.
+
+## Looking inside: trace and prof
+
+Both programs run in MyOS and record what happens while a command runs. Agents cannot use them, because they show what all others do.
+
+| | In MyOS | On the host |
+|:---|:---|:---|
+| What happened when | `trace -o /home/t.txt COMMAND` | `tools/trace_view.py t.txt`: a summary; `--json` for [Perfetto](https://ui.perfetto.dev) and chrome://tracing; `--svg` a timeline |
+| System calls, counted | `trace -c COMMAND` | |
+| Where the processor spends its time | `prof -o /home/p.txt COMMAND` | `tools/flamegraph.py p.txt`: a list; `-o f.svg` a flame graph; `--user NAME=PROGRAM` for the symbols of a program |
+
+- `tools/bench/analyse.py --out DIR NAME...` does both for a benchmark.
+- **Events**: system calls, task switches, wake-ups, page faults, interrupts, waiting for locks, disk requests and network packets, with the cycle
+  counter. They go to a ring buffer of 2 MB (`-k`), so the oldest are lost in a long run. `-e` chooses kinds.
+- **Off means off**: a trace point is a no-op of five bytes that becomes a jump when tracing starts. The cost cannot be measured: kernels without
+  any trace points that were only shifted by some bytes in memory needed 1353 to 1464 cycles for the smallest system call, the one with them 1398.
+- **Samples** come from the cycle counter of the processor (AMD only so far; others could not be tested) through an interrupt that nothing can block.
+  Without the counter the timer is used, 1000 times a second. It does not see code that runs with interrupts switched off; that time is shown where they are
+  switched on again.
+- **Whole kernel stacks** need `make PROFILE=1`, which keeps frame pointers. That costs up to a quarter in some system calls, so the normal kernel only shows its innermost
+  function and the stack of the program. Programs need `-fno-omit-frame-pointer`. The direct caller of a function that calls nothing is missing in either case.
+- The files are `/proc/trace`, `/proc/profile` and `/proc/syscalls` (with a histogram of times for each call). Writing `start` and `stop` controls them.
 
 ## With emulation (TCG)
 
@@ -267,5 +292,5 @@ myos against linux: 4 equal within noise, 10 faster, 3 not comparable, 30 slower
 ### In CI
 
 - **Each pull request**: [tools/bench/ci.sh](../tools/bench/ci.sh) builds the base branch too and measures both kernels in turns on the same machine. The build fails if a key
-  number gets worse by more than its tolerance in [tolerances.json](../tools/bench/tolerances.json), with the friendly end of the 95 % interval.
+  number gets worse by more than its tolerance (10 %, or more where a kernel that was only shifted in memory differs more) in [tolerances.json](../tools/bench/tolerances.json), with the friendly end of the 95 % interval.
 - **Each night**: all benchmarks against Alpine. The table is in the summary of the run, the samples are an artifact.
