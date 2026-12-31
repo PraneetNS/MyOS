@@ -64,6 +64,9 @@
 #define CONFIG_TTY_QUEUE         256
 #define CONFIG_SERIAL1_BUFFER    1024
 #define CONFIG_PIPE_BUFFER       1024
+#define CONFIG_PIPE_BUFFER_LARGE 1024
+#define CONFIG_EXACT_CLOCK       0
+#define CONFIG_VDSO              0
 #define CONFIG_UNIX_RING         4096
 #define CONFIG_TMPFS_BLOCK       64         /* files up to 4 MB */
 #define CONFIG_DISK_REQUEST_KB   4          /* largest single disk transfer */
@@ -119,7 +122,10 @@
 #define CONFIG_TTY_LINE          1024
 #define CONFIG_TTY_QUEUE         2048
 #define CONFIG_SERIAL1_BUFFER    8192
-#define CONFIG_PIPE_BUFFER       4096
+#define CONFIG_PIPE_BUFFER       4096       /* if there is no memory for the large one */
+#define CONFIG_PIPE_BUFFER_LARGE (64 * 1024)
+#define CONFIG_EXACT_CLOCK       1          /* time stamp counter and timer of the local APIC */
+#define CONFIG_VDSO              1          /* programs read the clock without a system call */
 #define CONFIG_UNIX_RING         (64 * 1024)
 #define CONFIG_TMPFS_BLOCK       1024       /* files up to 64 MB */
 #define CONFIG_DISK_REQUEST_KB   128

@@ -796,9 +796,11 @@ static int agent_reserve_mem(int agent_id, uint32_t pages, const char* detail, i
     uint64_t total = (uint64_t)ag->usage.mem_pages + pages;
     uint32_t limit = ag->budget.max_mem_pages;
     if (total > UINT32_MAX || (limit != 0 && total > limit)) {
-        agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, detail);
-        serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u\n",
-                      agent_id, ag->usage.mem_pages, pages, limit);
+        if (detail) { /* without: the caller has a way to do with less */
+            agent_audit_log(agent_id, AUDIT_EVENT_BUDGET_EXCEEDED, detail);
+            serial_printf("[agent %d] BUDGET EXCEEDED: mem pages %u + %u > limit %u\n",
+                          agent_id, ag->usage.mem_pages, pages, limit);
+        }
         irq_restore(flags);
         return 0;
     }

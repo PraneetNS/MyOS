@@ -11,6 +11,7 @@ void scheduler_start(void);
 void scheduler_tick(void);
 void scheduler_request_preempt(void);
 void scheduler_reap_zombie_threads(void);
+void scheduler_zombie_thread(void); /* a thread has become PROC_ZOMBIE */
 
 /* Called from a process's sys_exit (or a fatal page fault): tears the
    current process down via process_destroy() and switches to whatever

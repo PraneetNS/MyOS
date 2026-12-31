@@ -120,12 +120,19 @@ static int time_slice_for(process_t* p) {
     return slice;
 }
 
+/* Set when a thread ends. Every system call asks, so that must not take a walk. */
+static volatile int s_zombie_threads = 0;
+
+void scheduler_zombie_thread(void) { s_zombie_threads = 1; }
+
 void scheduler_reap_zombie_threads(void) {
-    if (in_interrupt()) return;
+    if (!s_zombie_threads || in_interrupt()) return;
+    s_zombie_threads = 0;
     for (int i = 1; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
-        if (p && p != current && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
-            process_destroy(p);
+        if (p && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
+            if (p == current) s_zombie_threads = 1; /* next time */
+            else process_destroy(p);
         }
     }
 }
@@ -243,6 +250,7 @@ void scheduler_exit_current(int exit_status) {
         }
         p->exit_code = exit_status;
         p->state = PROC_ZOMBIE;
+        scheduler_zombie_thread();
         p->as.pml4 = 0;
         p->vma_list = NULL;
 
@@ -279,6 +287,7 @@ void scheduler_exit_current(int exit_status) {
                     other->wait_channel = 0;
                     other->exit_code = exit_status;
                     other->state = PROC_ZOMBIE;
+                    scheduler_zombie_thread();
                     if (other->agent_id > 0) {
                         agent_thread_exited(other->agent_id);
                         other->agent_id = 0;
@@ -333,6 +342,7 @@ void scheduler_exit_current(int exit_status) {
 
         p->exit_code = exit_status;
         p->state = PROC_ZOMBIE;
+        scheduler_zombie_thread();
 
         /* Restore TTY foreground group to parent if foreground group has no living processes */
         extern tty_t* global_tty;

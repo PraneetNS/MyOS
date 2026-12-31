@@ -263,7 +263,19 @@ static const syscall_policy_entry_t s_syscall_table[] = {
 
 static const size_t s_syscall_table_count = sizeof(s_syscall_table) / sizeof(s_syscall_table[0]);
 
+/* Position in the table + 1 for each number that is not too large, filled in by the first call */
+#define INDEXED_SYSCALLS 1024
+static uint8_t s_index[INDEXED_SYSCALLS];
+static int s_index_ready;
+_Static_assert(sizeof(s_syscall_table) / sizeof(s_syscall_table[0]) < 255, "the index needs a larger type");
+
 const syscall_policy_entry_t* syscall_policy_lookup(uint32_t nr) {
+    if (nr < INDEXED_SYSCALLS && s_index_ready) return s_index[nr] ? &s_syscall_table[s_index[nr] - 1] : NULL;
+    if (!s_index_ready) {
+        for (size_t i = s_syscall_table_count; i-- > 0;) /* backwards: the first of two entries counts, as below */
+            if (s_syscall_table[i].nr < INDEXED_SYSCALLS) s_index[s_syscall_table[i].nr] = (uint8_t)(i + 1);
+        s_index_ready = 1;
+    }
     for (size_t i = 0; i < s_syscall_table_count; i++) {
         if (s_syscall_table[i].nr == nr) {
             return &s_syscall_table[i];

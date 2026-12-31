@@ -975,7 +975,7 @@ short vfs_poll(open_file_t* of, short events, void** chan_out) {
         if (is_write) {
             if (p->reader_count == 0) {
                 revents |= POLLERR;
-            } else if (p->count < PIPE_CAPACITY) {
+            } else if (p->count < p->capacity) {
                 revents |= POLLOUT;
             } else if ((events & POLLOUT) && chan_out && !*chan_out) {
                 *chan_out = &p->write_wait;

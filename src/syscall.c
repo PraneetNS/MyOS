@@ -859,6 +859,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         }
                         other->exit_code = status;
                         other->state = PROC_ZOMBIE;
+                        scheduler_zombie_thread();
                     }
                 }
                 me->group->num_threads = 1;
