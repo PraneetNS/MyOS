@@ -74,7 +74,7 @@ def test_trace(work):
     need(all(b >= a for a, b, *_ in spans), "something ended before it began")
     # MyOS ends a sleep up to one tick (10 ms) too early
     sleeps = [(b - a) / tr.khz for a, b, _, cat, name, _ in spans if cat == "syscall" and "nanosleep" in name]
-    need(any(285 <= ms <= 400 for ms in sleeps), f"the sleep of 300 ms is not there: {sleeps}")
+    need(any(299.9 <= ms <= 400 for ms in sleeps), f"the sleep of 300 ms is not there: {sleeps}")
     need(any(name.startswith("write") and cat == "disk" for _, _, _, cat, name, _ in spans), "no write to the disk")
     busy = sum(b - a for a, b, who in tr.running() if who != -1) / max(1, tr.end - tr.start)
     need(busy < 0.9, f"the processor was busy for {busy:.0%} although most of the time was a sleep")
@@ -97,7 +97,7 @@ def busy_program(work):
         __attribute__((noinline)) void inner_loop(void) { nothing(); for (int i = 0; i < 3000; i++) x += i; __asm__ volatile (""); }
         __attribute__((noinline)) void outer_call(void) { inner_loop(); __asm__ volatile (""); }
         int main(void) { int p[2]; char b[4096] = {0}; if (pipe(p)) return 1;
-            for (int i = 0; i < 40000; i++) { outer_call(); if (write(p[1], b, 4000) != 4000 || read(p[0], b, 4000) != 4000) return 2; } return 0; }
+            for (int i = 0; i < 160000; i++) { outer_call(); if (write(p[1], b, 4000) != 4000 || read(p[0], b, 4000) != 4000) return 2; } return 0; }
         """)
     exe = os.path.join(work, "busy")
     subprocess.run(["musl-gcc", "-static", "-O1", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls", src, "-o", exe], check=True)
