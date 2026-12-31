@@ -2,6 +2,7 @@
  * Microbenchmarks. One static musl program, the same file for MyOS and for Linux.
  *
  *   bench OUTPUT [DISK_DIR TMPFS_DIR [NAME...]]
+ *   bench OUTPUT DISK_DIR TMPFS_DIR --limits [MOST]     how many processes and threads
  *
  * Time comes from the cycle counter, because clocks differ between the systems (MyOS: 10 ms steps) and
  * the counter does not. Each benchmark runs in a child of its own, finds a number of rounds that takes
@@ -37,71 +38,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SAMPLES 31
-#define PAGE    4096
-#define TARGET  25000000ULL     /* cycles per sample, about 8 ms */
-#define TOO_LONG 30000000000ULL /* no further samples after about 10 s */
+#include "harness.h"
 
 static const char *s_disk, *s_tmpfs, *s_self;
-static FILE* s_out;
-
-static inline uint64_t cycles(void) {
-    uint32_t lo, hi;
-    __asm__ volatile ("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi));
-    return (uint64_t)hi << 32 | lo;
-}
-
-__attribute__((format(printf, 1, 2), noreturn)) static void give_up(const char* f, ...) {
-    va_list a;
-    va_start(a, f);
-    fprintf(s_out, " error ");
-    vfprintf(s_out, f, a);
-    fprintf(s_out, "\n");
-    fflush(s_out);
-    _exit(0);
-}
-#define MUST(x) do { if (!(x)) give_up("line %d: %s: %s", __LINE__, #x, strerror(errno)); } while (0)
-
-/* What is measured: n rounds. May keep state between calls. Returns the cycles spent. */
-typedef uint64_t (*round_t)(uint64_t n);
-
-static void report(const char* unit, const double* v, int n) {
-    fprintf(s_out, " %s", unit);
-    for (int i = 0; i < n; i++) fprintf(s_out, " %.2f", v[i]);
-    fprintf(s_out, "\n");
-    fflush(s_out);
-}
-
-static int gather(round_t f, uint64_t min, uint64_t max, double* v, uint64_t* rounds) {
-    const uint64_t begin = cycles();
-    uint64_t n = min, t;
-    while ((t = f(n)) < TARGET / 2 && n < max) {
-        uint64_t next = t < TARGET / 64 ? n * 16 : n * TARGET / (t + 1) + 1;
-        n = next > max ? max : next;
-    }
-    int k = 0;
-    while (k < SAMPLES && (k == 0 || cycles() - begin < TOO_LONG)) v[k++] = (double)f(n);
-    *rounds = n;
-    return k;
-}
-
-static void per_op(round_t f, uint64_t max, double ops_per_round) {
-    double v[SAMPLES];
-    uint64_t n;
-    int k = gather(f, 1, max, v, &n);
-    for (int i = 0; i < k; i++) v[i] /= (double)n * ops_per_round;
-    report("cycles", v, k);
-}
-
-static void rate(round_t f, uint64_t max, double bytes_per_round) {
-    double v[SAMPLES];
-    uint64_t n;
-    int k = gather(f, 1, max, v, &n);
-    for (int i = 0; i < k; i++) v[i] = (double)n * bytes_per_round * 1000 / v[i];
-    report("bytes/kcycle", v, k);
-}
-
-#define LOOP(n, body) do { uint64_t t0_ = cycles(); for (uint64_t i_ = 0; i_ < (n); i_++) { body; } return cycles() - t0_; } while (0)
 
 /* ---- system calls and time ---- */
 
@@ -518,6 +457,71 @@ static void too_slow(int sig) {
     kill(0, SIGKILL); /* its helpers too: they are a process group */
 }
 
+/* ---- how many processes and threads ---- */
+
+/* Free memory in KB. Linux keeps some MB of free pages in lists that it does not count, so there only many processes give a number. */
+static long free_kb(void) {
+    char line[128];
+    long v = -1;
+    int refresh = open("/proc/sys/vm/stat_refresh", O_RDONLY); /* Linux updates its counters lazily */
+    if (refresh >= 0) { (void)!read(refresh, line, 1); close(refresh); }
+    FILE* f = fopen("/proc/meminfo", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "FramesFree: %ld", &v) == 1) { v *= 4; break; }
+        if (sscanf(line, "MemAvailable: %ld", &v) == 1) break;
+    }
+    if (f) fclose(f);
+    return v;
+}
+static void* wait_here(void* p) { for (;;) pause(); return p; }
+
+static void count_threads(int most) {
+    pthread_t t;
+    pthread_attr_t a;
+    int n = 0, err = 0;
+    const long before = free_kb();
+    long at100 = 0, at1000 = 0;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 65536);
+    for (; n < most; n++) {
+        if ((err = pthread_create(&t, &a, wait_here, 0)) != 0) break;
+        if (n == 99) { sleep(2); at100 = free_kb(); }
+        if (n == 999) { sleep(2); at1000 = free_kb(); }
+    }
+    fprintf(s_out, "max_threads count %d %s\n", n, err ? strerror(err) : "stopped_here");
+    if (at100) fprintf(s_out, "thread_memory KB %.1f\n", at1000 ? (double)(at100 - at1000) / 900 : (double)(before - at100) / 100);
+    fflush(s_out);
+    _exit(0);
+}
+
+/* Ends at `most`, because Linux would go on for very long */
+static void limits(int most) {
+    static pid_t child[20000];
+    int n = 0, err = 0;
+    long before, at100 = 0, at1000 = 0;
+    pid_t p = fork(); /* threads first: Linux takes a while to free the memory of processes */
+    if (p == 0) count_threads(most);
+    waitpid(p, 0, 0);
+    sleep(2);
+    before = free_kb();
+    for (; n < most; n++) {
+        if ((child[n] = fork()) == 0) wait_here(0);
+        if (child[n] < 0) { err = errno; break; }
+        if (n == 99) { sleep(2); at100 = free_kb(); }
+        if (n == 999) { sleep(2); at1000 = free_kb(); }
+    }
+    fseek(s_out, 0, SEEK_END);
+    fprintf(s_out, "max_processes count %d %s\n", n, err ? strerror(err) : "stopped_here");
+    if (at100) fprintf(s_out, "process_memory KB %.1f\n", at1000 ? (double)(at100 - at1000) / 900 : (double)(before - at100) / 100);
+    for (int i = 0; i < n; i++) kill(child[i], SIGKILL);
+    for (int i = 0; i < n; i++) waitpid(child[i], 0, 0);
+    fclose(s_out);
+    sync();
+    printf("BENCH-DONE\n");
+    fflush(stdout);
+    _exit(0);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--exit") == 0) return 0;
     if (argc < 2) return 2;
@@ -527,6 +531,7 @@ int main(int argc, char** argv) {
     s_tmpfs = argc > 3 ? argv[3] : "/dev/shm";
     if (!s_out) return 2;
     signal(SIGPIPE, SIG_IGN);
+    if (argc > 4 && strcmp(argv[4], "--limits") == 0) limits(argc > 5 ? atoi(argv[5]) : 5000);
     for (size_t i = 0; i < sizeof(s_all) / sizeof(s_all[0]); i++) {
         int wanted = argc <= 4;
         for (int k = 4; k < argc; k++) wanted |= strcmp(argv[k], s_all[i].name) == 0;

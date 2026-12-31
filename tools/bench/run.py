@@ -121,7 +121,7 @@ mount -t tmpfs shm /dev/shm; ip link set lo up
 uname -a; cat /proc/cmdline; free -k
 echo BENCH-READY
 grep -q bench_idle /proc/cmdline && sleep 60
-/mnt/home/bench /mnt/home/bench.out /mnt/home /dev/shm $(sed -n 's/.*bench_only=\\([^ ]*\\).*/\\1/p' /proc/cmdline | tr , ' ')
+[ -f /mnt/home/run.sh ] && sh /mnt/home/run.sh || /mnt/home/bench /mnt/home/bench.out /mnt/home /dev/shm $(sed -n 's/.*bench_only=\\([^ ]*\\).*/\\1/p' /proc/cmdline | tr , ' ')
 umount /mnt; sync; echo BENCH-OFF; poweroff -f
 """.encode())
     path = os.path.join(work, "initramfs")
@@ -130,10 +130,14 @@ umount /mnt; sync; echo BENCH-OFF; poweroff -f
     return os.path.join(work, "vmlinuz-virt"), path
 
 
-def pin(pid, cores):
+def pin(pid):
     """The virtual CPU on one core, everything else of QEMU on another"""
+    cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 2:
         return
+    cores = [cores[4], cores[8]] if len(cores) > 8 else cores[:2]
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        os.sched_setaffinity(int(tid), {cores[1]})
     for _ in range(50):
         for tid in os.listdir(f"/proc/{pid}/task"):
             with open(f"/proc/{pid}/task/{tid}/comm") as f:
@@ -144,9 +148,9 @@ def pin(pid, cores):
     raise RuntimeError("no thread for the virtual CPU")
 
 
-def machine(disk, tcg):
+def machine(disk, tcg, mem=MEM):
     """The options that both guests share"""
-    return ["qemu-system-x86_64", "-name", "bench,debug-threads=on", "-machine", "pc", "-smp", "1", "-m", MEM,
+    return ["qemu-system-x86_64", "-name", "bench,debug-threads=on", "-machine", "pc", "-smp", "1", "-m", mem,
             *(["-cpu", "max"] if tcg else ["-enable-kvm", "-cpu", "host"]), "-vga", "std",
             "-drive", f"if=none,id=d0,file={disk},format=raw", "-device", "virtio-blk-pci,drive=d0",
             "-serial", "stdio", "-display", "none", "-no-reboot"]
@@ -162,14 +166,9 @@ def run_guest(guest, work, bench, args, linux):
     else:
         line = "console=ttyS0 quiet panic=-1" + (" mitigations=off" if guest == "linux" else "")
         cmd += ["-kernel", linux[0], "-initrd", linux[1], "-append", line + (" bench_only=" + args.only if args.only else "")]
-    cores = sorted(os.sched_getaffinity(0))
-    cores = [cores[4], cores[8]] if len(cores) > 8 else cores[:2]
     vm = VMSession(cmd, log_path=os.path.join(work, guest + ".log"), echo=False)
     try:
-        if len(cores) == 2:
-            for tid in os.listdir(f"/proc/{vm.proc.pid}/task"):
-                os.sched_setaffinity(int(tid), {cores[1]})
-            pin(vm.proc.pid, cores)
+        pin(vm.proc.pid)
         slow = 10 if args.tcg else 1
         if guest == "myos":
             if not vm.wait_boot_ready(timeout=60 * slow):
