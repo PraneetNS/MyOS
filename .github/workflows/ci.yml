@@ -149,6 +149,17 @@ jobs:
           python3 tools/test_escape_matrix.py
           python3 tools/test_kmalloc.py
 
+      - name: Key Numbers Against the Base Branch
+        # Both kernels are measured on this machine, in turns: two runners are never equally fast
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 10
+        run: |
+          git fetch -q --depth=1 origin "$BASE"
+          bash tools/bench/ci.sh "$BASE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          MYOS_VERSION: ${{ github.sha }}
+
       - name: Upload Artifacts on Failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -325,6 +336,18 @@ jobs:
             NO_KVM=0; [ "$run" -eq 3 ] && NO_KVM=1
             MYOS_NO_KVM=$NO_KVM MYOS_SKIP_DISK_BUILD=1 ./tools/test_boot.sh || exit 1
           done
+
+      - name: Nightly Benchmarks Against Alpine Linux
+        timeout-minutes: 25
+        run: |
+          MYOS_VERSION=$GITHUB_SHA python3 tools/bench/run.py --guests myos,linux --out bench_nightly
+          python3 tools/bench/compare.py bench_nightly/myos.json bench_nightly/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Benchmark Samples
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-samples
+          path: bench_nightly/
 
       - name: Nightly Security Mutation Verification Suite
         timeout-minutes: 25
