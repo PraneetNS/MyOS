@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -22,7 +23,8 @@
 #define ADD(reg, offset) "vpaddd (%[ones]), %%ymm" #reg ", %%ymm" #reg "\n"
 #define CLOBBER(reg, offset) "xmm" #reg,
 #define THREAD_COUNT 4
-#define ITERATIONS 8000000u
+#define ITERATIONS 8000000u     /* at least; see choose_iterations */
+#define THREAD_MS 300           /* several time slices, so that threads are interrupted while the registers matter */
 
 typedef struct {
     uint32_t words[16][8];
@@ -48,12 +50,14 @@ static void prepare(registers_t* regs, uint32_t seed) {
     }
 }
 
+static unsigned s_iterations = ITERATIONS;
+
 static void* hammer(void* arg) {
     unsigned id = *(unsigned*)arg;
     registers_t input, output;
     prepare(&input, id + 1);
     pthread_barrier_wait(&start);
-    unsigned iterations = ITERATIONS;
+    unsigned iterations = s_iterations;
     asm volatile (
         EACH_YMM(LOAD)
         "1:\n"
@@ -68,7 +72,7 @@ static void* hammer(void* arg) {
     uint64_t sum = 0;
     for (unsigned reg = 0; reg < 16; ++reg) {
         for (unsigned word = 0; word < 8; ++word) {
-            if (output.words[reg][word] != input.words[reg][word] + ITERATIONS) {
+            if (output.words[reg][word] != input.words[reg][word] + s_iterations) {
                 fail("thread AVX2 register checksum");
             }
             sum += output.words[reg][word];
@@ -76,6 +80,19 @@ static void* hammer(void* arg) {
     }
     printf("XSAVE_THREAD id=%u checksum=%llu\n", id, (unsigned long long)sum);
     return NULL;
+}
+
+/* A fast processor needs only 20 ms for ITERATIONS, less than a time slice */
+static void choose_iterations(void) {
+    struct timespec a, b;
+    unsigned n = ITERATIONS;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    asm volatile ("1: vpaddd (%[ones]), %%ymm0, %%ymm0\n" "vpaddd (%[ones]), %%ymm0, %%ymm0\n" "vpaddd (%[ones]), %%ymm0, %%ymm0\n"
+                  "dec %[n]\n" "jnz 1b\n" "vzeroupper\n" : [n] "+&r"(n) : [ones] "r"(ones) : "xmm0", "cc", "memory");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    unsigned factor = ms < 1 ? 20 : ms >= THREAD_MS ? 1 : (unsigned)(THREAD_MS / ms);
+    s_iterations = ITERATIONS * (factor > 20 ? 20 : factor);
 }
 
 static long syscall_with_ymm(long nr, long a, long b, long c,
@@ -145,6 +162,7 @@ int main(int argc, char** argv) {
 
     pthread_t threads[THREAD_COUNT];
     unsigned ids[THREAD_COUNT];
+    choose_iterations();
     if (pthread_barrier_init(&start, NULL, THREAD_COUNT)) fail("barrier initialization");
     for (unsigned i = 0; i < THREAD_COUNT; ++i) {
         ids[i] = i;
