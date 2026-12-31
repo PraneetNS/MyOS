@@ -1,4 +1,5 @@
 #include "elf.h"
+#include "clock.h"
 #include "vmm.h"
 #include "paging.h"
 #include "process.h"
@@ -353,6 +354,25 @@ int elf_load_into_ex(const uint8_t* image, uint64_t image_size, uint64_t file_si
         return -1;
     }
 
+#if CONFIG_VDSO
+    /* The clock and the library that reads it, at the top of the area for mappings, which begins at a random place.
+     * The pages get there when they are used. */
+    uint64_t vdso_va = 0;
+    if (proc) {
+        uint64_t at = vma_find_free_gap_in(vmas, proc->aslr_mmap_offset, VDSO_SIZE);
+        vma_t* clock_vma = at ? vma_create(at, at + 4096, VMA_PROT_READ, VMA_FLAG_VDSO, NULL, 0, 0) : NULL;
+        vma_t* code_vma = at ? vma_create(at + 4096, at + 8192, VMA_PROT_READ | VMA_PROT_EXEC, VMA_FLAG_VDSO, NULL, 4096, 0) : NULL;
+        if (clock_vma && code_vma) {
+            vma_insert(&vmas, clock_vma);
+            vma_insert(&vmas, code_vma);
+            vdso_va = at + 4096;
+        } else {
+            if (clock_vma) kfree(clock_vma);
+            if (code_vma) kfree(code_vma);
+        }
+    }
+#endif
+
     /* Map initial top stack page (and one page below if args+env need >2KB) */
     uint64_t top_frame_phys = vmm_map_user_page(as, top_page_vaddr);
     if (!top_frame_phys) {
@@ -478,10 +498,13 @@ int elf_load_into_ex(const uint8_t* image, uint64_t image_size, uint64_t file_si
 
     /* 5. Prepare AUXV entries */
     uint64_t is_secure = (proc && proc->agent_id > 0) ? 1ULL : 0ULL;
-    struct auxv_pair auxv[16];
+    struct auxv_pair auxv[17];
     int n_auxv = 0;
     auxv[n_auxv++] = (struct auxv_pair){ 31 /* AT_EXECFN */, execfn_va };
     auxv[n_auxv++] = (struct auxv_pair){ 25 /* AT_RANDOM */, at_random_va };
+#if CONFIG_VDSO
+    if (vdso_va) auxv[n_auxv++] = (struct auxv_pair){ 33 /* AT_SYSINFO_EHDR */, vdso_va };
+#endif
     auxv[n_auxv++] = (struct auxv_pair){ 23 /* AT_SECURE */, is_secure };
     auxv[n_auxv++] = (struct auxv_pair){ 17 /* AT_CLKTCK */, 100 };
     auxv[n_auxv++] = (struct auxv_pair){ 14 /* AT_EGID */,   0 };

@@ -182,6 +182,8 @@ typedef struct process {
 
     uint32_t sleep_deadline;    /* Tick deadline for sleep/nanosleep */
     struct process* sleep_next; /* Next pointer in timer sleep wait queue */
+    uint64_t exact_deadline;   /* see timer_sleep_until() */
+    struct process* exact_next;
     uint32_t cpu_ticks;         /* Ticks consumed while running */
     int nice;                   /* Scheduling nice value (-20 to 19) */
 

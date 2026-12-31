@@ -1,4 +1,5 @@
 #include "idt.h"
+#include "clock.h"
 #include "io.h"
 #include "vga.h"
 #include "serial.h"
@@ -63,7 +64,7 @@ extern void irq3(void);  extern void irq4(void);  extern void irq5(void);
 extern void irq6(void);  extern void irq7(void);  extern void irq8(void);
 extern void irq9(void);  extern void irq10(void); extern void irq11(void);
 extern void irq12(void); extern void irq13(void); extern void irq14(void);
-extern void irq15(void);
+extern void irq15(void); extern void irq16(void); extern void irq17(void);
 
 extern void isr128(void);
 
@@ -154,6 +155,7 @@ void idt_install(void) {
     idt_set_gate(42, (uint64_t)irq10, 0x08, 0x8E); idt_set_gate(43, (uint64_t)irq11, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)irq12, 0x08, 0x8E); idt_set_gate(45, (uint64_t)irq13, 0x08, 0x8E);
     idt_set_gate(46, (uint64_t)irq14, 0x08, 0x8E); idt_set_gate(47, (uint64_t)irq15, 0x08, 0x8E);
+    idt_set_gate(CLOCK_VECTOR, (uint64_t)irq16, 0x08, 0x8E); idt_set_gate(255, (uint64_t)irq17, 0x08, 0x8E);
 
     /* System call gate: 0xEF = DPL 3 Trap Gate (preserves IF=1 across int 0x80) */
     idt_set_gate(128, (uint64_t)isr128, 0x08, 0xEF);
@@ -281,11 +283,16 @@ int in_interrupt(void) {
 }
 
 void irq_handler(struct registers* regs) {
+    if (regs->int_no == 255) return;
     g_irq_nesting++;
 
-    if (regs->int_no >= 40)
-        outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    if (regs->int_no == CLOCK_VECTOR) {
+        clock_interrupt_done();
+    } else {
+        if (regs->int_no >= 40)
+            outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
 
     TRACE(TR_IRQ, EV_IRQ, regs->int_no - 32, 0);
     int hcnt = interrupt_handler_counts[regs->int_no];

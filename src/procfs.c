@@ -691,6 +691,8 @@ static int proc_maps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t
             append_str(text, &pos, 2048, "                 [heap]");
         } else if (v->flags & VMA_FLAG_STACK) {
             append_str(text, &pos, 2048, "                 [stack]");
+        } else if (v->flags & VMA_FLAG_VDSO) {
+            append_str(text, &pos, 2048, v->offset ? "                 [vdso]" : "                 [vvar]");
         } else if (v->flags & VMA_FLAG_FILE) {
             append_str(text, &pos, 2048, "                 ");
             append_str(text, &pos, 2048, p->exe_path[0] ? p->exe_path : p->name);

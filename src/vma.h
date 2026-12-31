@@ -14,6 +14,7 @@
 #define VMA_FLAG_HEAP    0x08
 #define VMA_FLAG_DEVICE  0x10
 #define VMA_FLAG_SHARED  0x20
+#define VMA_FLAG_VDSO    0x40    /* the clock and the library of src/vdso; the same frames for all, never writable */
 
 struct vnode;
 struct process;
@@ -44,6 +45,7 @@ int vma_share_file_page(struct process* proc, vma_t* vma, uint64_t page_va); /* 
 void vma_file_changed(uint32_t inode);
 int vma_overlaps(struct process* proc, uint64_t start, uint64_t end);
 uint64_t vma_find_free_gap(struct process* proc, uint64_t len);
+uint64_t vma_find_free_gap_in(vma_t* list, uint64_t aslr_offset, uint64_t len);
 int vma_unmap_range(struct process* proc, uint64_t start, uint64_t len);
 int vma_mprotect(struct process* proc, uint64_t start, uint64_t len, int prot);
 

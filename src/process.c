@@ -238,6 +238,8 @@ void process_init_table(int use_kshell) {
     memset(&shell->sigaltstack, 0, sizeof(shell->sigaltstack));
     shell->sleep_deadline = 0;
     shell->sleep_next = 0;
+    shell->exact_deadline = 0;
+    shell->exact_next = 0;
     shell->cpu_ticks = 0;
     shell->nice = 0;
     shell->current_op_flags = 0;
@@ -475,6 +477,8 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->is_forked = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = (parent_pid > 0 && process_find_by_pid(parent_pid)) ? process_find_by_pid(parent_pid)->nice : 0;
     p->heap_end = tg->heap_end;
@@ -522,6 +526,8 @@ void process_destroy(process_t* p) {
     }
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->num_poll_channels = 0;
 
     if (p->group) {
@@ -668,6 +674,8 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
     p->wait_channel = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;
@@ -933,6 +941,8 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     p->wait_channel = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;

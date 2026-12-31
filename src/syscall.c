@@ -21,6 +21,7 @@
 #include "vfs.h"
 #include "errno.h"
 #include "timer.h"
+#include "clock.h"
 #include "pmm.h"
 #include "paging.h"
 #include "vma.h"
@@ -761,6 +762,17 @@ static int do_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufs
     size_t to_copy = ((size_t)len < bufsiz) ? (size_t)len : bufsiz;
     if (copy_to_user(buf, target_buf, (uint32_t)to_copy) != 0) return -EFAULT;
     return (int)to_copy;
+}
+
+/* For nanosleep: sleep, and say how much was left if a signal ended it */
+static int finish_sleep(uint64_t until, struct timespec* rem) {
+    const int err = timer_sleep(until);
+    if (err == -EINTR && rem && validate_user_buffer(rem, sizeof(*rem), 1) == 0) {
+        const uint64_t now = clock_ns(), left = until > now ? until - now : 0;
+        struct timespec krem = { (int64_t)(left / NS_PER_SEC), (int64_t)(left % NS_PER_SEC) };
+        copy_to_user(rem, &krem, sizeof(krem));
+    }
+    return err;
 }
 
 void syscall_handler_internal(struct syscall_args* regs) {
@@ -3309,7 +3321,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (res) {
                 int err = validate_user_buffer(res, sizeof(struct timespec), 1);
                 if (err != 0) { regs->eax = (uint64_t) err; break; }
-                struct timespec kres = { 0, 10000000L }; /* 10ms */
+                struct timespec kres = { 0, clock_is_exact() ? 1L : (long)NS_PER_TICK };
                 copy_to_user(res, &kres, sizeof(kres));
             }
             regs->eax = 0;
@@ -3328,36 +3340,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint64_t) -EINVAL;
                 break;
             }
-            uint32_t ticks = 0;
+            const int clk = (int) regs->ebx;
+            uint64_t until;
+            if (kreq.tv_sec < 0) { regs->eax = (uint64_t) -EINVAL; break; }
             if (flags & 1) { /* TIMER_ABSTIME */
-                uint32_t now_ticks = timer_get_ticks();
-                int64_t target_ticks = kreq.tv_sec * 100LL + (kreq.tv_nsec + 9999999LL) / 10000000LL;
-                if (target_ticks > (int64_t)now_ticks) {
-                    ticks = (uint32_t)(target_ticks - now_ticks);
-                }
+                uint64_t sec = (uint64_t) kreq.tv_sec;
+                if (clk == CLOCK_REALTIME) sec = sec > clock_real_sec() ? sec - clock_real_sec() : 0;
+                until = sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER : sec * NS_PER_SEC + (uint64_t) kreq.tv_nsec;
             } else {
-                ticks = (uint32_t)(kreq.tv_sec * 100ULL + (kreq.tv_nsec + 9999999ULL) / 10000000ULL);
+                until = clock_deadline((uint64_t) kreq.tv_sec, (uint64_t) kreq.tv_nsec);
             }
-            if (ticks == 0) { regs->eax = 0; break; }
-            process_t* me = scheduler_current();
-            uint32_t start = timer_get_ticks();
-            uint32_t deadline = start + ticks;
-            timer_sleep_enqueue(me, deadline);
-            scheduler_wait_channel(&me->sleep_deadline);
-            timer_sleep_dequeue(me);
-            uint32_t now = timer_get_ticks();
-            if (now < deadline) {
-                if (rem && !(flags & 1)) {
-                    if (validate_user_buffer(rem, sizeof(struct timespec), 1) == 0) {
-                        uint32_t rem_ticks = deadline - now;
-                        struct timespec krem = { rem_ticks / 100u, (rem_ticks % 100u) * 10000000L };
-                        copy_to_user(rem, &krem, sizeof(krem));
-                    }
-                }
-                regs->eax = (uint64_t) -EINTR;
-            } else {
-                regs->eax = 0;
-            }
+            regs->eax = (uint64_t) finish_sleep(until, flags & 1 ? NULL : rem);
             break;
         }
 
@@ -3459,13 +3452,16 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* utimeout = (void*) regs->edi;
             if (nfds < 0 || nfds > 1024) { regs->eax = (uint64_t) -EINVAL; break; }
             if (nfds > MAX_FDS) nfds = MAX_FDS;
-            int timeout_ms = -1;
+            int timeout_ms = -1; /* 0: do not wait, less: for ever */
+            uint64_t wait_ns = 0;
             if (utimeout) {
                 if (regs->eax == __NR_select) {
                     struct timeval ktv;
                     if (validate_user_buffer(utimeout, sizeof(ktv), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
                     copy_from_user(&ktv, utimeout, sizeof(ktv));
-                    timeout_ms = (int)((int64_t)ktv.tv_sec * 1000LL + ((int64_t)ktv.tv_usec + 999LL) / 1000LL);
+                    if (ktv.tv_sec < 0 || ktv.tv_usec < 0) { regs->eax = (uint64_t) -EINVAL; break; }
+                    wait_ns = (uint64_t)ktv.tv_sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER
+                                  : (uint64_t)ktv.tv_sec * NS_PER_SEC + (uint64_t)ktv.tv_usec * 1000U;
                 } else {
                     struct timespec kts;
                     if (validate_user_buffer(utimeout, sizeof(kts), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
@@ -3474,9 +3470,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         regs->eax = (uint64_t) -EINVAL;
                         break;
                     }
-                    timeout_ms = (int)(kts.tv_sec * 1000LL + (kts.tv_nsec + 999999LL) / 1000000LL);
+                    wait_ns = (uint64_t)kts.tv_sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER
+                                  : (uint64_t)kts.tv_sec * NS_PER_SEC + (uint64_t)kts.tv_nsec;
                 }
-                if (timeout_ms < 0) timeout_ms = 0;
+                timeout_ms = wait_ns != 0;
             }
             if (regs->eax == __NR_pselect6 && regs->ebp) {
                 struct pselect_sigarg { const sigset_t* ss; size_t ss_len; } psa;
@@ -3510,8 +3507,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 copy_from_user(emask, exceptfds, mask_bytes);
             }
             process_t* me = scheduler_current();
-            uint32_t start_ticks = timer_get_ticks();
-            uint32_t deadline = (timeout_ms > 0) ? (start_ticks + (uint32_t)((timeout_ms + 9) / 10)) : 0;
+            const uint64_t deadline = timeout_ms > 0 ? clock_deadline(0, wait_ns) : 0;
             uint64_t out_r[2] = {0, 0}, out_w[2] = {0, 0}, out_e[2] = {0, 0};
             int total_ready = 0;
             for (;;) {
@@ -3554,7 +3550,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     }
                 }
                 if (total_ready != 0 || timeout_ms == 0) break;
-                if (timeout_ms > 0 && timer_get_ticks() >= deadline) break;
+                if (timeout_ms > 0 && clock_ns() >= deadline) break;
                 MIGHT_SLEEP("sys_select");
                 STRESS_PREEMPT("select_before_sleep", 8);
                 uint64_t sf = irq_save();
@@ -3563,8 +3559,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     continue;
                 }
                 if (timeout_ms > 0) {
-                    if (timer_get_ticks() >= deadline) { irq_restore(sf); break; }
-                    timer_sleep_enqueue(me, deadline);
+                    if (clock_ns() >= deadline) { irq_restore(sf); break; }
+                    timer_sleep_until(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS)
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                 }
@@ -4096,10 +4092,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (tv) {
                 int err = validate_user_buffer(tv, sizeof(struct timeval), 1);
                 if (err != 0) { regs->eax = (uint32_t) err; break; }
-                uint32_t ticks = timer_get_ticks();
+                const uint64_t ns = clock_ns();
                 struct timeval ktv;
-                ktv.tv_sec = rtc_get_boot_epoch() + (ticks / 100u);
-                ktv.tv_usec = (ticks % 100u) * 10000u;
+                ktv.tv_sec = clock_real_sec() + ns / NS_PER_SEC;
+                ktv.tv_usec = ns % NS_PER_SEC / 1000u;
                 copy_to_user(tv, &ktv, sizeof(struct timeval));
             }
             if (tz) {
@@ -4117,14 +4113,15 @@ void syscall_handler_internal(struct syscall_args* regs) {
             struct timespec* tp = (struct timespec*) regs->ecx;
             int err = validate_user_buffer(tp, sizeof(struct timespec), 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
-            uint32_t ticks = timer_get_ticks();
+            const uint64_t ns = clock_ns();
             struct timespec ktp;
-            if (clk_id == CLOCK_REALTIME) {
-                ktp.tv_sec = rtc_get_boot_epoch() + (ticks / 100u);
-                ktp.tv_nsec = (ticks % 100u) * 10000000u;
-            } else if (clk_id == CLOCK_MONOTONIC || clk_id == 4 /* CLOCK_MONOTONIC_RAW */ || clk_id == 7 /* CLOCK_BOOTTIME */) {
-                ktp.tv_sec = ticks / 100u;
-                ktp.tv_nsec = (ticks % 100u) * 10000000u;
+            if (clk_id == CLOCK_REALTIME || clk_id == 5 /* CLOCK_REALTIME_COARSE */) {
+                ktp.tv_sec = clock_real_sec() + ns / NS_PER_SEC;
+                ktp.tv_nsec = ns % NS_PER_SEC;
+            } else if (clk_id == CLOCK_MONOTONIC || clk_id == 4 /* CLOCK_MONOTONIC_RAW */ ||
+                       clk_id == 6 /* CLOCK_MONOTONIC_COARSE */ || clk_id == 7 /* CLOCK_BOOTTIME */) {
+                ktp.tv_sec = ns / NS_PER_SEC;
+                ktp.tv_nsec = ns % NS_PER_SEC;
             } else if (clk_id == 2 /* CLOCK_PROCESS_CPUTIME_ID */) {
                 process_t* cur = scheduler_current();
                 uint32_t pticks = (cur && cur->group) ? cur->group->cpu_ticks_total : (cur ? cur->cpu_ticks : 0);
@@ -4155,30 +4152,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
-            uint32_t ticks = kreq.tv_sec * 100u + (kreq.tv_nsec + 9999999u) / 10000000u;
-            process_t* me = scheduler_current();
-            if (ticks == 0) { regs->eax = 0; break; }
-            uint32_t start = timer_get_ticks();
-            uint32_t deadline = start + ticks;
-            timer_sleep_enqueue(me, deadline);
-            scheduler_wait_channel(&me->sleep_deadline);
-            timer_sleep_dequeue(me);
-            uint32_t now = timer_get_ticks();
-            if (now < deadline) {
-                if (rem) {
-                    err = validate_user_buffer(rem, sizeof(struct timespec), 1);
-                    if (err == 0) {
-                        uint32_t rem_ticks = deadline - now;
-                        struct timespec krem;
-                        krem.tv_sec = rem_ticks / 100u;
-                        krem.tv_nsec = (rem_ticks % 100u) * 10000000u;
-                        copy_to_user(rem, &krem, sizeof(struct timespec));
-                    }
-                }
-                regs->eax = (uint32_t) -EINTR;
-            } else {
-                regs->eax = 0;
-            }
+            if (kreq.tv_sec < 0) { regs->eax = (uint32_t) -EINVAL; break; }
+            regs->eax = (uint32_t) finish_sleep(clock_deadline((uint64_t) kreq.tv_sec, (uint64_t) kreq.tv_nsec), rem);
             break;
         }
 
@@ -4295,12 +4270,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             process_t* me = scheduler_current();
 
-            uint32_t start_ticks = timer_get_ticks();
-            uint32_t deadline = 0;
-            if (timeout > 0) {
-                uint32_t wait_ticks = (uint32_t)((timeout + 9) / 10);
-                deadline = start_ticks + wait_ticks;
-            }
+            const uint64_t deadline = timeout > 0 ? clock_deadline(0, (uint64_t)timeout * 1000000U) : 0;
 
             struct pollfd kfds[MAX_POLL_CHANNELS];
             if (nfds > 0) {
@@ -4366,8 +4336,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 if (timeout > 0) {
-                    uint32_t now = timer_get_ticks();
-                    if (now >= deadline) {
+                    if (clock_ns() >= deadline) {
                         ret_val = 0;
                         break;
                     }
@@ -4382,12 +4351,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     continue;
                 }
                 if (timeout > 0) {
-                    if (timer_get_ticks() >= deadline) {
+                    if (clock_ns() >= deadline) {
                         irq_restore(pf);
                         ret_val = 0;
                         break;
                     }
-                    timer_sleep_enqueue(me, deadline);
+                    timer_sleep_until(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS) {
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                     }
@@ -4400,7 +4369,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 /* Check timeout again after waking */
-                if (timeout > 0 && timer_get_ticks() >= deadline) {
+                if (timeout > 0 && clock_ns() >= deadline) {
                     ready_count = 0;
                     for (uint32_t i = 0; i < nfds; i++) {
                         kfds[i].revents = 0;

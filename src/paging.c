@@ -1,4 +1,5 @@
 #include "paging.h"
+#include "clock.h"
 #include "trace.h"
 #include "idt.h"
 #include "vga.h"
@@ -231,6 +232,23 @@ static void handle_page_fault(struct registers* regs) {
                 uint64_t page_va = faulting_addr & ~0xFFFULL;
                 uint64_t off_in_vma = page_va - vma->start;
                 uint64_t file_offset = vma->offset + off_in_vma;
+
+#if CONFIG_VDSO
+                if (vma->flags & VMA_FLAG_VDSO) {
+                    const uint64_t frame = vdso_frame(file_offset / FRAME_SIZE);
+                    const uint64_t rights = PAGE_PRESENT | PAGE_USER | (vma->prot & VMA_PROT_EXEC ? 0 : PAGE_NX)
+#ifdef MYOS_MUTATE_VDSO_WRITE
+                        | PAGE_WRITE
+#endif
+                        ;
+                    pmm_ref(frame);
+                    if (vmm_map_page(&proc->as, page_va, frame, rights) != 0) {
+                        pmm_unref(frame);
+                        page_fault_out_of_memory(regs, in_uaccess, page_va);
+                    }
+                    return;
+                }
+#endif
 
                 /* Handle tmpfs files */
                 if ((vma->flags & VMA_FLAG_FILE) && vma->file && tmpfs_is_tmpfs_vnode(vma->file)) {

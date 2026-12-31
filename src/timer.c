@@ -9,6 +9,8 @@
 #include "console.h"
 #include "serial.h"
 #include "trace.h"
+#include "clock.h"
+#include "errno.h"
 
 static volatile uint32_t tick_count = 0;
 static volatile uint32_t idle_tick_count = 0;
@@ -32,6 +34,69 @@ static void timer_sleep_dequeue_unlocked(process_t* p) {
         cur->sleep_next = p->sleep_next;
         p->sleep_next = 0;
         p->sleep_deadline = 0;
+    }
+}
+
+/* Waits for a time in ns, in a queue of their own. Interrupts are off. */
+static process_t* exact_head = 0;
+
+static void exact_remove(process_t* p) {
+    process_t** at = &exact_head;
+    while (*at && *at != p) at = &(*at)->exact_next;
+    if (!*at) return;
+    *at = p->exact_next;
+    p->exact_next = 0;
+    p->exact_deadline = 0;
+}
+
+void timer_sleep_until(process_t* p, uint64_t ns) {
+    if (!p) return;
+    uint64_t f = irq_save();
+    exact_remove(p);
+    p->exact_deadline = ns;
+    process_t** at = &exact_head;
+    while (*at && (*at)->exact_deadline <= ns) at = &(*at)->exact_next;
+    p->exact_next = *at;
+    *at = p;
+#ifndef MYOS_MUTATE_TIMER_LOST
+    if (exact_head == p) clock_interrupt_at(ns);
+#endif
+    irq_restore(f);
+}
+
+static int wake_sleeper(process_t* p) {
+    if (p->state != PROC_WAITING || p->is_stopped || p->uninterruptible_wait) return 0;
+    p->state = PROC_READY;
+    p->wait_channel = 0;
+    p->num_poll_channels = 0;
+    TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
+    return 1;
+}
+
+/* Returns whether somebody can go on */
+static int exact_run(void) {
+    if (!exact_head) return 0;
+    int woke = 0;
+    const uint64_t now = clock_ns();
+    while (exact_head && exact_head->exact_deadline <= now) {
+        process_t* p = exact_head;
+        exact_head = p->exact_next;
+        p->exact_next = 0;
+        p->exact_deadline = 0;
+        woke |= wake_sleeper(p);
+    }
+#ifndef MYOS_MUTATE_TIMER_LOST
+    if (exact_head) clock_interrupt_at(exact_head->exact_deadline);
+#endif
+    return woke;
+}
+
+/* The interrupt between two ticks */
+static void clock_callback(struct registers* regs) {
+    (void)regs;
+    if (exact_run()) {
+        scheduler_request_preempt();
+        scheduler_tick();
     }
 }
 
@@ -62,6 +127,7 @@ void timer_sleep_dequeue(process_t* p) {
     if (!p) return;
     uint64_t f = irq_save();
     timer_sleep_dequeue_unlocked(p);
+    exact_remove(p);
     irq_restore(f);
 }
 
@@ -73,6 +139,7 @@ int timer_sleep_queue_count(void) {
         count++;
         cur = cur->sleep_next;
     }
+    for (cur = exact_head; cur && count < MAX_PROCESSES + 4; cur = cur->exact_next) count++;
     irq_restore(f);
     return count;
 }
@@ -105,6 +172,7 @@ static void timer_callback(struct registers* regs) {
     if (++s_part < s_speed) return;
     s_part = 0;
     tick_count++;
+    clock_tick(tick_count);
     serial_log_tick();
 
     process_t* cur = scheduler_current();
@@ -121,19 +189,13 @@ static void timer_callback(struct registers* regs) {
     }
 
     /* Process sorted sleep timer queue: wake tasks whose deadline has passed */
-    int woke_any = 0;
+    int woke_any = exact_run();
     while (sleep_queue_head && (int32_t)(tick_count - sleep_queue_head->sleep_deadline) >= 0) {
         process_t* p = sleep_queue_head;
         sleep_queue_head = p->sleep_next;
         p->sleep_next = 0;
         p->sleep_deadline = 0;
-        if (p->state == PROC_WAITING && !p->is_stopped && !p->uninterruptible_wait) {
-            p->state = PROC_READY;
-            p->wait_channel = 0;
-            p->num_poll_channels = 0;
-            woke_any = 1;
-            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
-        }
+        woke_any |= wake_sleeper(p);
     }
 
     /* Process armed timerfds */
@@ -144,7 +206,7 @@ static void timer_callback(struct registers* regs) {
     }
 
     /* Process alarms */
-    for (int i = 0; i < MAX_PROCESSES; i++) {
+    for (int i = 0; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (p && p->state != PROC_UNUSED && p->state != PROC_ZOMBIE && p->alarm_ticks > 0) {
             if (--p->alarm_ticks == 0) {
@@ -166,6 +228,24 @@ uint32_t timer_get_idle_ticks(void) {
 
 void timer_install(uint32_t frequency) {
     register_interrupt_handler(32, &timer_callback);
+    register_interrupt_handler(CLOCK_VECTOR, &clock_callback);
 
     set_rate(frequency);
+}
+
+int timer_sleep(uint64_t until) {
+    process_t* me = scheduler_current();
+    uint64_t f = irq_save();
+    if (clock_ns() >= until) {
+        irq_restore(f);
+        return 0;
+    }
+    if (signal_has_deliverable(me)) {
+        irq_restore(f);
+        return -EINTR;
+    }
+    timer_sleep_until(me, until);
+    scheduler_sleep_channel_irq(&me->exact_deadline, f);
+    timer_sleep_dequeue(me);
+    return clock_ns() >= until ? 0 : -EINTR;
 }

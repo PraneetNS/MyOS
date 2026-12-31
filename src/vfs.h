@@ -114,8 +114,8 @@ struct stat {
 };
 
 struct timeval {
-    uint32_t tv_sec;
-    uint32_t tv_usec;
+    int64_t tv_sec;
+    int64_t tv_usec;
 };
 
 #ifndef _STRUCT_TIMESPEC

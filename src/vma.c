@@ -196,18 +196,22 @@ int vma_overlaps(process_t* proc, uint64_t start, uint64_t end) {
 #define MMAP_TOP_START    0x00007F0000000000ULL
 
 uint64_t vma_find_free_gap(process_t* proc, uint64_t len) {
-    if (!proc || len == 0) return 0;
+    return proc ? vma_find_free_gap_in(proc->vma_list, proc->aslr_mmap_offset, len) : 0;
+}
+
+uint64_t vma_find_free_gap_in(vma_t* list, uint64_t aslr_offset, uint64_t len) {
+    if (len == 0) return 0;
     len = (len + 4095) & ~4095ULL;
 
     uint64_t mmap_top = MMAP_TOP_START;
-    if (proc->aslr_mmap_offset > 0 && proc->aslr_mmap_offset < (MMAP_TOP_START - MMAP_BOTTOM_LIMIT - len)) {
-        mmap_top -= proc->aslr_mmap_offset;
+    if (aslr_offset > 0 && aslr_offset < (MMAP_TOP_START - MMAP_BOTTOM_LIMIT - len)) {
+        mmap_top -= aslr_offset;
     }
 
     uint64_t cur_bottom = MMAP_BOTTOM_LIMIT;
     uint64_t best_addr = 0;
 
-    vma_t* curr = proc->vma_list;
+    vma_t* curr = list;
     while (curr) {
         if (curr->end <= MMAP_BOTTOM_LIMIT) {
             curr = curr->next;
@@ -396,6 +400,7 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     while (check < end) {
         vma_t* v = vma_find(proc, check);
         if (!v) return -ENOMEM;
+        if ((prot & 0x2) && (v->flags & VMA_FLAG_VDSO)) return -EACCES;
         /* Inside an agent, adding PROT_EXEC to a file-backed VMA requires CAP_EXEC */
         if ((prot & 0x4) && proc->agent_id > 0 && (v->flags & VMA_FLAG_FILE)) {
             if (!v->file_path[0]) {

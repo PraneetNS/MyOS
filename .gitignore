@@ -12,6 +12,7 @@ tools/toolchain/*.tgz
 *.a
 *.elf
 *.d
+src/vdso/vdso.so
 isodir/
 build/
 dist/

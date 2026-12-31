@@ -76,6 +76,8 @@ IRQ 12, 44
 IRQ 13, 45
 IRQ 14, 46
 IRQ 15, 47
+IRQ 16, 64      /* timer of the local APIC, see src/clock.c */
+IRQ 17, 255     /* the local APIC had nothing after all */
 
 /* System Call Gate (int $0x80) */
 .global isr128

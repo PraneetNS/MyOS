@@ -227,8 +227,8 @@ clock_t _times(struct tms *buf) {
 
 int _gettimeofday(struct timeval *tv, void *tz) {
     struct {
-        uint32_t tv_sec;
-        uint32_t tv_usec;
+        int64_t tv_sec;
+        int64_t tv_usec;
     } ktv;
     int ret = __syscall2(SYS_GETTIMEOFDAY, (long)&ktv, (long)tz);
     if (ret < 0) {

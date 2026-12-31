@@ -4,6 +4,7 @@
 #include "scheduler.h"
 #include "process.h"
 #include "timer.h"
+#include "clock.h"
 #include "rtc.h"
 #include "signal.h"
 #include "agent.h"
@@ -1070,12 +1071,7 @@ int epoll_wait_op(open_file_t* ep_of, struct epoll_event* out_events, int maxeve
     me->active_wait_of = ep_of;
 
     epoll_inst_t* ep = (epoll_inst_t*) ep_of->priv;
-    uint32_t deadline = 0;
-    if (timeout_ms > 0) {
-        uint32_t wait_ticks = (uint32_t)((timeout_ms + 9) / 10);
-        if (wait_ticks == 0) wait_ticks = 1;
-        deadline = timer_get_ticks() + wait_ticks;
-    }
+    const uint64_t deadline = timeout_ms > 0 ? clock_deadline(0, (uint64_t)timeout_ms * 1000000U) : 0;
 
     int ready_count = 0;
     int ret_val = 0;
@@ -1126,7 +1122,7 @@ int epoll_wait_op(open_file_t* ep_of, struct epoll_event* out_events, int maxeve
             break;
         }
 
-        if (timeout_ms > 0 && (int32_t)(timer_get_ticks() - deadline) >= 0) {
+        if (timeout_ms > 0 && clock_ns() >= deadline) {
             kmutex_unlock(&s_epoll_lock);
             ret_val = 0;
             break;
@@ -1145,12 +1141,12 @@ int epoll_wait_op(open_file_t* ep_of, struct epoll_event* out_events, int maxeve
             continue;
         }
         if (timeout_ms > 0) {
-            if ((int32_t)(timer_get_ticks() - deadline) >= 0) {
+            if (clock_ns() >= deadline) {
                 irq_restore(ef);
                 ret_val = 0;
                 break;
             }
-            timer_sleep_enqueue(me, deadline);
+            timer_sleep_until(me, deadline);
             add_poll_channel_unique(me, &me->sleep_deadline);
         }
 

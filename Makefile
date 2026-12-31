@@ -36,7 +36,7 @@ LDFLAGS = -m elf_x86_64 -T boot/linker.ld -nostdlib -z max-page-size=0x1000
 OBJS = boot/boot.o boot/gdt_flush.o boot/idt_flush.o boot/isr.o boot/paging_asm.o \
        boot/usermode_asm.o boot/task_switch.o boot/resume_state.o boot/uaccess.o \
        boot/syscall_entry.o \
-       src/kernel.o src/console.o src/font.o src/gdt.o src/idt.o src/timer.o src/keyboard.o \
+       src/kernel.o src/console.o src/font.o src/gdt.o src/idt.o src/timer.o src/clock.o boot/vdso_image.o src/keyboard.o \
        src/pmm.o src/paging.o src/kheap.o src/kstack.o src/tss.o src/syscall.o src/futex.o \
        src/ata.o src/blkdev.o src/virtio_blk.o src/fs.o src/elf.o src/shell.o src/vmm.o src/vma.o \
        src/process.o src/scheduler.o src/kmutex.o src/stress.o src/pipe.o src/serial.o src/bcache.o src/vfs.o src/fat16.o \
@@ -78,6 +78,15 @@ src/drivers/%.o: src/drivers/%.c
 src/fs/%.o: src/fs/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The small library in every address space, see src/vdso/vdso.c
+VDSO = src/vdso/vdso.so
+$(VDSO): src/vdso/vdso.c src/vdso/clock_page.h src/vdso/vdso.lds
+	$(CC) -shared -fPIC -O2 -std=gnu11 -Wall -Wextra -ffreestanding -nostdlib -mno-sse -mno-mmx -mno-avx \
+	  -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden -s \
+	  -Wl,-shared,-T,src/vdso/vdso.lds,-soname,linux-vdso.so.1,--hash-style=both,--build-id=none,-z,max-page-size=4096 -o $@ $<
+
+boot/vdso_image.o: $(VDSO)
+
 src/net/%.o: src/net/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -94,7 +103,7 @@ isodir/boot/grub/grub.cfg: boot/grub.cfg
 
 # --- Small build, see docs/tiny.md: make TINY=1. It has its own objects, in build/tiny. ---
 TINY_DIR = build/tiny
-TINY_LEFT_OUT = src/font.o src/fb.o src/mouse.o src/input.o src/keyboard.o src/fs.o src/shell.o src/stress.o src/net/%
+TINY_LEFT_OUT = src/font.o src/fb.o src/mouse.o src/input.o src/keyboard.o src/fs.o src/shell.o src/stress.o src/net/% boot/vdso_image.o
 TINY_OBJS = $(addprefix $(TINY_DIR)/,$(filter-out $(TINY_LEFT_OUT) src/drivers/% src/fs/% src/myfs/%,$(OBJS)) src/fs/romfs.o src/tiny.o)
 TINY_CFLAGS = $(filter-out -O2 -DMYOS_TESTING=1,$(CFLAGS)) -Os -ffunction-sections -fdata-sections -DMYOS_TINY=1 -DKHEAP_DEBUG=0
 
@@ -170,7 +179,7 @@ release: $(ISO) myos-desktop.iso disk.img
 	fi
 
 clean:
-	rm -f boot/*.o src/*.o src/*/*.o boot/*.d src/*.d src/*/*.d $(KERNEL_BIN) $(ISO) myos-desktop.iso
+	rm -f boot/*.o src/*.o src/*/*.o boot/*.d src/*.d src/*/*.d $(VDSO) $(KERNEL_BIN) $(ISO) myos-desktop.iso
 	rm -rf isodir dist
 
 .PHONY: all run run-tiny run-desktop test clean release

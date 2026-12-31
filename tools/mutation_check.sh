@@ -176,6 +176,22 @@ for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     fi
     rm -f "$LOG_FILE"
 done
+# The clock: a page that programs could write to, and an interrupt between two ticks that is not asked for
+for name in VDSO_WRITE TIMER_LOST; do
+    touch src/paging.c src/timer.c
+    make EXTRA_CFLAGS="-DMYOS_MUTATE_$name" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    if python3 tools/hwtest_clock.py > "$LOG_FILE" 2>&1 || ! grep -q "CLOCK FAILED" "$LOG_FILE"; then
+        echo "$name FAIL: the clock test did not notice it"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    else
+        echo "$name PASS: $(grep -m1 "CLOCK FAILED" "$LOG_FILE")"
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/paging.c src/timer.c
+
 # The old error with a full receive buffer: the slow reader has to notice it
 touch src/net/tcp.c src/net/ethernet.c
 make EXTRA_CFLAGS="-DMYOS_MUTATE_TCP_OVERLAP" -j"$(nproc)" > /dev/null 2>&1
