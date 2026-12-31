@@ -1,6 +1,6 @@
 # Performance
 
-> **Verified against:** v0.11.0-26-gda3d555 (da3d555)
+> **Verified against:** v0.11.0-31-gf5c5ba8 (f5c5ba8)
 
 How fast MyOS is, measured against Linux on the same virtual machine. **MyOS is slower in most rows, in some by a
 factor of hundreds.** Nothing has been optimized for these numbers yet: this is the starting point.
@@ -102,6 +102,90 @@ The first row is proven by an experiment. The others are read from the source; t
 | Host processor use while idle | 1.3% | 1.2% | 4.2% |
 <!-- /system -->
 
+### Processes, threads, desktop
+
+A normal MyOS is running with its services, which already take part of its 128 places for processes and threads. Linux was stopped at 5,000.
+
+<!-- limits -->
+| | MyOS | Linux |
+|:---|---:|---:|
+| More processes | 114 | 5000 (stopped there) |
+| More threads | 113 | 5000 (stopped there) |
+| Memory for each forked process that sleeps | 124 KB | 61 KB |
+| Memory for each sleeping thread | 68 KB | 25 KB |
+| Start of QEMU to the desktop | 2.81 s (2.74 to 2.92) | |
+| RAM in use with the desktop | 30.3 MB | |
+<!-- /limits -->
+
+### What only MyOS has
+
+The last two columns come from experiments with changed kernels: one that does not print its log to the serial port, and one in which
+flow control does nothing.
+
+<!-- bus -->
+| | median | worst | samples | without the kernel's log | without flow control |
+|:---|---:|---:|---:|---:|---:|
+| bus_echo | 2.7 ms | 3.3 ms | 40 | 118.1 µs | 2.4 ms |
+| skill_sys_time | 5.2 ms | 7.3 ms | 40 | 476.6 µs | 4.9 ms |
+| skill_fs_read_1KB | 4.7 ms | 5.4 ms | 40 | 386.5 µs | 5.0 ms |
+| read_1KB_directly | 4247 ns | 4846 ns | 31 | 4422 ns | 4138 ns |
+| model_status | 2.5 ms | 4.6 ms | 40 | 142.2 µs | 2.5 ms |
+| model_complete_host | 57.4 ms | 114.4 ms | 40 | 54.2 ms | 57.7 ms |
+| agent_create_kill | 1.5 ms | 2.0 ms | 31 | 3316 ns | 1.5 ms |
+| agent_create_run_kill | 3.7 ms | 4.1 ms | 31 | 94.4 µs | 3.6 ms |
+| syscall_null_outside | 427 ns | 521 ns | 31 | 380 ns | 374 ns |
+| syscall_null_in_agent | 447 ns | 716 ns | 31 | 383 ns | 379 ns |
+| open_close_outside | 4063 ns | 4834 ns | 31 | 3325 ns | 3567 ns |
+| open_close_in_agent | 3896 ns | 4534 ns | 31 | 3493 ns | 3771 ns |
+| stat_outside | 4123 ns | 4931 ns | 31 | 3614 ns | 3983 ns |
+| stat_in_agent | 4236 ns | 5657 ns | 31 | 4173 ns | 4037 ns |
+| audit_append | 1.2 ms | 1.5 ms | 31 | 1004 ns | 1.2 ms |
+| pipe_byte_no_labels | 1168 ns | 1293 ns | 31 | 1240 ns | 1143 ns |
+| pipe_byte_labels | 1172 ns | 1306 ns | 31 | 1278 ns | 1140 ns |
+<!-- /bus -->
+
+- `bus_echo` is a call to a skill that answers at once: program, bus, skill, bus, program.
+- `model_complete_host` goes to a stand-in for a model on the host that answers at once, through the serial port. It is the cost of the way, without a model.
+- `..._outside` and `..._in_agent` are the same calls by an ordinary program and by an agent with rules for files.
+- The bus takes at most 50 calls per second from one program, so its calls were timed one by one with pauses.
+
+What this says:
+
+- **The kernel's log is almost the whole cost.** Each audit entry is also printed to the serial port. Without that, an entry takes 1 µs and not
+  1.2 ms, a call over the bus 0.12 ms and not 2.7 ms, and making and ending an agent 3 µs and not 1.5 ms.
+- **Capability checks** cost little: the calls inside and outside an agent differ by 0.6 µs at most, and sometimes the agent is the faster one.
+- **Flow control** too: a byte through a pipe takes 1.17 µs, and 1.14 µs in a kernel where flow control does nothing.
+- Reading 1 KB through the `fs.read` skill takes about 1,000 times as long as reading it directly, and still about 90 times without the log.
+- **The way to a model on the host** takes 57 ms, with or without the log. The reason is not known yet.
+
+### Language models
+
+llama.cpp on one processor with AVX2, the same static program and model files in both systems, 32 requests of about 200 tokens with up to 32 tokens
+of answer. In each pair of requests the second starts like the first, so the worker can keep what it has already read.
+
+<!-- models -->
+| | MyOS | Linux | ratio |
+|:---|---:|---:|---:|
+| **smollm2-135m-instruct-q4_k_m.gguf** | | | |
+| Writing | 67 tokens/s | 81 tokens/s | 1.21 |
+| Reading a new prompt | 161 tokens/s | 154 tokens/s | 0.96 |
+| Prompt with a new start | 1240 ms | 1295 ms | 0.96 |
+| Prompt with the same start as the one before | 50 ms | 49 ms | 1.02 |
+| Memory, as the worker reports it | 178 MB | 186 MB | |
+| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | | | |
+| Writing | 16 tokens/s | 27 tokens/s | 1.75 |
+| Reading a new prompt | 55 tokens/s | 54 tokens/s | 0.98 |
+| Prompt with a new start | 3635 ms | 3724 ms | 0.98 |
+| Prompt with the same start as the one before | 140 ms | 148 ms | 0.95 |
+| Memory, as the worker reports it | 495 MB | 611 MB | |
+<!-- /models -->
+
+- **Writing is slower in MyOS**, by about a fifth with the small model and by 40 % with the larger one. The reason is not known yet. The speed also
+  changes from start to start: a [second run](../bench_results/2026-12-31/myos-models-second-run.json) gave 69 against 84 and 14 against 23 tokens per second.
+- **Reading a prompt** is equally fast.
+- **Keeping what was read** makes a prompt with the same start about 25 times faster to read, in both systems.
+- Both systems wrote exactly the same texts. The clock of MyOS has steps of 10 ms, which matters for the shortest times.
+
 ## With emulation (TCG)
 
 **These are numbers of the emulator, not of a processor.** They show what somebody without KVM sees.
@@ -164,7 +248,7 @@ myos against linux: 4 equal within noise, 10 faster, 3 not comparable, 30 slower
 
 ## Method
 
-`make bench` (needs KVM, `musl-gcc`, `xorriso`, `unsquashfs`, `mtools`; it downloads Alpine once and compares its checksum).
+`make bench` for the table at the top, `tools/bench/system.py` for the whole system, `tools/bench/myos.py` for the rest (they need KVM, `musl-gcc`, `xorriso`, `unsquashfs`, `mtools`; it downloads Alpine once and compares its checksum).
 
 - **One program**, [tools/bench/bench.c](../tools/bench/bench.c), a static musl binary. The same file runs in both guests, on the same FAT32 disk image.
 - **Equal machines**: `-machine pc -smp 1 -m 1024 -cpu host`, KVM, `virtio-blk-pci`. The options are in each result file. The virtual processor
@@ -185,8 +269,3 @@ myos against linux: 4 equal within noise, 10 faster, 3 not comparable, 30 slower
 - **Each pull request**: [tools/bench/ci.sh](../tools/bench/ci.sh) builds the base branch too and measures both kernels in turns on the same machine. The build fails if a key
   number gets worse by more than its tolerance in [tolerances.json](../tools/bench/tolerances.json), with the friendly end of the 95 % interval.
 - **Each night**: all benchmarks against Alpine. The table is in the summary of the run, the samples are an artifact.
-
-## Not measured yet
-
-Calls over the intent bus, reading a file through a skill, creating agents, what the capability checks, the audit log and flow control cost,
-the model server, the time to the desktop, and the largest number of processes.
