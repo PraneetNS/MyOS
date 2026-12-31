@@ -21,11 +21,11 @@ def run_qemu_cmd(cmd_input, expect_pattern, timeout=30, do_poweroff=True):
         vm.close()
 
 
-print("=== 1. Testing kmalloc 1024-walk-bound fallback ===")
+print("=== 1. Testing kmalloc in a full heap ===")
 out1 = run_qemu_cmd("kheap_test.elf", "KMALLOC_WALK_BOUND_OK")
-assert "kmalloc 1024-walk-bound fallback verified" in out1
+assert "kmalloc finds the free block among 1100 without a walk" in out1
 assert "KMALLOC_WALK_BOUND_OK" in out1
-print("[PASS] 1024-walk-bound fallback path verified!")
+print("[PASS] Free block found without a walk!")
 
 print("\n=== 2. Testing kmalloc from ISR in DEBUG build (KHEAP_DEBUG=1) ===")
 out2 = run_qemu_cmd("kheap_test.elf --isr", "System halted.", do_poweroff=False)

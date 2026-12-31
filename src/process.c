@@ -31,6 +31,7 @@ void kernel_idle_task(void) {
         scheduler_reap_zombie_threads();
         console_flush_deferred(0);
         serial_drain_to_tty();
+        kheap_patrol();
         if (respawn_shell_needed) {
             int old_pid = respawn_shell_needed;
             respawn_shell_needed = 0;
@@ -50,6 +51,7 @@ void kernel_idle_task(void) {
 }
 
 static process_t table[MAX_PROCESSES];
+int g_process_slots = 1; /* all slots from here on are unused: searches stop here */
 #if CONFIG_STATIC_GROUPS
 static thread_group_t thread_group_table[MAX_PROCESSES];
 #define GROUP0 (&thread_group_table[0])
@@ -164,7 +166,8 @@ int kthread_at_boot(const char* name, void (*fn)(void)) {
    that kill, ps, wait and shutdown pass over them; a negative tid tells them apart for kmutexes. */
 static void start_kthreads(void) {
     for (int i = 0; i < s_kthread_count; i++) {
-        int slot = MAX_PROCESSES - 1 - i;
+        int slot = 1 + i;
+        g_process_slots = slot + 1;
         process_t* p = &table[slot];
         thread_group_t* tg = GROUP0;
         if (kstack_alloc(slot, 0, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
@@ -324,19 +327,20 @@ process_t* process_spawn_by_name(const char* name, int parent_pid) {
 
 process_t* process_get_shell(void) { return &table[0]; }
 process_t* process_table_entry(int i) { return &table[i]; }
+int process_table_index(const process_t* p) { return (int)(p - table); }
 
 process_t* process_find_by_pid(int pid) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].pid == pid && table[i].tid == pid)
             return &table[i];
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].pid == pid)
             return &table[i];
     return 0;
 }
 
 process_t* process_find_by_tid(int tid) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].tid == tid)
             return &table[i];
     return 0;
@@ -344,8 +348,10 @@ process_t* process_find_by_tid(int tid) {
 
 static int alloc_process_slot_embryo(int start_idx) {
     uint64_t f = irq_save();
+    while (g_process_slots > 1 && table[g_process_slots - 1].state == PROC_UNUSED) g_process_slots--;
     for (int i = start_idx; i < MAX_PROCESSES; i++) {
         if (table[i].state == PROC_UNUSED) {
+            if (i >= g_process_slots) g_process_slots = i + 1;
             table[i].state = PROC_EMBRYO;
             table[i].pid = -1;
             table[i].tid = -1;

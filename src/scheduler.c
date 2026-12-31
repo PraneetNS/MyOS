@@ -49,14 +49,13 @@ static void cpu_idle(void) {
 }
 
 static int process_index(process_t* p) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
-        if (process_table_entry(i) == p) return i;
-    return 0;
+    return process_table_index(p);
 }
 
 static process_t* pick_next_from(int idx) {
-    for (int step = 1; step <= MAX_PROCESSES; step++) {
-        int candidate = (idx + step) % MAX_PROCESSES;
+    int candidate = idx;
+    for (int step = 1; step <= g_process_slots; step++) {
+        if (++candidate >= g_process_slots) candidate = 0;
         if (candidate == 0) continue;
         process_t* p = process_table_entry(candidate);
         if (p && p->state == PROC_READY && !p->is_stopped) {
@@ -85,7 +84,7 @@ static void enter_process(process_t* next) {
 
 void wake_waiters_for(int pid) {
     process_t* exiting = process_find_by_pid(pid);
-    for (int i = 0; i < MAX_PROCESSES; i++) {
+    for (int i = 0; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING || p->is_stopped || p->pid == pid) continue;
         if (p->wait_channel != 0) continue;
@@ -123,7 +122,7 @@ static int time_slice_for(process_t* p) {
 
 void scheduler_reap_zombie_threads(void) {
     if (in_interrupt()) return;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
+    for (int i = 1; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (p && p != current && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
             process_destroy(p);
@@ -257,7 +256,7 @@ void scheduler_exit_current(int exit_status) {
         console_on_process_exit(exiting_pid);
 
         /* Reparent children to PID 1 (init / shell) */
-        for (int i = 0; i < MAX_PROCESSES; i++) {
+        for (int i = 0; i < g_process_slots; i++) {
             process_t* child = process_table_entry(i);
             if (child && child->state != PROC_UNUSED && child->ppid == exiting_pid) {
                 child->ppid = 1;
@@ -266,7 +265,7 @@ void scheduler_exit_current(int exit_status) {
 
         /* If there are any other threads in this group, mark them zombie and clean wait state */
         if (p->group) {
-            for (int i = 0; i < MAX_PROCESSES; i++) {
+            for (int i = 0; i < g_process_slots; i++) {
                 process_t* other = process_table_entry(i);
                 if (other && other != p && other->group == p->group && other->state != PROC_UNUSED) {
                     timer_sleep_dequeue(other);
@@ -339,7 +338,7 @@ void scheduler_exit_current(int exit_status) {
         extern tty_t* global_tty;
         if (global_tty && global_tty->fg_pgid == p->pgid) {
             int any_alive = 0;
-            for (int i = 0; i < MAX_PROCESSES; i++) {
+            for (int i = 0; i < g_process_slots; i++) {
                 process_t* other = process_table_entry(i);
                 if (other && other != p && other->state != PROC_UNUSED && other->state != PROC_ZOMBIE && other->pgid == p->pgid) {
                     any_alive = 1;
@@ -362,7 +361,7 @@ void scheduler_exit_current(int exit_status) {
         }
 
         /* Adopt orphaned children into PID 1 */
-        for (int i = 0; i < MAX_PROCESSES; i++) {
+        for (int i = 0; i < g_process_slots; i++) {
             process_t* child = process_table_entry(i);
             if (child && child != p && child->state != PROC_UNUSED && child->ppid == exiting_pid) {
                 child->ppid = 1;
@@ -405,7 +404,7 @@ void scheduler_exit_current(int exit_status) {
 
 static process_t* pick_owner_if_runnable(process_t* me, int owner_id) {
     if (owner_id <= 0) return 0;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
+    for (int i = 1; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p == me || p->state != PROC_READY || p->is_stopped) continue;
         int id = p->tid ? p->tid : p->pid;
@@ -569,7 +568,7 @@ void scheduler_wake_channel(void* channel) {
     if (!channel) return;
     uint64_t wf = irq_save();
     s_wake_epoch++;
-    for (int i = 0; i < MAX_PROCESSES; i++) {
+    for (int i = 0; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING) continue;
         if (p->wait_channel == channel) {

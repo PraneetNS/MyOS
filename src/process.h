@@ -204,6 +204,8 @@ typedef struct process {
 void process_init_table(int use_kshell);
 process_t* process_get_shell(void);
 process_t* process_table_entry(int i);
+int process_table_index(const process_t* p);
+extern int g_process_slots; /* slots in use, with gaps: entries from here on are PROC_UNUSED */
 process_t* process_find_by_pid(int pid);
 process_t* process_find_by_tid(int tid);
 thread_group_t* thread_group_alloc(void);
