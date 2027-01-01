@@ -11,9 +11,24 @@
 #include "flow.h"
 #include "pmm.h"
 
-#define PIPE_BUFFER_PAGES ((PIPE_CAPACITY + FRAME_SIZE - 1) / FRAME_SIZE)
+#define PAGES(bytes) (((bytes) + FRAME_SIZE - 1) / FRAME_SIZE)
 
 static int active_pipe_count = 0;
+
+/* Between a ring and flat memory, in at most two pieces. The caller has checked that there is as much. */
+void ring_get(void* dst, const uint8_t* ring, uint32_t size, uint32_t* tail, uint32_t n) {
+    uint32_t part = size - *tail < n ? size - *tail : n;
+    memcpy(dst, ring + *tail, part);
+    memcpy((uint8_t*)dst + part, ring, n - part);
+    *tail = (*tail + n) % size;
+}
+
+void ring_put(uint8_t* ring, uint32_t size, uint32_t* head, const void* src, uint32_t n) {
+    uint32_t part = size - *head < n ? size - *head : n;
+    memcpy(ring + *head, src, part);
+    memcpy(ring, (const uint8_t*)src + part, n - part);
+    *head = (*head + n) % size;
+}
 
 void pipe_init(void) {
     active_pipe_count = 0;
@@ -32,17 +47,27 @@ int pipe_create(int agent_id, pipe_t** out_pipe) {
 #ifdef MYOS_MUTATE_MEM_PIPE
     agent_id = 0;
 #endif
-    if (!agent_try_charge_mem(agent_id, PIPE_BUFFER_PAGES, "memory: pipe buffer")) {
+    /* A large buffer if there is room for it, else a small one */
+    p->capacity = PIPE_CAPACITY_LARGE;
+    p->buffer = 0;
+    if (p->capacity > PIPE_CAPACITY && agent_try_charge_mem(agent_id, PAGES(p->capacity), 0)) {
+        p->buffer = (uint8_t*) kmalloc(p->capacity);
+        if (!p->buffer) agent_uncharge_mem(agent_id, PAGES(p->capacity));
+    }
+    if (!p->buffer) {
+        p->capacity = PIPE_CAPACITY;
+        if (!agent_try_charge_mem(agent_id, PAGES(p->capacity), "memory: pipe buffer")) {
+            kfree(p);
+            return -ENOMEM;
+        }
+        p->buffer = (uint8_t*) kmalloc(p->capacity);
+    }
+    if (!p->buffer) {
+        agent_uncharge_mem(agent_id, PAGES(p->capacity));
         kfree(p);
         return -ENOMEM;
     }
     p->buffer_agent_id = agent_id;
-    p->buffer = (uint8_t*) kmalloc(PIPE_CAPACITY);
-    if (!p->buffer) {
-        agent_uncharge_mem(agent_id, PIPE_BUFFER_PAGES);
-        kfree(p);
-        return -ENOMEM;
-    }
 
     p->head = 0;
     p->tail = 0;
@@ -62,7 +87,6 @@ int pipe_read(pipe_t* p, void* buf, uint32_t count, int nonblock) {
     if (!p) return -EBADF;
     if (count == 0) return 0;
 
-    uint8_t* dst = (uint8_t*) buf;
     uint32_t read_bytes = 0;
 
     for (;;) {
@@ -73,11 +97,9 @@ int pipe_read(pipe_t* p, void* buf, uint32_t count, int nonblock) {
 #ifndef MYOS_MUTATE_FLOW_PIPE_READ
             flow_taint_process(scheduler_current(), p->flow_labels);
 #endif
-            while (read_bytes < count && p->count > 0) {
-                dst[read_bytes++] = p->buffer[p->tail];
-                p->tail = (p->tail + 1) % PIPE_CAPACITY;
-                p->count--;
-            }
+            read_bytes = count < p->count ? count : p->count;
+            ring_get(buf, p->buffer, p->capacity, &p->tail, read_bytes);
+            p->count -= read_bytes;
             irq_restore(f);
             break;
         }
@@ -123,7 +145,7 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
             if (written > 0) return (int) written;
             return -EPIPE;
         }
-        if (p->count == PIPE_CAPACITY) {
+        if (p->count == p->capacity) {
             if (nonblock) {
                 irq_restore(f);
                 return (written > 0) ? (int) written : -EAGAIN;
@@ -132,25 +154,25 @@ int pipe_write(pipe_t* p, const void* buf, uint32_t count, int nonblock) {
                 irq_restore(f);
                 return (written > 0) ? (int) written : -EINTR;
             }
-            STRESS_CHECK_SLEEP_COND(p->count < PIPE_CAPACITY || p->reader_count == 0, "pipe_write");
+            STRESS_CHECK_SLEEP_COND(p->count < p->capacity || p->reader_count == 0, "pipe_write");
             scheduler_sleep_channel_irq(&p->write_wait, f);
             continue;
         }
 #ifndef MYOS_MUTATE_FLOW_PIPE_WRITE
         p->flow_labels |= flow_process_labels(scheduler_current());
 #endif
-        while (written < count && p->count < PIPE_CAPACITY) {
+        uint32_t n = p->capacity - p->count;
+        if (n > count - written) n = count - written;
+        ring_put(p->buffer, p->capacity, &p->head, src + written, n);
+        p->count += n;
+        written += n;
 #ifdef MYOS_CANARY_PIPE_DROP
-            /* Deliberate canary bug: silently drop final byte on multi-byte writes */
-            if (count > 1 && written + 1 == count) {
-                written++;
-                break;
-            }
-#endif
-            p->buffer[p->head] = src[written++];
-            p->head = (p->head + 1) % PIPE_CAPACITY;
-            p->count++;
+        /* Deliberate canary bug: silently drop final byte on multi-byte writes */
+        if (count > 1 && written == count) {
+            p->head = (p->head + p->capacity - 1) % p->capacity;
+            p->count--;
         }
+#endif
         irq_restore(f);
 
         scheduler_wake_channel(&p->read_wait);
@@ -200,7 +222,7 @@ void pipe_close_end(pipe_t* p, int flags) {
 
     if (free_now) {
         if (buf_to_free) kfree(buf_to_free);
-        agent_uncharge_mem(p->buffer_agent_id, PIPE_BUFFER_PAGES);
+        agent_uncharge_mem(p->buffer_agent_id, PAGES(p->capacity));
         kfree(p);
     }
 }

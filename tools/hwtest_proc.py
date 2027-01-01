@@ -12,12 +12,16 @@ def main():
     seconds = 15
     with KernelVM() as vm:
         vm.check(f"proctest {seconds}", "PROCTEST PASSED", timeout=seconds + 25)
+        vm.check("proctest fork", "FORKTEST PASSED", timeout=60)
+        for _ in range(3):
+            vm.check("maptest", "MAPS PASSED", timeout=60)
+        vm.check("proctest kill", "KILLTEST PASSED", timeout=30)
         # The shell of BusyBox opens with O_EXCL when noclobber is set
         vm.check("/usr/bin/ln -s /tmp/target /tmp/link ; ash -c 'set -C; echo x > /tmp/link' ; /usr/bin/ls /tmp ; echo LISTED",
                  "LISTED", absent=("target\n",))
-        for word in ("PAGE FAULT", "PANIC"):
+        for word in ("PAGE FAULT", "PANIC", "kernel stack overflow"):
             if word in vm.console:
-                raise AssertionError(vm.console[-3000:])
+                raise AssertionError(f"{word} in the log:\n" + vm.console[max(0, vm.console.index(word) - 300):][:3000])
         vm.poweroff()
     print("ALL PROC TESTS PASSED")
 

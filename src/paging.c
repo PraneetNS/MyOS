@@ -1,4 +1,6 @@
 #include "paging.h"
+#include "clock.h"
+#include "trace.h"
 #include "idt.h"
 #include "vga.h"
 #include "scheduler.h"
@@ -108,7 +110,141 @@ static void page_fault_out_of_memory(struct registers* regs, int in_uaccess, uin
     scheduler_exit_current(139);
 }
 
-static void page_fault_handler(struct registers* regs) {
+enum { FAULT_DONE, FAULT_BUS, FAULT_ACCESS, FAULT_NO_MEMORY };
+
+/* Another thread can have unmapped the area meanwhile, or changed what may be done with it. Interrupts are off. */
+static int area_changed(process_t* proc, const vma_t* vma, uint64_t page_va) {
+    const vma_t* now = vma_find(proc, page_va);
+    return !now || now->prot != vma->prot || now->file != vma->file || now->flags != vma->flags ||
+           now->offset + (page_va - now->start) != vma->offset + (page_va - vma->start);
+}
+
+/* Brings the page for an address into the program. `vma` is a copy: this can wait for the disk. */
+static int demand_page(process_t* proc, const vma_t* vma, uint64_t faulting_addr, int from_usermode, int in_uaccess) {
+    uint64_t page_va = faulting_addr & ~0xFFFULL;
+    uint64_t off_in_vma = page_va - vma->start;
+    uint64_t file_offset = vma->offset + off_in_vma;
+
+#if CONFIG_VDSO
+    if (vma->flags & VMA_FLAG_VDSO) {
+        const uint64_t frame = vdso_frame(file_offset / FRAME_SIZE);
+        const uint64_t rights = PAGE_PRESENT | PAGE_USER | (vma->prot & VMA_PROT_EXEC ? 0 : PAGE_NX)
+#ifdef MYOS_MUTATE_VDSO_WRITE
+            | PAGE_WRITE
+#endif
+            ;
+        const uint64_t f = irq_save();
+        int rc = FAULT_DONE;
+        if (!area_changed(proc, vma, page_va) && vmm_virt_to_phys(&proc->as, page_va) == 0) {
+            pmm_ref(frame);
+            if (vmm_map_page(&proc->as, page_va, frame, rights) != 0) {
+                pmm_unref(frame);
+                rc = FAULT_NO_MEMORY;
+            }
+        }
+        irq_restore(f);
+        return rc;
+    }
+#endif
+
+    /* Handle tmpfs files */
+    if ((vma->flags & VMA_FLAG_FILE) && vma->file && tmpfs_is_tmpfs_vnode(vma->file)) {
+        tmpfs_node_t* tnode = (tmpfs_node_t*) vma->file->fs_data;
+        uint64_t cur_size = tnode ? tnode->size : vma->file->size;
+        if ((off_in_vma < vma->file_size || (vma->flags & VMA_FLAG_SHARED)) && file_offset >= cur_size) {
+            if (from_usermode) {
+                return FAULT_BUS;
+            }
+            if (in_uaccess) {
+                return FAULT_ACCESS;
+            }
+        }
+
+        if (vma->flags & VMA_FLAG_SHARED) {
+            uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
+            if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
+            if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
+            if (tmpfs_map_shared_page(tnode, file_offset, &proc->as, page_va, pte_flags) != 0) {
+                if (from_usermode) {
+                    return FAULT_BUS;
+                }
+                return FAULT_NO_MEMORY;
+            }
+
+            invlpg_page(page_va);
+            const uint64_t f = irq_save();
+            if (area_changed(proc, vma, page_va)) vmm_unmap_user_page(&proc->as, page_va);
+            irq_restore(f);
+            return FAULT_DONE;
+        }
+    }
+
+#if CONFIG_SHARE_FILE_PAGES
+    if (vma_share_file_page(proc, vma, page_va) == 0) {
+        invlpg_page(page_va);
+        return FAULT_DONE;
+    }
+#endif
+
+    int stack = (vma->flags & VMA_FLAG_STACK) != 0;
+    int owner = proc->agent_id;
+#ifdef MYOS_MUTATE_MEM_STACK
+    if (stack) owner = 0;
+#endif
+#ifdef MYOS_MUTATE_MEM_DEMAND
+    if (!stack) owner = 0;
+#endif
+    uint64_t frame_phys = pmm_alloc_agent_frame(owner, stack ? "memory: user stack growth"
+                                                           : "memory: demand page");
+    if (!frame_phys) {
+        serial_printf("[pf] OOM: cannot allocate frame for PID %d\n", proc->pid);
+        return FAULT_NO_MEMORY;
+    }
+
+    uint8_t* page_ptr = (uint8_t*) P2V(frame_phys);
+    memset(page_ptr, 0, 4096);
+
+    if ((vma->flags & VMA_FLAG_FILE) && vma->file) {
+        if (page_va < vma->start + vma->file_size) {
+            uint32_t to_read = 4096;
+            if (off_in_vma + to_read > vma->file_size) {
+                to_read = (uint32_t)(vma->file_size - off_in_vma);
+            }
+            if (vma->file->ops && vma->file->ops->read) {
+                vma->file->ops->read(vma->file, file_offset, page_ptr, to_read);
+            }
+        }
+    }
+
+    uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
+    if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
+    if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
+
+    uint64_t mf = irq_save();
+    if (area_changed(proc, vma, page_va)) {
+        irq_restore(mf);
+        pmm_unref(frame_phys);
+        return FAULT_DONE; /* the program comes here again if it still wants the page */
+    }
+    if (vmm_virt_to_phys(&proc->as, page_va) != 0) {
+        /* Racing sibling thread mapped this page while we were reading from disk */
+        irq_restore(mf);
+        pmm_unref(frame_phys);
+        invlpg_page(page_va);
+        return FAULT_DONE;
+    }
+    if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
+        irq_restore(mf);
+        pmm_unref(frame_phys);
+        return FAULT_NO_MEMORY;
+    }
+
+    invlpg_page(page_va);
+    irq_restore(mf);
+    return FAULT_DONE;
+}
+
+static void handle_page_fault(struct registers* regs) {
     uint64_t faulting_addr;
     asm volatile ("mov %%cr2, %0" : "=r"(faulting_addr));
 
@@ -125,6 +261,7 @@ static void page_fault_handler(struct registers* regs) {
             asm volatile ("cli");
             for (;;) asm volatile ("hlt");
         }
+        kstack_report(proc, regs->rsp);
         serial_printf("kernel stack overflow in pid %d (syscall %lu)\n",
                       proc->pid, (unsigned long)proc->current_syscall);
         scheduler_exit_current(139);
@@ -207,137 +344,27 @@ static void page_fault_handler(struct registers* regs) {
     /* 2. Demand Paging & Stack Growth */
     if (!(err & 1) && proc && !proc->is_kernel_task) {
         if (faulting_addr >= USER_STACK_BOTTOM && faulting_addr < USER_STACK_TOP) {
-            vma_t* v = proc->vma_list;
-            while (v) {
-                if (v->flags & VMA_FLAG_STACK) {
-                    if (faulting_addr < v->start) {
-                        v->start = faulting_addr & ~0xFFFULL;
-                    }
-                    break;
-                }
-                v = v->next;
-            }
+            vma_grow_stack(proc, faulting_addr);
         }
 
-        vma_t* vma = vma_find(proc, faulting_addr);
-        if (vma) {
-            int is_write = (err & 0x2) != 0;
-            if (is_write && !(vma->prot & VMA_PROT_WRITE)) {
-                /* Write to non-writable VMA */
-            } else if (!is_write && !(vma->prot & (VMA_PROT_READ | VMA_PROT_EXEC))) {
-                /* Read from unreadable VMA */
-            } else {
-                uint64_t page_va = faulting_addr & ~0xFFFULL;
-                uint64_t off_in_vma = page_va - vma->start;
-                uint64_t file_offset = vma->offset + off_in_vma;
-
-                /* Handle tmpfs files */
-                if ((vma->flags & VMA_FLAG_FILE) && vma->file && tmpfs_is_tmpfs_vnode(vma->file)) {
-                    tmpfs_node_t* tnode = (tmpfs_node_t*) vma->file->fs_data;
-                    uint64_t cur_size = tnode ? tnode->size : vma->file->size;
-                    if ((off_in_vma < vma->file_size || (vma->flags & VMA_FLAG_SHARED)) && file_offset >= cur_size) {
-                        if (from_usermode) {
-                            sig_send(proc, SIGBUS);
-                            signal_handle_pending(regs);
-                            return;
-                        }
-                        if (in_uaccess) {
-                            regs->rip = (uint64_t) copy_user_fault;
-                            return;
-                        }
-                    }
-
-                    if (vma->flags & VMA_FLAG_SHARED) {
-                        uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
-                        if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
-                        if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
-                        if (tmpfs_map_shared_page(tnode, file_offset, &proc->as, page_va, pte_flags) != 0) {
-                            if (from_usermode) {
-                                sig_send(proc, SIGBUS);
-                                signal_handle_pending(regs);
-                                return;
-                            }
-                            page_fault_out_of_memory(regs, in_uaccess, page_va);
-                            return;
-                        }
-
-                        invlpg_page(page_va);
-                        return;
-                    }
-                }
-
-                uint64_t pf_start = rdtsc_cycles();
-                uint64_t pf_bh_before = 0, pf_bm_before = 0;
-                bcache_get_stats(&pf_bh_before, &pf_bm_before);
-
-#if CONFIG_SHARE_FILE_PAGES
-                if (vma_share_file_page(proc, vma, page_va) == 0) {
-                    invlpg_page(page_va);
-                    return;
-                }
-#endif
-
-                int stack = (vma->flags & VMA_FLAG_STACK) != 0;
-                int owner = proc->agent_id;
-#ifdef MYOS_MUTATE_MEM_STACK
-                if (stack) owner = 0;
-#endif
-#ifdef MYOS_MUTATE_MEM_DEMAND
-                if (!stack) owner = 0;
-#endif
-                uint64_t frame_phys = pmm_alloc_agent_frame(owner, stack ? "memory: user stack growth"
-                                                                       : "memory: demand page");
-                if (!frame_phys) {
-                    serial_printf("[pf] OOM: cannot allocate frame for PID %d\n", proc->pid);
-                    page_fault_out_of_memory(regs, in_uaccess, page_va);
-                    return;
-                }
-
-                uint8_t* page_ptr = (uint8_t*) P2V(frame_phys);
-                memset(page_ptr, 0, 4096);
-
-                if ((vma->flags & VMA_FLAG_FILE) && vma->file) {
-                    if (page_va < vma->start + vma->file_size) {
-                        uint32_t to_read = 4096;
-                        if (off_in_vma + to_read > vma->file_size) {
-                            to_read = (uint32_t)(vma->file_size - off_in_vma);
-                        }
-                        if (vma->file->ops && vma->file->ops->read) {
-                            vma->file->ops->read(vma->file, file_offset, page_ptr, to_read);
-                        }
-                    }
-                }
-
-                uint64_t pte_flags = PAGE_PRESENT | PAGE_USER;
-                if (vma->prot & VMA_PROT_WRITE) pte_flags |= PAGE_WRITE;
-                if (!(vma->prot & VMA_PROT_EXEC)) pte_flags |= PAGE_NX;
-
-                uint64_t mf = irq_save();
-                if (vmm_virt_to_phys(&proc->as, page_va) != 0) {
-                    /* Racing sibling thread mapped this page while we were reading from disk */
-                    irq_restore(mf);
-                    pmm_unref(frame_phys);
-                    invlpg_page(page_va);
-                    return;
-                }
-                if (vmm_map_page(&proc->as, page_va, frame_phys, pte_flags) != 0) {
-                    irq_restore(mf);
-                    pmm_unref(frame_phys);
-                    page_fault_out_of_memory(regs, in_uaccess, page_va);
-                    return;
-                }
-
-                invlpg_page(page_va);
-                irq_restore(mf);
-
-                uint64_t pf_bh_after = 0, pf_bm_after = 0;
-                bcache_get_stats(&pf_bh_after, &pf_bm_after);
-                if (proc) {
-                    proc->page_fault_count++;
-                    proc->page_fault_cycles += (rdtsc_cycles() - pf_start);
-                    proc->page_fault_bcache_hits += (pf_bh_after - pf_bh_before);
-                    proc->page_fault_bcache_misses += (pf_bm_after - pf_bm_before);
-                }
+        vma_t area;
+        if (vma_get(proc, faulting_addr, &area)) {
+            const int allowed = (err & 0x2) ? (area.prot & VMA_PROT_WRITE) != 0
+                                            : (area.prot & (VMA_PROT_READ | VMA_PROT_EXEC)) != 0;
+            const int result = allowed ? demand_page(proc, &area, faulting_addr, from_usermode, in_uaccess) : -1;
+            if (area.file) vnode_unref(area.file); /* first: what follows need not come back */
+            switch (result) {
+            case FAULT_DONE:
+                return;
+            case FAULT_BUS:
+                sig_send(proc, SIGBUS);
+                signal_handle_pending(regs);
+                return;
+            case FAULT_ACCESS:
+                regs->rip = (uint64_t) copy_user_fault;
+                return;
+            case FAULT_NO_MEMORY:
+                page_fault_out_of_memory(regs, in_uaccess, faulting_addr & ~0xFFFULL);
                 return;
             }
         }
@@ -378,7 +405,8 @@ static void page_fault_handler(struct registers* regs) {
                   regs->r8, regs->r9, regs->r10, regs->r11, regs->rip, regs->cs, faulting_addr);
 
     if (proc && !proc->is_kernel_task) {
-        vma_t* vma = vma_find(proc, faulting_addr);
+        const uint64_t lf = irq_save();
+        const vma_t* vma = vma_find(proc, faulting_addr);
         if (!vma) {
             serial_printf("[pf] PID %d (%s) page fault at 0x%lx (rip=0x%lx, err=0x%lx): outside any VMA\n",
                           proc->pid, proc->name, (unsigned long)faulting_addr, (unsigned long)regs->rip, (unsigned long)err);
@@ -388,6 +416,7 @@ static void page_fault_handler(struct registers* regs) {
                           proc->pid, proc->name, (unsigned long)faulting_addr,
                           (unsigned long)vma->start, (unsigned long)vma->end, vma->prot);
         }
+        irq_restore(lf);
     }
 
     if (from_usermode) {
@@ -515,6 +544,20 @@ static void cpu_enable_smep_smap(void) {
     }
 
     asm volatile ("mov %0, %%cr4" : : "r"(cr4));
+}
+
+static void page_fault_handler(struct registers* regs) {
+#if CONFIG_TRACE
+    if (static_key(KEY_TRACE)) {
+        uint64_t address;
+        asm volatile ("mov %%cr2, %0" : "=r"(address));
+        TRACE(TR_FAULT, EV_FAULT, address, regs->err_code);
+        handle_page_fault(regs);
+        TRACE(TR_FAULT, EV_FAULT_END, address, 0);
+        return;
+    }
+#endif
+    handle_page_fault(regs);
 }
 
 void paging_init(void) {

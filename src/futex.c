@@ -3,6 +3,7 @@
 #include "process.h"
 #include "scheduler.h"
 #include "timer.h"
+#include "clock.h"
 #include "rtc.h"
 #include "paging.h"
 #include "vmm.h"
@@ -74,8 +75,11 @@ static void free_waiter(futex_waiter_t* w) {
 
 static inline uint64_t futex_resolve_shared_phys(process_t* cur, int op, uint32_t* uaddr) {
     if (!cur || (op & FUTEX_PRIVATE_FLAG)) return 0;
-    vma_t* v = vma_find(cur, (uint64_t)(uintptr_t)uaddr);
-    if (!v || !(v->flags & VMA_FLAG_SHARED)) return 0;
+    const uint64_t f = irq_save();
+    const vma_t* v = vma_find(cur, (uint64_t)(uintptr_t)uaddr);
+    const int shared = v && (v->flags & VMA_FLAG_SHARED);
+    irq_restore(f);
+    if (!shared) return 0;
     return vmm_virt_to_phys(&cur->as, (uint64_t)(uintptr_t)uaddr);
 }
 
@@ -153,7 +157,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         }
 
         int has_timeout = 0;
-        uint32_t deadline = 0;
+        uint64_t deadline = 0;
         if (timeout != 0) {
             struct timespec ts;
             if (copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
@@ -162,21 +166,14 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
             if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L || ts.tv_sec < 0) {
                 return -EINVAL;
             }
-            if (op & FUTEX_CLOCK_REALTIME) {
-                uint64_t boot_epoch = rtc_get_boot_epoch();
-                if ((uint64_t)ts.tv_sec < boot_epoch) {
-                    deadline = timer_get_ticks();
-                } else {
-                    uint64_t diff_sec = (uint64_t)ts.tv_sec - boot_epoch;
-                    deadline = (uint32_t)(diff_sec * 100ULL + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
-                }
-            } else if (cmd == FUTEX_WAIT_BITSET) {
-                deadline = (uint32_t)((ts.tv_sec * 100ULL) + ((uint64_t)ts.tv_nsec + 9999999ULL) / 10000000ULL);
+            uint64_t sec = (uint64_t)ts.tv_sec;
+            if (op & FUTEX_CLOCK_REALTIME) sec = sec > clock_real_sec() ? sec - clock_real_sec() : 0;
+            if ((op & FUTEX_CLOCK_REALTIME) || cmd == FUTEX_WAIT_BITSET) { /* a point in time */
+                deadline = sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER : sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
             } else {
-                uint32_t delta_ticks = (uint32_t)(ts.tv_sec * 100 + (ts.tv_nsec + 9999999L) / 10000000L);
-                deadline = timer_get_ticks() + delta_ticks;
+                deadline = clock_deadline(sec, (uint64_t)ts.tv_nsec);
             }
-            if ((int32_t)(deadline - timer_get_ticks()) <= 0) {
+            if (clock_ns() >= deadline) {
                 return -ETIMEDOUT;
             }
             has_timeout = 1;
@@ -213,19 +210,20 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         cur->state = PROC_WAITING;
         cur->wait_channel = uaddr;
         if (has_timeout) {
-            timer_sleep_enqueue(cur, deadline);
+            timer_sleep_until(cur, deadline);
         }
         irq_restore(fq_flags);
 
         MIGHT_SLEEP("futex_wait");
         while (!w->woken) {
-            if (has_timeout && (int32_t)(timer_get_ticks() - deadline) >= 0) {
-                break;
-            }
             if (cur->sig_pending & ~cur->sig_blocked) {
                 break;
             }
             uint64_t rf = irq_save();
+            if (has_timeout && clock_ns() >= deadline) { /* with interrupts off: the wake-up cannot come in between */
+                irq_restore(rf);
+                break;
+            }
             if (!w->woken) {
                 cur->state = PROC_WAITING;
                 cur->wait_channel = uaddr;
@@ -255,7 +253,7 @@ int sys_futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* time
         int ret = 0;
         if (w->woken) {
             ret = 0;
-        } else if (has_timeout && (int32_t)(timer_get_ticks() - deadline) >= 0) {
+        } else if (has_timeout && clock_ns() >= deadline) {
             ret = -ETIMEDOUT;
         } else if (cur->sig_pending & ~cur->sig_blocked) {
             ret = -EINTR;

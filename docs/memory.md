@@ -13,7 +13,7 @@ The normal kernel. [The small build](tiny.md) has other limits, all in `src/conf
 | `0x0000000000400000` | Programs with a fixed address. Page 0 is never mapped, so a NULL pointer faults |
 | `0x0000000010000000` and up | Heap of the program (`brk`), at most 2 GB, start moved by up to 512 MB |
 | `0x0000555555550000` and up | Position-independent programs, moved by up to 1 GB |
-| `0x0000700000000000` to `0x00007F0000000000` | `mmap`, from the top down, start moved by up to 512 MB |
+| `0x0000700000000000` to `0x00007F0000000000` | `mmap`, from the top down, start moved by up to 512 MB. First come two pages of the kernel: the clock and the library that reads it (`src/vdso`), the same frames in all programs and never writable |
 | up to `0x00007FFFFFFFE000` | Stack, moved by up to 8 MB |
 | `0xFFFF800000000000` and up | All physical memory, for the kernel. `P2V()` and `V2P()` convert |
 | `0xFFFFFFFF80100000` and up | The kernel itself. Its address is not random |
@@ -30,6 +30,10 @@ The CPU must support 1 GB pages, which map the physical memory.
 - **Which agent pays for it**, until the last user is gone.
 
 The last 8 frames are kept back so that the kernel can end a process when nothing else is left. There is no swap.
+
+**The cache for the disk** (`src/bcache.c`) starts with 2 MB (1 MB below 96 MB of RAM). While more than an eighth of the RAM is free it takes more, up to a quarter of the RAM, from the upper end.
+When frames get short, `pmm.c` takes them back, those that were not used for the longest time first. That works at any moment, except for blocks that
+still have to be written; of those there are at most 2 MB. `/proc/meminfo` shows what can be taken back as `Cached` and counts it in `MemFree`. A file larger than half of what the cache can have is not kept.
 
 ## Programs
 

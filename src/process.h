@@ -182,6 +182,9 @@ typedef struct process {
 
     uint32_t sleep_deadline;    /* Tick deadline for sleep/nanosleep */
     struct process* sleep_next; /* Next pointer in timer sleep wait queue */
+    uint64_t exact_deadline;   /* see timer_sleep_until() */
+    struct process* exact_next;
+    int dying;                 /* somebody is in process_destroy() with it */
     uint32_t cpu_ticks;         /* Ticks consumed while running */
     int nice;                   /* Scheduling nice value (-20 to 19) */
 
@@ -199,23 +202,13 @@ typedef struct process {
     char  exe_path[256];        /* Executable path for /proc/self/exe */
     uint32_t umask_val;         /* File mode creation mask */
     uint64_t logged_unimpl_syscalls[8]; /* Bitmap of logged unhandled syscall numbers (0..511) */
-
-    /* Exec cost and page fault metrics */
-    uint64_t exec_lookup_cycles;
-    uint64_t exec_read_cycles;
-    uint64_t exec_read_bytes;
-    uint64_t exec_bcache_hits;
-    uint64_t exec_bcache_misses;
-    uint64_t exec_map_cycles;
-    uint64_t page_fault_count;
-    uint64_t page_fault_cycles;
-    uint64_t page_fault_bcache_hits;
-    uint64_t page_fault_bcache_misses;
 } process_t;
 
 void process_init_table(int use_kshell);
 process_t* process_get_shell(void);
 process_t* process_table_entry(int i);
+int process_table_index(const process_t* p);
+extern int g_process_slots; /* slots in use, with gaps: entries from here on are PROC_UNUSED */
 process_t* process_find_by_pid(int pid);
 process_t* process_find_by_tid(int tid);
 thread_group_t* thread_group_alloc(void);

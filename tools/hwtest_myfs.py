@@ -50,7 +50,7 @@ def main():
                 jobs.append((fast, ("model", str(seed), "62500" if full else "10000", ("200", "48", "96", "16")[seed % 4])))
             jobs.append((checked, ("model", "99", "15000" if full else "3000", "48")))
             for seed in ("1", "2", "3") if full else ("1",):
-                jobs += [(checked, ("rot", seed)), (checked, ("space", seed))]
+                jobs += [(checked, ("rot", seed)), (checked, ("space", seed)), (checked, ("repair", seed))]
         bad = 0
         states = changes = 0
         with concurrent.futures.ThreadPoolExecutor(max(2, min(8, (os.cpu_count() or 2) // 2)) if full else 2) as pool:

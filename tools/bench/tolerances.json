@@ -1,0 +1,7 @@
+{
+ "comment": "Key numbers for CI and how much worse each may get (0.10 = 10 %), see tools/bench/ci.sh. More than 0.10 only where a kernel with the same instructions at another place in memory differs more: docs/performance.md.",
+ "metrics": {
+  "syscall_null": 0.15, "switch_process": 0.15, "switch_futex": 0.15, "pipe_4KB": 0.10, "fork_wait": 0.10, "fork_exec_wait": 0.10,
+  "thread_create_join": 0.10, "mmap_munmap": 0.10, "fault_anon": 0.10, "create_disk": 0.10, "read_seq_disk": 0.10, "epoll_100": 0.30
+ }
+}

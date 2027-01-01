@@ -17,6 +17,7 @@
 #include "uaccess.h"
 #include "vma.h"
 #include "io.h"
+#include "trace.h"
 
 #define SWITCH_EVERY_N_TICKS 30 /* at 100Hz, ~0.3s per process's time slice */
 
@@ -36,15 +37,25 @@ void scheduler_request_preempt(void) {
 process_t* scheduler_current(void) { return current; }
 int scheduler_is_started(void) { return started; }
 
+/* Called and returns with interrupts off */
+static void cpu_idle(void) {
+    if (serial_log_drain()) { /* one line, then let interrupts in and look again whether there is something to do */
+        asm volatile ("sti; nop; cli");
+        return;
+    }
+    TRACE(TR_SCHED, EV_IDLE, 1, 0);
+    asm volatile ("sti; hlt; cli");
+    TRACE(TR_SCHED, EV_IDLE, 0, 0);
+}
+
 static int process_index(process_t* p) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
-        if (process_table_entry(i) == p) return i;
-    return 0;
+    return process_table_index(p);
 }
 
 static process_t* pick_next_from(int idx) {
-    for (int step = 1; step <= MAX_PROCESSES; step++) {
-        int candidate = (idx + step) % MAX_PROCESSES;
+    int candidate = idx;
+    for (int step = 1; step <= g_process_slots; step++) {
+        if (++candidate >= g_process_slots) candidate = 0;
         if (candidate == 0) continue;
         process_t* p = process_table_entry(candidate);
         if (p && p->state == PROC_READY && !p->is_stopped) {
@@ -63,6 +74,7 @@ static process_t* pick_next_from(int idx) {
 }
 
 static void enter_process(process_t* next) {
+    TRACE_SWITCH(next);
     tss_set_kernel_stack(next->kernel_stack_top);
     vmm_switch(&next->as);
     if (!next->is_kernel_task) {
@@ -72,7 +84,7 @@ static void enter_process(process_t* next) {
 
 void wake_waiters_for(int pid) {
     process_t* exiting = process_find_by_pid(pid);
-    for (int i = 0; i < MAX_PROCESSES; i++) {
+    for (int i = 0; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING || p->is_stopped || p->pid == pid) continue;
         if (p->wait_channel != 0) continue;
@@ -88,6 +100,7 @@ void wake_waiters_for(int pid) {
             wake = 1;
         }
         if (wake) {
+            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
             p->state = PROC_READY;
             p->waiting_for_pid = -999;
         }
@@ -107,12 +120,19 @@ static int time_slice_for(process_t* p) {
     return slice;
 }
 
+/* Set when a thread ends. Every system call asks, so that must not take a walk. */
+static volatile int s_zombie_threads = 0;
+
+void scheduler_zombie_thread(void) { s_zombie_threads = 1; }
+
 void scheduler_reap_zombie_threads(void) {
-    if (in_interrupt()) return;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
+    if (!s_zombie_threads || in_interrupt()) return;
+    s_zombie_threads = 0;
+    for (int i = 1; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
-        if (p && p != current && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
-            process_destroy(p);
+        if (p && p->state == PROC_ZOMBIE && p->group && p->tid != p->pid) {
+            if (p == current) s_zombie_threads = 1; /* next time */
+            else process_destroy(p);
         }
     }
 }
@@ -230,6 +250,7 @@ void scheduler_exit_current(int exit_status) {
         }
         p->exit_code = exit_status;
         p->state = PROC_ZOMBIE;
+        scheduler_zombie_thread();
         p->as.pml4 = 0;
         p->vma_list = NULL;
 
@@ -242,32 +263,8 @@ void scheduler_exit_current(int exit_status) {
 
         console_on_process_exit(exiting_pid);
 
-        if (p->exec_read_bytes > 0) {
-            serial_printf("\n============================================================\n"
-                          "[EXEC_BREAKDOWN] Process: %s (PID %d)\n"
-                          "  Binary size       : %lu bytes\n"
-                          "  1. Path lookup    : %lu cycles\n"
-                          "  2. File read      : %lu cycles (%s / bcache: %lu hits, %lu misses)\n"
-                          "  3. ELF mapping    : %lu cycles\n"
-                          "  4. Page faults    : %lu faults, %lu cycles (bcache: %lu hits, %lu misses)\n"
-                          "  Total Execve Cost : %lu cycles\n"
-                          "============================================================\n\n",
-                          p->name, p->pid, (unsigned long)p->exec_read_bytes,
-                          (unsigned long)p->exec_lookup_cycles,
-                          (unsigned long)p->exec_read_cycles,
-                          blkdev_name(),
-                          (unsigned long)p->exec_bcache_hits,
-                          (unsigned long)p->exec_bcache_misses,
-                          (unsigned long)p->exec_map_cycles,
-                          (unsigned long)p->page_fault_count,
-                          (unsigned long)p->page_fault_cycles,
-                          (unsigned long)p->page_fault_bcache_hits,
-                          (unsigned long)p->page_fault_bcache_misses,
-                          (unsigned long)(p->exec_lookup_cycles + p->exec_read_cycles + p->exec_map_cycles));
-        }
-
         /* Reparent children to PID 1 (init / shell) */
-        for (int i = 0; i < MAX_PROCESSES; i++) {
+        for (int i = 0; i < g_process_slots; i++) {
             process_t* child = process_table_entry(i);
             if (child && child->state != PROC_UNUSED && child->ppid == exiting_pid) {
                 child->ppid = 1;
@@ -276,7 +273,7 @@ void scheduler_exit_current(int exit_status) {
 
         /* If there are any other threads in this group, mark them zombie and clean wait state */
         if (p->group) {
-            for (int i = 0; i < MAX_PROCESSES; i++) {
+            for (int i = 0; i < g_process_slots; i++) {
                 process_t* other = process_table_entry(i);
                 if (other && other != p && other->group == p->group && other->state != PROC_UNUSED) {
                     timer_sleep_dequeue(other);
@@ -290,6 +287,7 @@ void scheduler_exit_current(int exit_status) {
                     other->wait_channel = 0;
                     other->exit_code = exit_status;
                     other->state = PROC_ZOMBIE;
+                    scheduler_zombie_thread();
                     if (other->agent_id > 0) {
                         agent_thread_exited(other->agent_id);
                         other->agent_id = 0;
@@ -344,12 +342,13 @@ void scheduler_exit_current(int exit_status) {
 
         p->exit_code = exit_status;
         p->state = PROC_ZOMBIE;
+        scheduler_zombie_thread();
 
         /* Restore TTY foreground group to parent if foreground group has no living processes */
         extern tty_t* global_tty;
         if (global_tty && global_tty->fg_pgid == p->pgid) {
             int any_alive = 0;
-            for (int i = 0; i < MAX_PROCESSES; i++) {
+            for (int i = 0; i < g_process_slots; i++) {
                 process_t* other = process_table_entry(i);
                 if (other && other != p && other->state != PROC_UNUSED && other->state != PROC_ZOMBIE && other->pgid == p->pgid) {
                     any_alive = 1;
@@ -372,7 +371,7 @@ void scheduler_exit_current(int exit_status) {
         }
 
         /* Adopt orphaned children into PID 1 */
-        for (int i = 0; i < MAX_PROCESSES; i++) {
+        for (int i = 0; i < g_process_slots; i++) {
             process_t* child = process_table_entry(i);
             if (child && child != p && child->state != PROC_UNUSED && child->ppid == exiting_pid) {
                 child->ppid = 1;
@@ -401,7 +400,7 @@ void scheduler_exit_current(int exit_status) {
         serial_drain_to_tty();
         next = pick_next_from(idx);
         if (next) break;
-        asm volatile ("sti; hlt; cli");
+        cpu_idle();
         next = pick_next_from(idx);
     }
 
@@ -415,7 +414,7 @@ void scheduler_exit_current(int exit_status) {
 
 static process_t* pick_owner_if_runnable(process_t* me, int owner_id) {
     if (owner_id <= 0) return 0;
-    for (int i = 1; i < MAX_PROCESSES; i++) {
+    for (int i = 1; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p == me || p->state != PROC_READY || p->is_stopped) continue;
         int id = p->tid ? p->tid : p->pid;
@@ -447,7 +446,7 @@ void scheduler_wait_or_idle_for_owner(process_t* me, int owner_id) {
         while (me->state == PROC_WAITING) {
             serial_drain_to_tty();
             if (me->state != PROC_WAITING) break;
-            asm volatile ("sti; hlt; cli");
+            cpu_idle();
         }
         irq_restore(f);
     }
@@ -565,7 +564,7 @@ void scheduler_wait_until(volatile int* flag, void* channel) {
             me->uninterruptible_wait = 0;
             asm volatile ("sti");
         } else {
-            asm volatile ("sti; hlt; cli");
+            cpu_idle();
             me->state = PROC_READY;
             me->wait_channel = 0;
             me->num_poll_channels = 0;
@@ -579,10 +578,11 @@ void scheduler_wake_channel(void* channel) {
     if (!channel) return;
     uint64_t wf = irq_save();
     s_wake_epoch++;
-    for (int i = 0; i < MAX_PROCESSES; i++) {
+    for (int i = 0; i < g_process_slots; i++) {
         process_t* p = process_table_entry(i);
         if (!p || p->state != PROC_WAITING) continue;
         if (p->wait_channel == channel) {
+            TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
             p->state = PROC_READY;
             p->wait_channel = 0;
             p->num_poll_channels = 0;
@@ -591,6 +591,7 @@ void scheduler_wake_channel(void* channel) {
         if (!p->uninterruptible_wait && p->wait_channel == 0) {
             for (int c = 0; c < p->num_poll_channels; c++) {
                 if (p->poll_channels[c] == channel) {
+                    TRACE(TR_SCHED, EV_WAKE, p->tid, 0);
                     p->state = PROC_READY;
                     p->wait_channel = 0;
                     p->num_poll_channels = 0;

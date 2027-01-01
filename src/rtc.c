@@ -1,6 +1,7 @@
 #include "rtc.h"
 #include "io.h"
 #include "timer.h"
+#include "clock.h"
 #include "vga.h"
 #include "serial.h"
 
@@ -181,7 +182,7 @@ uint32_t rtc_get_boot_epoch(void) {
 }
 
 uint32_t rtc_get_epoch(void) {
-    return boot_epoch + (timer_get_ticks() / 100u);
+    return boot_epoch + (uint32_t)(clock_ns() / NS_PER_SEC);
 }
 
 uint32_t fat_datetime_to_epoch(uint16_t date, uint16_t time) {

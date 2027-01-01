@@ -143,6 +143,57 @@ rm -f "$LOG_FILE"
 touch src/kstack.c
 make -j"$(nproc)" > /dev/null 2>&1
 
+# A new process gets the memory of the group of one that is just being taken apart. Both kernels switch tasks in that gap.
+for entry in "correct:" "GROUP_REUSE:-DMYOS_MUTATE_GROUP_REUSE" "DOUBLE_REAP:-DMYOS_MUTATE_DOUBLE_REAP"; do
+    IFS=: read -r name flag <<< "$entry"
+    touch src/process.c
+    make EXTRA_CFLAGS="-DMYOS_TEST_GROUP_REUSE $flag" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 && RC=0 || RC=$?
+    if [ "$name" = correct ] && [ "$RC" -eq 0 ]; then
+        echo "GROUP_GAP PASS: processes that end and begin at the same moment"
+    elif [ "$name" != correct ] && [ "$RC" -ne 0 ] && grep -qE "kernel stack overflow|PANIC|PAGE FAULT|ASSERTION" "$LOG_FILE"; then
+        echo "$name PASS: $(grep -m1 -oE "kernel stack overflow.*|KERNEL PANIC.*|KERNEL PAGE FAULT.*|ASSERTION.*" "$LOG_FILE" | cut -c1-100)"
+    else
+        echo "$name FAIL: processes that end and begin at the same moment (rc $RC)"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/process.c
+make -j"$(nproc)" > /dev/null 2>&1
+
+# Each thread uses its own idea of where the list of memory areas begins
+touch src/vma.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_VMA_HEAD" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 || ! grep -qE "MAPS FAILED|KERNEL PANIC|maptest" "$LOG_FILE"; then
+    echo "VMA_HEAD FAIL: threads with different lists of memory areas were not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "VMA_HEAD PASS: $(grep -m1 -oE "MAPS FAILED.*|KERNEL PANIC.*|.maptest. was not answered" "$LOG_FILE" | cut -c1-100)"
+fi
+rm -f "$LOG_FILE"
+touch src/vma.c
+make -j"$(nproc)" > /dev/null 2>&1
+
+# Agents must not read the trace of the kernel
+touch src/trace.c
+make MYOS_MUTATE=TRACE_AGENT -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_trace.py --agents > "$LOG_FILE" 2>&1 || ! grep -q "FAILED: test_agents.*unexpected 'khz='" "$LOG_FILE"; then
+    echo "TRACE_AGENT FAIL: an agent could read the trace and nobody noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "TRACE_AGENT PASS: an agent that reads the trace is noticed"
+fi
+rm -f "$LOG_FILE"
+touch src/trace.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 # Packets that cannot be sent for a moment: uploads stay intact, and without the check they do not
 for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     IFS=: read -r name flag <<< "$entry"
@@ -161,6 +212,48 @@ for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     fi
     rm -f "$LOG_FILE"
 done
+# The clock: a page that programs could write to, and an interrupt between two ticks that is not asked for
+for name in VDSO_WRITE TIMER_LOST CLOCK_RATE; do
+    touch src/paging.c src/timer.c src/clock.c
+    make EXTRA_CFLAGS="-DMYOS_MUTATE_$name" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    if python3 tools/hwtest_clock.py > "$LOG_FILE" 2>&1 || ! grep -q "CLOCK FAILED" "$LOG_FILE"; then
+        echo "$name FAIL: the clock test did not notice it"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    else
+        echo "$name PASS: $(grep -m1 "CLOCK FAILED" "$LOG_FILE")"
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/paging.c src/timer.c src/clock.c
+
+# The block cache gives memory back although its contents are not on the disk yet
+touch src/bcache.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_CACHE_DIRTY" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_cache.py > "$LOG_FILE" 2>&1 || ! grep -q "FAILED: 256 MB" "$LOG_FILE"; then
+    echo "CACHE_DIRTY FAIL: the cache test did not notice it"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "CACHE_DIRTY PASS: lost contents are noticed"
+fi
+rm -f "$LOG_FILE"
+touch src/bcache.c
+
+# The old error with a full receive buffer: the slow reader has to notice it
+touch src/net/tcp.c src/net/ethernet.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_TCP_OVERLAP" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_net.py loopback > "$LOG_FILE" 2>&1 || ! grep -q "slow reader hangs" "$LOG_FILE"; then
+    echo "TCP_OVERLAP FAIL: a transfer that stops for ever was not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "TCP_OVERLAP PASS: a transfer that stops for ever is noticed"
+fi
+rm -f "$LOG_FILE"
 touch src/net/tcp.c src/net/ethernet.c
 make -j"$(nproc)" > /dev/null 2>&1
 

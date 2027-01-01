@@ -33,6 +33,27 @@ typedef struct block_header {
 } block_header_t;
 
 static block_header_t* heap_head = 0;
+static block_header_t* heap_tail = 0;
+
+/*
+ * Free blocks are also in lists by size: up to 1 KB one list for each multiple of 16, above that four for each
+ * doubling. The links are in the free memory itself, which is never smaller than they are.
+ */
+#define SMALL_BINS 64
+#define BINS 128
+typedef struct { block_header_t* next; block_header_t* prev; } bin_links_t;
+static block_header_t* s_bins[BINS];
+static uint64_t s_bins_used[BINS / 64];
+static uint32_t s_last_steps; /* blocks looked at by the last kmalloc, for the tests */
+
+static inline bin_links_t* links(block_header_t* block) { return (bin_links_t*)(block + 1); }
+
+static unsigned bin_of(size_t size) {
+    if (size <= SMALL_BINS * 16) return (unsigned)(size / 16) - (size >= 16);
+    unsigned top = 63U - (unsigned)__builtin_clzll(size); /* 10 and up */
+    unsigned bin = SMALL_BINS + (top - 10) * 4 + (unsigned)((size >> (top - 2)) & 3);
+    return bin < BINS ? bin : BINS - 1;
+}
 
 static void kheap_panic(const char* msg, void* ptr, uint64_t val1, uint64_t val2) {
     void* ra0 = __builtin_return_address(0);
@@ -84,7 +105,53 @@ static void kheap_verify_block(block_header_t* block) {
     }
 }
 
-static block_header_t* kheap_expand(size_t size, block_header_t* last) {
+static void bin_add(block_header_t* block) {
+    const unsigned bin = bin_of(block->size);
+    links(block)->prev = 0;
+    links(block)->next = s_bins[bin];
+    if (s_bins[bin]) links(s_bins[bin])->prev = block;
+    s_bins[bin] = block;
+    s_bins_used[bin / 64] |= 1ULL << (bin % 64);
+}
+
+/* What the links point to has to be a free block that points back. If not, somebody wrote to freed memory. */
+static void bin_remove(block_header_t* block) {
+    const unsigned bin = bin_of(block->size);
+    block_header_t* const next = links(block)->next;
+    block_header_t* const prev = links(block)->prev;
+    if ((next && ((uintptr_t)next < PHYSMAP_BASE || !next->free || links(next)->prev != block)) ||
+        (prev ? (uintptr_t)prev < PHYSMAP_BASE || !prev->free || links(prev)->next != block : s_bins[bin] != block)) {
+        kheap_panic("write to freed memory (list of free blocks corrupted)", block, (uint64_t)next, (uint64_t)prev);
+    }
+    if (next) links(next)->prev = prev;
+    if (prev) links(prev)->next = next;
+    else s_bins[bin] = next;
+    if (!s_bins[bin]) s_bins_used[bin / 64] &= ~(1ULL << (bin % 64));
+}
+
+/* A free block that is large enough, or 0 */
+static block_header_t* bin_find(size_t size) {
+    unsigned bin = bin_of(size);
+    s_last_steps = 0;
+    for (block_header_t* block = s_bins[bin]; block; block = links(block)->next) {
+        s_last_steps++;
+        if ((uintptr_t)block < PHYSMAP_BASE) kheap_panic("write to freed memory (link corrupted)", block, bin, 0);
+        kheap_verify_block(block);
+        if (block->size >= size) return block;
+    }
+    for (bin++; bin < BINS; bin = (bin / 64 + 1) * 64) { /* anything in the next lists is large enough */
+        const uint64_t used = s_bins_used[bin / 64] & (~0ULL << (bin % 64));
+        if (used) {
+            s_last_steps++;
+            return s_bins[(bin / 64) * 64 + (unsigned)__builtin_ctzll(used)];
+        }
+    }
+    return 0;
+}
+
+/* The new block is in the lists when this returns */
+static block_header_t* kheap_expand(size_t size) {
+    block_header_t* const last = heap_tail;
     size_t needed = sizeof(block_header_t) + size + KHEAP_FOOTER_SIZE;
     size_t chunk_size = (needed > KHEAP_CHUNK_MIN) ? needed : KHEAP_CHUNK_MIN;
     chunk_size = (chunk_size + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
@@ -111,22 +178,28 @@ static block_header_t* kheap_expand(size_t size, block_header_t* last) {
         last->next = new_block;
         uint8_t* last_end = (uint8_t*)last + sizeof(block_header_t) + last->size + KHEAP_FOOTER_SIZE;
         if (last_end == (uint8_t*)new_block && last->free) {
+            bin_remove(last);
             last->size += sizeof(block_header_t) + new_block->size + KHEAP_FOOTER_SIZE;
             last->next = 0;
+            bin_add(last);
             return last;
         }
     } else {
         heap_head = new_block;
     }
+    heap_tail = new_block;
+    bin_add(new_block);
 
     return new_block;
 }
 
 void kheap_init(void) {
-    heap_head = 0;
+    heap_head = heap_tail = 0;
+    memset(s_bins, 0, sizeof(s_bins));
+    memset(s_bins_used, 0, sizeof(s_bins_used));
     /* Pre-allocate initial heap sized to RAM (2MB on >=128MB, 1MB on 64MB) so bcache + daemon sockets + execve pool don't trigger mid-test chunk expansion */
     size_t init_chunks = CONFIG_KHEAP_INITIAL;
-    kheap_expand(init_chunks * KHEAP_CHUNK_MIN, 0);
+    kheap_expand(init_chunks * KHEAP_CHUNK_MIN);
     terminal_writestring("[ok] Kernel heap initialized (dynamic, direct-map)\n");
 
 #if KHEAP_DEBUG
@@ -135,6 +208,7 @@ void kheap_init(void) {
 }
 
 static void* kheap_allocate_from_block(block_header_t* block, size_t size, uint64_t t0, uint64_t flags) {
+    bin_remove(block);
     size_t min_split = sizeof(block_header_t) + 16 + KHEAP_FOOTER_SIZE;
     if (block->size >= size + min_split) {
         block_header_t* remainder =
@@ -147,9 +221,12 @@ static void* kheap_allocate_from_block(block_header_t* block, size_t size, uint6
         remainder->prev = block;
         if (remainder->next) {
             remainder->next->prev = remainder;
+        } else {
+            heap_tail = remainder;
         }
         block->next = remainder;
         block->size = size;
+        bin_add(remainder);
     }
 
     block->free = 0;
@@ -164,10 +241,20 @@ static void* kheap_allocate_from_block(block_header_t* block, size_t size, uint6
     return (void*)((uint8_t*)block + sizeof(block_header_t));
 }
 
-static uint32_t s_kheap_fallback_allocs = 0;
+/*
+ * Looks over a part of the heap for writes past the end of a block, each time from where it stopped. The idle task
+ * calls it: an overflow is found even if the block is never freed.
+ */
+static block_header_t* s_patrol;
 
-uint32_t kheap_get_fallback_allocs(void) {
-    return s_kheap_fallback_allocs;
+void kheap_patrol(void) {
+    uint64_t flags = irq_save();
+    if (!s_patrol) s_patrol = heap_head;
+    for (int i = 0; i < 32 && s_patrol; i++) {
+        kheap_verify_block(s_patrol);
+        s_patrol = s_patrol->next;
+    }
+    irq_restore(flags);
 }
 
 void* kmalloc(size_t size) {
@@ -191,46 +278,11 @@ void* kmalloc(size_t size) {
     uint64_t t0 = rdtsc_cycles();
     uint64_t flags = irq_save();
 
-    block_header_t* block = heap_head;
-    block_header_t* last = 0;
-    int walk_count = 0;
-
-    while (block) {
-        if (++walk_count > 1024) {
-            /* Bound the initial free-list walk to avoid long interrupt blackout */
-            break;
-        }
+    block_header_t* block = bin_find(size);
+    if (!block) block = kheap_expand(size);
+    if (block) {
         kheap_verify_block(block);
-        if (block->free && block->size >= size) {
-            return kheap_allocate_from_block(block, size, t0, flags);
-        }
-        last = block;
-        block = block->next;
-    }
-
-    /* Fallback path: bound reached without finding a fit in initial 1024 entries.
-     * Resume searching remainder of free list beyond 1024 entries so that a fit
-     * under heavy fragmentation succeeds via the fallback path without needlessly
-     * expanding the heap. */
-    while (block) {
-        kheap_verify_block(block);
-        if (block->free && block->size >= size) {
-            s_kheap_fallback_allocs++;
-            return kheap_allocate_from_block(block, size, t0, flags);
-        }
-        last = block;
-        block = block->next;
-    }
-
-    /* Free list fully exhausted, now expand the heap from tail */
-    block_header_t* tail = last ? last : heap_head;
-    while (tail && tail->next) {
-        tail = tail->next;
-    }
-
-    block_header_t* expanded = kheap_expand(size, tail);
-    if (expanded) {
-        return kheap_allocate_from_block(expanded, size, t0, flags);
+        return kheap_allocate_from_block(block, size, t0, flags);
     }
 
     /* Truly out of memory */
@@ -249,8 +301,11 @@ static void kheap_trim(block_header_t* block) {
     uint64_t bytes = sizeof(block_header_t) + block->size + KHEAP_FOOTER_SIZE;
     if ((start | bytes) & (FRAME_SIZE - 1)) return;
     if (block == heap_head) return; /* keep the first chunk: the list never gets empty */
+    bin_remove(block);
+    if (s_patrol == block) s_patrol = 0;
     block->prev->next = block->next;
     if (block->next) block->next->prev = block->prev;
+    else heap_tail = block->prev;
     block->magic = 0;
     pmm_free_contiguous_frames(V2P(start), bytes / FRAME_SIZE);
 }
@@ -307,10 +362,14 @@ void kfree(void* ptr) {
         uint8_t* expected_next = (uint8_t*)block + sizeof(block_header_t) + block->size + KHEAP_FOOTER_SIZE;
         if ((uint8_t*)block->next == expected_next) {
             kheap_verify_block(block->next);
+            bin_remove(block->next);
+            if (s_patrol == block->next) s_patrol = block;
             block->size += sizeof(block_header_t) + block->next->size + KHEAP_FOOTER_SIZE;
             block->next = block->next->next;
             if (block->next) {
                 block->next->prev = block;
+            } else {
+                heap_tail = block;
             }
         }
     }
@@ -319,14 +378,19 @@ void kfree(void* ptr) {
         uint8_t* expected_prev_end = (uint8_t*)block->prev + sizeof(block_header_t) + block->prev->size + KHEAP_FOOTER_SIZE;
         if (expected_prev_end == (uint8_t*)block) {
             kheap_verify_block(block->prev);
+            bin_remove(block->prev);
+            if (s_patrol == block) s_patrol = block->prev;
             block->prev->size += sizeof(block_header_t) + block->size + KHEAP_FOOTER_SIZE;
             block->prev->next = block->next;
             if (block->next) {
                 block->next->prev = block->prev;
+            } else {
+                heap_tail = block->prev;
             }
             block = block->prev;
         }
     }
+    bin_add(block);
 
 #if CONFIG_KHEAP_TRIM
     kheap_trim(block);
@@ -388,7 +452,7 @@ void kheap_selftest(void) {
         kfree(ptrs[i]);
     }
 
-    /* Fragmentation and 1024-walk-bound fallback test */
+    /* A full heap: one free block among many must be found without a walk */
     #define FRAG_BLOCKS 1100
     static void* frag_ptrs[FRAG_BLOCKS];
     for (int i = 0; i < FRAG_BLOCKS; i++) {
@@ -397,23 +461,20 @@ void kheap_selftest(void) {
             kheap_panic("selftest: frag kmalloc failed", (void*)(uintptr_t)i, 32, 0);
         }
     }
-    /* Free block at index 1050 (strictly beyond the 1024 fast-walk bound) */
+    /* Free block at index 1050 with many blocks before it */
     void* target_1050 = frag_ptrs[1050];
     kfree(target_1050);
     frag_ptrs[1050] = 0;
 
-    uint32_t fb_before = s_kheap_fallback_allocs;
-    /* Allocate 32 bytes: fast path (1024 blocks) won't find a free block.
-     * Fallback path MUST find block 1050 beyond entry 1024 and succeed. */
     void* probe = kmalloc(32);
     if (!probe) {
-        kheap_panic("selftest: probe alloc beyond 1024 bound failed", 0, 32, 0);
+        kheap_panic("selftest: probe alloc failed", 0, 32, 0);
     }
     if (probe != target_1050) {
-        kheap_panic("selftest: probe did not reuse block 1050 via fallback path", probe, (uint64_t)target_1050, 0);
+        kheap_panic("selftest: probe did not reuse block 1050", probe, (uint64_t)target_1050, 0);
     }
-    if (s_kheap_fallback_allocs <= fb_before) {
-        kheap_panic("selftest: fallback path count was not incremented", (void*)(uintptr_t)s_kheap_fallback_allocs, fb_before, 0);
+    if (s_last_steps > 4) {
+        kheap_panic("selftest: too many blocks looked at", probe, s_last_steps, 4);
     }
     kfree(probe);
 
@@ -424,10 +485,10 @@ void kheap_selftest(void) {
         }
     }
 
-    kprintf("[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at %p, fallback_allocs=%u)\n",
-            target_1050, s_kheap_fallback_allocs);
-    serial_printf("[ok] kmalloc 1024-walk-bound fallback verified (block 1050 reused at %p, fallback_allocs=%u)\n",
-                  target_1050, s_kheap_fallback_allocs);
+    kprintf("[ok] kmalloc finds the free block among 1100 without a walk (%p, %u looked at)\n",
+            target_1050, s_last_steps);
+    serial_printf("[ok] kmalloc finds the free block among 1100 without a walk (%p, %u looked at)\n",
+                  target_1050, s_last_steps);
     kprintf("[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)\n");
     serial_printf("[ok] Kernel heap self-test passed (canaries, coalescing, dynamic growth)\n");
 }
@@ -444,10 +505,9 @@ int test_kmalloc_walk_bound(void) {
     kfree(target);
     frag[1050] = 0;
 
-    uint32_t fb_before = s_kheap_fallback_allocs;
     void* probe = kmalloc(32);
     int ok = 1;
-    if (!probe || probe != target || s_kheap_fallback_allocs <= fb_before) {
+    if (!probe || probe != target || s_last_steps > 4) {
         ok = 0;
     }
     if (probe) kfree(probe);

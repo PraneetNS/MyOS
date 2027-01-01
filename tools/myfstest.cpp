@@ -899,6 +899,127 @@ static int rot(uint64_t seed) {
     return 0;
 }
 
+/* ---- repair ---- */
+
+/* Repair, then everything must be as before. A power cut during the repair must leave something that can be repaired. */
+static void repaired(Disk& d, const World& w, const char* what) {
+    mf_fs_t* fs = mount(d, MF_MOUNT_RO);
+    if (mf_check(fs, false) <= 0) fail("%s: no problem was found", what);
+    mf_unmount(fs);
+    const std::vector<const uint8_t*> before = d.at;
+    d.start_record(0);
+    fs = mount(d, MF_MOUNT_RO);
+    int rc = mf_repair(fs);
+    if (rc <= 0) fail("%s: repair gives %d; %s", what, rc, s_last_log.c_str());
+    mf_unmount(fs);
+    fs = mount(d);
+    must_check(fs, true, what);
+    same_world(fs, w, false);
+    mf_unmount(fs);
+    std::vector<Write> all;
+    for (auto& e : d.log) all.insert(all.end(), e.writes.begin(), e.writes.end());
+    for (size_t cut = 0; cut < all.size(); cut += 1 + rnd(all.size() / 6 + 1)) {
+        Disk e(before);
+        for (size_t k = 0; k < cut; k++) e.at[all[k].block] = all[k].data;
+        fs = mount(e, MF_MOUNT_RO);
+        rc = mf_repair(fs);
+        if (rc < 0) fail("%s, cut after %zu writes: repair gives %d; %s", what, cut, rc, s_last_log.c_str());
+        mf_unmount(fs);
+        fs = mount(e);
+        must_check(fs, true, what);
+        same_world(fs, w, false);
+        mf_unmount(fs);
+        s_checked++;
+    }
+    d.record = false;
+}
+
+static int repair(uint64_t seed) {
+    rng.seed(seed);
+    s_quiet = true;
+    Disk d(4096);
+    mkfs(d);
+    Tester t;
+    t.small = true;
+    t.attach(mount(d));
+    for (int i = 0; i < 1500; i++) t.step(s_mix[11]);
+    t.evict_some(true);
+    NEED(mf_commit(t.fs) == 0);
+    std::vector<uint64_t> used, unused, table, nodes;
+    for (uint64_t b = MF_FIRST_DATA; b < d.at.size() - MF_SLOTS; b++) {
+        uint32_t n, magic;
+        NEED(mf_ref_count(t.fs, b, &n) == 0);
+        (n ? used : unused).push_back(b);
+        memcpy(&magic, d.at[b], 4);
+        if (n && (magic == MF_REFS_MAGIC || magic == MF_RIDX_MAGIC)) table.push_back(b);
+        if (n && magic == MF_NODE_MAGIC) nodes.push_back(b);
+    }
+    mf_unmount(t.fs);
+    NEED(table.size() >= 3 && !nodes.empty());
+
+    for (uint64_t b : table) { /* the table cannot be read */
+        Disk e(d.at);
+        Block x;
+        memcpy(x.data(), d.at[b], MF_BLOCK);
+        x[rnd(MF_BLOCK)] ^= 4;
+        e.at[b] = x.data();
+        repaired(e, t.w, "damaged table");
+    }
+    { /* it can be read and is wrong */
+        Disk e(d.at);
+        mf_fs_t* fs = mount(e);
+        for (int i = 0; i < 40; i++) {
+            mf_buf_t* b;
+            const uint64_t at = i % 2 ? used[rnd(used.size())] : unused[rnd(unused.size())];
+            NEED(mf_refs_change(fs, 0, at / MF_COUNTS, &b) == 0);
+            ((uint32_t*)(b->data + sizeof(mf_refs_t)))[at % MF_COUNTS] = i % 4 == 1 ? 0 : (uint32_t)rnd(5) + 7;
+        }
+        NEED(mf_commit(fs) == 0);
+        mf_unmount(fs);
+        repaired(e, t.w, "wrong counts");
+    }
+    for (auto& v : t.w) { /* numbers in inodes and in the subvolume */
+        Disk e(d.at);
+        mf_fs_t* fs = mount(e);
+        mf_sub_t* s;
+        NEED(mf_sub_get(fs, v.first, &s) == 0);
+        const uint32_t flags = s->item.flags;
+        s->item.flags = 0;
+        int k = 0;
+        for (auto& n : v.second.t.n) {
+            mf_inode_t i;
+            if (k++ % 3 || mf_getattr(fs, s, n.first, &i)) continue;
+            i.links += 1 + (uint32_t)rnd(3);
+            i.blocks += rnd(9);
+            if ((i.mode & 0170000) == D) i.size += 5;
+            NEED(mf_begin(fs, s, 0, 1) == 0 && mf_end(fs, mf_replace(fs, mf_sub_tree(s), mf_key(n.first, MF_T_INODE, 0), &i, sizeof(i))) == 0);
+        }
+        s->item.used += 77;
+        s->item.fresh += 3;
+        s->item.next_ino = MF_FIRST_INO;
+        s->item.flags = flags;
+        s->dirty = 1;
+        NEED(mf_commit(fs) == 0);
+        mf_unmount(fs);
+        repaired(e, t.w, "wrong numbers");
+    }
+    for (int i = 0; i < 20; i++) { /* a part of a tree is gone: say so, and write nothing */
+        Disk e(d.at);
+        Block x{};
+        e.at[nodes[rnd(nodes.size())]] = x.data();
+        mf_dev_t dev = e.dev();
+        mf_fs_t* fs = nullptr;
+        if (mf_mount(&dev, MF_MOUNT_RO, &fs)) continue;
+        const uint64_t writes = e.writes;
+        int rc = mf_repair(fs);
+        if (rc != -EIO || e.writes != writes) fail("lost node: repair gives %d", rc);
+        mf_unmount(fs);
+    }
+    printf("repair seed %llu: %zu damaged tables, wrong counts, wrong numbers in %zu subvolumes, %llu power cuts during the repair\n",
+           (unsigned long long)seed, table.size(), t.w.size(), (unsigned long long)s_checked);
+    return 0;
+}
+
 /* ---- space ---- */
 
 static int space(uint64_t seed) {
@@ -998,7 +1119,8 @@ int main(int argc, char** argv) {
     if (what == "crash") return crash(num(2, 1), (int)num(3, 400), (int)num(4, 300), argc > 5 ? argv[5] : "mixed");
     if (what == "model") return model(num(2, 1), num(3, 50000), num(4, 64));
     if (what == "rot") return rot(num(2, 1));
+    if (what == "repair") return repair(num(2, 1));
     if (what == "space") return space(num(2, 1));
-    fprintf(stderr, "usage: myfstest crash|model|rot|space SEED ...\n");
+    fprintf(stderr, "usage: myfstest crash|model|rot|repair|space SEED ...\n");
     return 2;
 }

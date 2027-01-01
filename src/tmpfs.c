@@ -227,7 +227,7 @@ static void tmpfs_discard_shared_page(tmpfs_node_t* node, uint64_t offset, uint6
         process_t* proc = process_table_entry(i);
         if (!proc || proc->state == PROC_UNUSED || proc->state == PROC_EMBRYO ||
             proc->state == PROC_ZOMBIE || proc->exiting) continue;
-        for (vma_t* v = proc->vma_list; v; v = v->next) {
+        for (vma_t* v = vma_head(proc); v; v = v->next) {
             if (!(v->flags & VMA_FLAG_SHARED) || !v->file || v->file->fs_data != node ||
                 offset < v->offset || offset - v->offset >= v->end - v->start) continue;
             uint64_t address = v->start + offset - v->offset;
@@ -772,7 +772,8 @@ static int tmpfs_op_truncate(vnode_t* node, uint64_t length64) {
         for (int i = 0; i < MAX_PROCESSES; i++) {
             process_t* proc = process_table_entry(i);
             if (!proc || proc->state == PROC_UNUSED || proc->state == PROC_ZOMBIE) continue;
-            vma_t* v = proc->vma_list;
+            const uint64_t vf = irq_save();
+            vma_t* v = vma_head(proc);
             while (v) {
                 if (v->file && v->file->fs_data == tnode) {
                     for (uint64_t va = v->start; va < v->end; va += FRAME_SIZE) {
@@ -788,6 +789,7 @@ static int tmpfs_op_truncate(vnode_t* node, uint64_t length64) {
                 }
                 v = v->next;
             }
+            irq_restore(vf);
         }
 
         /* Free pages beyond length */

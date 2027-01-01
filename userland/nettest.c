@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -845,6 +846,118 @@ static void test_tcp_1mb_checksummed_transfer(void) {
     PASS("1MB checksummed TCP transfer over virtio-net");
 }
 
+/* A reader that is slower than the sender, inside this machine: the buffer is full most of the time */
+static void test_loopback_slow_reader(void) {
+    enum { TOTAL = 3 * 1024 * 1024, PIECE = 64 * 1024 };
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(7790);
+    inet_aton("127.0.0.1", &sin.sin_addr);
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l >= 0 && bind(l, (struct sockaddr*)&sin, sizeof(sin)) == 0 && listen(l, 1) == 0, "loopback listen failed");
+
+    pid_t sender = fork();
+    CHECK(sender >= 0, "fork failed");
+    if (sender == 0) {
+        close(l);
+        uint8_t* data = malloc(PIECE);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (!data || connect(s, (struct sockaddr*)&sin, sizeof(sin)) != 0) _exit(1);
+        for (uint32_t at = 0; at < TOTAL;) {
+            for (uint32_t i = 0; i < PIECE; i++) data[i] = (uint8_t)((at + i) * 2654435761U >> 24);
+            for (uint32_t done = 0; done < PIECE;) {
+                ssize_t w = write(s, data + done, PIECE - done);
+                if (w <= 0) _exit(2);
+                done += (uint32_t)w;
+            }
+            at += PIECE;
+        }
+        close(s);
+        _exit(0);
+    }
+    pid_t reader = fork();
+    CHECK(reader >= 0, "fork failed");
+    if (reader == 0) {
+        static uint8_t buf[5000];
+        static const size_t sizes[] = { 5000, 1, 700, 1461, 4096, 13 };
+        int s = accept(l, NULL, NULL);
+        uint32_t at = 0;
+        ssize_t r;
+        if (s < 0) _exit(1);
+        for (unsigned turn = 0; (r = read(s, buf, sizes[turn % 6])) > 0; turn++) {
+            for (ssize_t i = 0; i < r; i++, at++)
+                if (buf[i] != (uint8_t)(at * 2654435761U >> 24)) _exit(3);
+            if (turn % 200 == 0) usleep(10000);
+        }
+        _exit(r == 0 && at == TOTAL ? 0 : 4);
+    }
+    close(l);
+    int st_s = -1, st_r = -1, left = 2;
+    for (int n = 0; n < 400 && left; n++) {
+        if (st_s == -1 && waitpid(sender, &st_s, WNOHANG) == sender) left--;
+        if (st_r == -1 && waitpid(reader, &st_r, WNOHANG) == reader) left--;
+        usleep(50000);
+    }
+    if (left) {
+        kill(sender, SIGKILL);
+        kill(reader, SIGKILL);
+        FAIL("loopback transfer to a slow reader hangs");
+    }
+    if (st_s != 0 || st_r != 0) printf("sender %x, reader %x\n", st_s, st_r);
+    CHECK(st_s == 0 && st_r == 0, "loopback transfer to a slow reader lost or changed data");
+    PASS("3 MB over loopback to a slow reader, every byte right");
+}
+
+/* The other side answers and closes at once, or says that it has nothing more to send: what was written has arrived */
+static void test_quick_close(void) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(7791);
+    inet_aton("127.0.0.1", &sin.sin_addr);
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l >= 0 && bind(l, (struct sockaddr*)&sin, sizeof(sin)) == 0 && listen(l, 4) == 0, "quick close: listen failed");
+    enum { ROUNDS = 300 };
+    pid_t server = fork();
+    CHECK(server >= 0, "fork failed");
+    if (server == 0) {
+        for (int i = 0; i < ROUNDS; i++) {
+            char b[64];
+            int s = accept(l, NULL, NULL);
+            if (s < 0) _exit(1);
+            if (i % 2) shutdown(s, SHUT_WR); /* first our end, then theirs */
+            int n = 0, r;
+            while (n < 40 && (r = (int)read(s, b, sizeof(b))) > 0) n += r;
+            if (n != 40) _exit(2);
+            if (!(i % 2) && write(s, "answer", 6) != 6) _exit(3);
+            close(s);
+        }
+        _exit(0);
+    }
+    close(l);
+    static const char request[40] = "a request of forty bytes";
+    for (int i = 0; i < ROUNDS; i++) {
+        char b[16];
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(s >= 0 && connect(s, (struct sockaddr*)&sin, sizeof(sin)) == 0, "quick close: connect failed");
+        if (i % 2) CHECK(read(s, b, sizeof(b)) == 0, "quick close: no end of file");
+        ssize_t w = write(s, request, sizeof(request));
+        if (w != (ssize_t)sizeof(request)) {
+            printf("round %d: write %d, errno %d\n", i, (int)w, errno);
+            kill(server, SIGKILL);
+            FAIL("a write that arrived was reported as failed");
+        }
+        if (!(i % 2)) CHECK(read(s, b, sizeof(b)) == 6, "quick close: no answer");
+        close(s);
+    }
+    int st = -1;
+    waitpid(server, &st, 0);
+    if (st != 0) printf("server %x\n", st);
+    CHECK(st == 0, "quick close: the server did not get everything");
+    PASS("300 connections that the other side closes at once");
+}
+
 static void test_200_socket_cycles_zero_leak(void) {
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));
@@ -994,12 +1107,18 @@ static void test_modeld_direct_backend(void) {
 }
 
 int main(int argc, char** argv) {
-    (void)argc; (void)argv;
+    if (argc > 1 && strcmp(argv[1], "loopback") == 0) {
+        test_loopback_slow_reader();
+        test_quick_close();
+        return 0;
+    }
     printf("=== MyOS Phase 6.5 Network, TLS & Gateway Test Suite ===\n");
     fflush(stdout);
 
     test_pci_and_devfs();
     test_raw_socket_agent_isolation();
+    test_loopback_slow_reader();
+    test_quick_close();
     test_strict_url_parser();
     test_domain_label_boundaries();
     test_ssrf_block();

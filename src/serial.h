@@ -10,13 +10,23 @@
 
 void serial_init(void);
 void serial_putc(char c);
+void serial_out(char c);        /* the same for many, then serial_out_end(), all with interrupts off */
+void serial_out_end(void);
 void serial_puts(const char* s);
 void serial_printf(const char* fmt, ...);
-#if !CONFIG_VERBOSE
+#if CONFIG_VERBOSE
+int serial_log_drain(void);     /* send one line of what is waiting; 0: nothing was */
+void serial_log_tick(void);     /* from the timer */
+void serial_log_flush(void);    /* everything that is waiting */
+#else
+static inline int serial_log_drain(void) { return 0; }
+static inline void serial_log_tick(void) { }
+static inline void serial_log_flush(void) { }
 /* Diagnostics are left out together with their texts, but still compiled */
 #define serial_printf(...) do { if (0) (serial_printf)(__VA_ARGS__); } while (0)
 #endif
 void kprintf(const char* fmt, ...); /* serial port and screen, in every build */
+void kvprintf_all(const char* fmt, __builtin_va_list args); /* kprintf for functions with "..." */
 int ksnprintf(char* buf, size_t size, const char* fmt, ...);
 
 int serial_received(void);

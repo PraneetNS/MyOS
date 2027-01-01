@@ -28,6 +28,7 @@
 #include "kmutex.h"
 #include "stress.h"
 #include "bcache.h"
+#include "trace.h"
 
 static vnode_t proc_root_vnode;
 static vnode_t proc_meminfo_vnode;
@@ -168,7 +169,7 @@ static int procfs_read_helper(const char* text, int len, uint32_t offset, uint8_
 static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t count) {
     FS_POS32(offset, offset64, 0);
     (void) vn;
-    char text[768];
+    char text[832];
     int pos = 0;
     uint32_t total_frames = pmm_total_count();
     uint32_t free_frames  = pmm_free_frame_count();
@@ -182,6 +183,8 @@ static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint3
     append_uint(text, &pos, sizeof(text), total_kb);
     append_str(text, &pos, sizeof(text), " kB\nMemFree:        ");
     append_uint(text, &pos, sizeof(text), free_kb);
+    append_str(text, &pos, sizeof(text), " kB\nCached:         ");
+    append_uint(text, &pos, sizeof(text), bcache_reclaimable() * 4U);
     append_str(text, &pos, sizeof(text), " kB\nFramesTotal:    ");
     append_uint(text, &pos, sizeof(text), total_frames);
     append_str(text, &pos, sizeof(text), "\nFramesFree:     ");
@@ -690,6 +693,8 @@ static int proc_maps_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint32_t
             append_str(text, &pos, 2048, "                 [heap]");
         } else if (v->flags & VMA_FLAG_STACK) {
             append_str(text, &pos, 2048, "                 [stack]");
+        } else if (v->flags & VMA_FLAG_VDSO) {
+            append_str(text, &pos, 2048, v->offset ? "                 [vdso]" : "                 [vvar]");
         } else if (v->flags & VMA_FLAG_FILE) {
             append_str(text, &pos, 2048, "                 ");
             append_str(text, &pos, 2048, p->exe_path[0] ? p->exe_path : p->name);
@@ -1806,6 +1811,9 @@ static int proc_root_lookup(vnode_t* dir, const char* name, vnode_t** out) {
         vnode_ref(&proc_pci_vnode);
         return 0;
     }
+#if CONFIG_TRACE
+    if (trace_proc_lookup(name, out) == 0) return 0;
+#endif
     if (streq(name, "kmutex")) {
         *out = &proc_kmutex_vnode;
         vnode_ref(&proc_kmutex_vnode);

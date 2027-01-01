@@ -1,0 +1,57 @@
+pipe_1MB
+
+Profile: 665 samples of all processes; khz=3194664 lost=0 by=counter period=798666
+
+    own  with callees  function
+  32.5%         36.7%  pipe_write_[k]
+  31.9%         36.7%  pipe_read_[k]
+  18.8%         18.8%  serial_putc_[k]
+   3.0%          3.0%  pmm_alloc_frame_[k]
+   2.1%          2.1%  scheduler_wake_channel_[k]
+   1.7%         84.2%  sccp
+   1.4%          1.4%  enter_process_[k]
+   1.2%          1.2%  fpu_restore_[k]
+   0.8%          0.8%  scheduler_reap_zombie_threads_[k]
+   0.8%          0.8%  process_table_entry_[k]
+   0.6%         95.5%  syscall_entry_[k]
+   0.6%          0.6%  pick_next_from_[k]
+   0.5%          0.5%  handle_page_fault_[k]
+   0.5%          3.0%  scheduler_wait_or_idle_for_owner_[k]
+
+Trace: 50552 events in 142.92 ms
+
+Processor
+   41.5%      59308.2 us  bench-fork-fork (348)
+   40.8%      58344.8 us  bench-fork (347)
+   14.9%      21338.0 us  bench (346)
+    2.6%       3696.6 us  idle
+    0.2%        231.7 us  trace.elf (345)
+
+What                                  count     total us   average us   longest us
+  syscall: wait4                           3     274508.9     91502.96     142696.4
+  syscall: write                          32      98023.4      3063.23       6008.6
+  syscall: read                         8192      95608.8        11.67        188.2
+  fault: page fault                      563       4630.8         8.23         80.1
+  syscall: sync                            1       4027.6      4027.61       4027.6
+  disk: write                              6       2193.8       365.63        442.9
+  disk: flush                              1       1774.6      1774.64       1774.6
+  syscall: writev                          4       1404.4       351.09        896.2
+  syscall: kill                            1       1256.5      1256.55       1256.5
+  syscall: fork                            3        583.4       194.45        226.7
+  irq: interrupt 11                        7        358.7        51.24         72.1
+  irq: interrupt 0                        14        308.9        22.07         43.2
+  syscall: open                            2          7.1         3.56          4.2
+  syscall: rt_sigprocmask                 13          6.0         0.46          1.3
+  syscall: mmap                            3          5.0         1.67          2.4
+  syscall: close                           4          2.7         0.67          1.0
+  syscall: ioctl                           2          2.4         1.22          1.4
+  syscall: pipe                            1          2.0         2.01          2.0
+  syscall: arch_prctl                      1          1.7         1.68          1.7
+  syscall: set_tid_address                 3          1.6         0.54          0.7
+  syscall: munmap                          1          1.4         1.38          1.4
+  syscall: brk                             2          1.2         0.60          0.7
+  syscall: rt_sigaction                    2          0.9         0.46          0.5
+  syscall: lseek                           1          0.8         0.83          0.8
+  syscall: setpgid                         1          0.7         0.65          0.7
+
+Events: switch 16404, wake 16390, syscall 8278, sysret 8273, fault 563, fault_end 563, irq 28, irq_end 28, name 11, block 7, block_end 7

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import datetime
 import os
 import sys
 
@@ -51,7 +52,9 @@ try:
     assert run_cmd("busybox sh -c 'busybox ln -sf /hello.txt /tmp/sym_hello.txt && busybox cat /tmp/sym_hello.txt'", expect_pattern="Hello from disk!", timeout=20)
     assert run_cmd("busybox sh -c 'busybox diff -u /hello.txt /tmp/sym_hello.txt && busybox echo DIFF_OK'", expect_pattern="DIFF_OK", timeout=20)
     assert run_cmd("busybox sh -c 'busybox chmod 0644 /tmp/sym_hello.txt && busybox echo CHMOD_OK'", expect_pattern="CHMOD_OK", timeout=20)
-    assert run_cmd("busybox date", expect_pattern="2026", timeout=20)
+    # The disk image has the time zone of India
+    year = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=330)).year
+    assert run_cmd("busybox date", expect_pattern=str(year), timeout=20)
     assert run_cmd("busybox sh -c 'busybox rm -f /tmp/test.tar /tmp/test.tar.gz && busybox tar -cf /tmp/test.tar /hello.txt && busybox test -f /tmp/test.tar && busybox echo TAR_OK'", expect_pattern="TAR_OK", timeout=20)
     assert run_cmd("busybox sh -c 'busybox gzip /tmp/test.tar && busybox test -f /tmp/test.tar.gz && busybox echo GZIP_OK'", expect_pattern="GZIP_OK", timeout=20)
     assert run_cmd("busybox sh -c 'busybox find / -name hello.txt -exec busybox echo FOUND:{} \";\"'", expect_pattern="FOUND:/hello.txt", timeout=20)

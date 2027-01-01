@@ -51,6 +51,8 @@ typedef struct {
 } __attribute__((packed)) fat_dirent_t;
 _Static_assert(sizeof(fat_dirent_t) == 32, "fat_dirent_t must be 32 bytes");
 
+#define FAT_RUNS CONFIG_FAT_RUNS
+
 #define FAT_LFN_LAST          0x40
 #define FAT_LFN_SEQ_MASK      0x1F
 #define FAT_LFN_MAX_ENTRIES   20
@@ -160,6 +162,10 @@ typedef struct {
     /* Sequential cluster walk cursor cache (O(1) for multi-GB files & 5000+ entry dirs) */
     uint32_t cached_clus_idx;
     uint32_t cached_clus_num;
+    /* Where the file is: runs of clusters that follow each other, for the first `mapped` clusters */
+    uint32_t mapped;
+    uint32_t n_runs;
+    struct { uint32_t idx, cluster; } runs[FAT_RUNS];
 } fat_node_t;
 
 static kmutex_t fat_mutex;
@@ -196,6 +202,7 @@ static inline void fat_node_invalidate_cursor(fat_node_t* fn) {
     if (fn) {
         fn->cached_clus_idx = 0;
         fn->cached_clus_num = 0;
+        fn->mapped = fn->n_runs = 0;
     }
 }
 
@@ -214,8 +221,7 @@ static fat_node_t* alloc_fat_node(void) {
     n->unlinked = 0;
     n->dir_sector = 0;
     n->dir_offset = 0;
-    n->cached_clus_idx = 0;
-    n->cached_clus_num = 0;
+    fat_node_invalidate_cursor(n);
     return n;
 }
 
@@ -259,12 +265,10 @@ static uint32_t fat_get_entry(uint32_t cluster) {
     uint32_t sector = fat_start_lba + (uint32_t)(fat_offset / 512ULL);
     uint32_t offset = (uint32_t)(fat_offset % 512ULL);
 
-    uint8_t buf[512];
-    if (bcache_read(sector, buf) != 0) return fat_eoc_val();
-    if (is_fat32) {
-        return (*(uint32_t*)&buf[offset]) & 0x0FFFFFFFU;
-    }
-    return (uint32_t)(*(uint16_t*)&buf[offset]);
+    uint32_t word;
+    if (bcache_read_word(sector, offset & ~3U, &word) != 0) return fat_eoc_val();
+    if (is_fat32) return word & 0x0FFFFFFFU;
+    return (word >> ((offset & 2U) * 8U)) & 0xFFFFU;
 }
 
 static void fat_set_entry(uint32_t cluster, uint32_t val) {
@@ -367,19 +371,56 @@ static void fat_free_chain(uint32_t cluster) {
     }
 }
 
+static void map_note(fat_node_t* fn, uint32_t idx, uint32_t cluster) {
+    if (idx != fn->mapped || cluster < 2 || cluster >= fat_eoc_min()) return;
+    const uint32_t n = fn->n_runs;
+    if (n && cluster == fn->runs[n - 1].cluster + (idx - fn->runs[n - 1].idx)) {
+        fn->mapped++;
+    } else if (n < FAT_RUNS) {
+        fn->runs[n].idx = idx;
+        fn->runs[n].cluster = cluster;
+        fn->n_runs++;
+        fn->mapped++;
+    }
+}
+
+static uint32_t map_find(const fat_node_t* fn, uint32_t idx) {
+    if (idx >= fn->mapped) return 0;
+    uint32_t i = fn->n_runs - 1;
+    while (fn->runs[i].idx > idx) i--;
+    return fn->runs[i].cluster + (idx - fn->runs[i].idx);
+}
+
+/* What follows cluster number `idx` of a file, which is `cluster` */
+static uint32_t fat_next(fat_node_t* fn, uint32_t idx, uint32_t cluster) {
+    uint32_t next = map_find(fn, idx + 1);
+    if (next) return next;
+    next = fat_get_entry(cluster);
+    map_note(fn, idx + 1, next);
+    return next;
+}
+
 static uint32_t fat_walk_cluster(fat_node_t* fnode, uint32_t target_idx) {
     uint32_t eoc_min = fat_eoc_min();
     uint32_t curr = fnode->first_cluster;
     uint32_t cur_idx = 0;
 
-    if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && target_idx >= fnode->cached_clus_idx) {
+    map_note(fnode, 0, curr);
+    if (target_idx < fnode->mapped) {
+        curr = map_find(fnode, target_idx);
+        cur_idx = target_idx;
+    } else if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && target_idx >= fnode->cached_clus_idx &&
+               fnode->cached_clus_idx >= fnode->mapped) {
         curr = fnode->cached_clus_num;
         cur_idx = fnode->cached_clus_idx;
+    } else if (fnode->mapped) {
+        cur_idx = fnode->mapped - 1;
+        curr = map_find(fnode, cur_idx);
     }
 
     while (cur_idx < target_idx) {
         if (curr < 2 || curr >= eoc_min) return eoc_min;
-        curr = fat_get_entry(curr);
+        curr = fat_next(fnode, cur_idx, curr);
         cur_idx++;
     }
 
@@ -1061,19 +1102,20 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
 
             uint32_t avail_secs = spc - sec_in_clus;
             uint32_t run_secs = (avail_secs < max_full_secs) ? avail_secs : max_full_secs;
-            uint32_t end_clus = curr;
+            uint32_t end_clus = curr, end_idx = cluster_idx;
 
             /* Advance across contiguous clusters while still needing more full sectors */
             while (run_secs < max_full_secs && (sec_in_clus + run_secs) % spc == 0) {
-                uint32_t nxt = fat_get_entry(end_clus);
+                uint32_t nxt = fat_next(fnode, end_idx, end_clus);
                 if (nxt < 2 || nxt >= eoc_min || nxt != end_clus + 1) break;
                 end_clus = nxt;
+                end_idx++;
                 uint32_t add = spc;
                 if (run_secs + add > max_full_secs) add = max_full_secs - run_secs;
                 run_secs += add;
             }
 
-            if (bcache_read_sectors(start_lba, run_secs, buf + done) != 0) break;
+            if (bcache_read_file(start_lba, run_secs, buf + done, node->size <= bcache_keep_limit()) != 0) break;
             uint32_t bytes_read = run_secs * 512;
             done += bytes_read;
 
@@ -1082,7 +1124,7 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
             uint32_t clus_adv = total_sec_pos / spc;
             uint32_t new_sec_in_clus = total_sec_pos % spc;
             for (uint32_t c = 0; c < clus_adv; c++) {
-                curr = fat_get_entry(curr);
+                curr = fat_next(fnode, cluster_idx, curr);
                 cluster_idx++;
                 if (curr < 2 || curr >= eoc_min) break;
             }
@@ -1106,7 +1148,7 @@ static int fat16_read(vnode_t* node, uint32_t offset, uint8_t* buf, uint32_t cou
         cluster_off += chunk;
         if (cluster_off >= bytes_per_cluster) {
             cluster_off = 0;
-            curr = fat_get_entry(curr);
+            curr = fat_next(fnode, cluster_idx, curr);
             cluster_idx++;
             if (curr >= 2 && curr < eoc_min) {
                 fnode->cached_clus_idx = cluster_idx;
@@ -1182,16 +1224,25 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
 
     uint32_t curr = fnode->first_cluster;
     uint32_t walk_i = 0;
-    if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && cluster_idx >= fnode->cached_clus_idx) {
+    map_note(fnode, 0, curr);
+    if (cluster_idx < fnode->mapped) {
+        curr = map_find(fnode, cluster_idx);
+        walk_i = cluster_idx;
+    } else if (fnode->cached_clus_num >= 2 && fnode->cached_clus_num < eoc_min && cluster_idx >= fnode->cached_clus_idx &&
+               fnode->cached_clus_idx >= fnode->mapped) {
         curr = fnode->cached_clus_num;
         walk_i = fnode->cached_clus_idx;
+    } else if (fnode->mapped) {
+        walk_i = fnode->mapped - 1;
+        curr = map_find(fnode, walk_i);
     }
     for (; walk_i < cluster_idx; walk_i++) {
-        uint32_t next = fat_get_entry(curr);
+        uint32_t next = fat_next(fnode, walk_i, curr);
         if (next < 2 || next >= eoc_min) {
             next = fat_alloc_cluster();
             if (next == 0) return -ENOSPC;
             fat_set_entry(curr, next);
+            map_note(fnode, walk_i + 1, next);
         }
         curr = next;
     }
@@ -1212,17 +1263,19 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
 
             uint32_t avail_secs = spc - sec_in_clus;
             uint32_t run_secs = (avail_secs < max_full_secs) ? avail_secs : max_full_secs;
-            uint32_t end_clus = curr;
+            uint32_t end_clus = curr, end_idx = cluster_idx;
 
             while (run_secs < max_full_secs && (sec_in_clus + run_secs) % spc == 0) {
-                uint32_t nxt = fat_get_entry(end_clus);
+                uint32_t nxt = fat_next(fnode, end_idx, end_clus);
                 if (nxt < 2 || nxt >= eoc_min) {
                     nxt = fat_alloc_cluster();
                     if (nxt == 0) break;
                     fat_set_entry(end_clus, nxt);
+                    map_note(fnode, end_idx + 1, nxt);
                 }
                 if (nxt != end_clus + 1) break;
                 end_clus = nxt;
+                end_idx++;
                 uint32_t add = spc;
                 if (run_secs + add > max_full_secs) add = max_full_secs - run_secs;
                 run_secs += add;
@@ -1236,12 +1289,13 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
             uint32_t clus_adv = total_sec_pos / spc;
             uint32_t new_sec_in_clus = total_sec_pos % spc;
             for (uint32_t c = 0; c < clus_adv; c++) {
-                uint32_t next = fat_get_entry(curr);
+                uint32_t next = fat_next(fnode, cluster_idx, curr);
                 if (next < 2 || next >= eoc_min) {
                     if (done < count) {
                         next = fat_alloc_cluster();
                         if (next == 0) { curr = eoc_min; break; }
                         fat_set_entry(curr, next);
+                        map_note(fnode, cluster_idx + 1, next);
                     }
                 }
                 curr = next;
@@ -1274,12 +1328,13 @@ static int fat16_write(vnode_t* node, uint32_t offset, const uint8_t* buf, uint3
 
         if (cluster_off >= bytes_per_cluster) {
             cluster_off = 0;
-            uint32_t next = fat_get_entry(curr);
+            uint32_t next = fat_next(fnode, cluster_idx, curr);
             if (next < 2 || next >= eoc_min) {
                 if (done < count) {
                     next = fat_alloc_cluster();
                     if (next == 0) break;
                     fat_set_entry(curr, next);
+                    map_note(fnode, cluster_idx + 1, next);
                 }
             }
             curr = next;

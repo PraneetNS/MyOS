@@ -1,4 +1,5 @@
 #include "kmutex.h"
+#include "trace.h"
 #include "vga.h"
 #include "serial.h"
 #include "scheduler.h"
@@ -129,6 +130,8 @@ void kmutex_lock(kmutex_t* m) {
 
     process_t* me = scheduler_current();
     int my_id = kmutex_self_id(me);
+    int waited = 0;
+    (void)waited;
 
     for (;;) {
         uint64_t flags = irq_save();
@@ -142,6 +145,7 @@ void kmutex_lock(kmutex_t* m) {
             m->acquisitions++;
             m->last_lock_ra = __builtin_return_address(0);
             if (me) me->kmutex_held_count++;
+            if (waited) TRACE(TR_LOCK, EV_LOCK_GOT, m, trace_text(m->name));
             irq_restore(flags);
             STRESS_LOCKDEP_ACQ(m->name);
             return;
@@ -156,6 +160,8 @@ void kmutex_lock(kmutex_t* m) {
         }
 
         m->contentions++;
+        TRACE(TR_LOCK, EV_LOCK_WAIT, m, trace_text(m->name));
+        waited = 1;
 
         /* Enqueue calling thread onto wait queue (never duplicate an already-queued waiter) */
         int already_queued = 0;
@@ -196,6 +202,7 @@ void kmutex_lock(kmutex_t* m) {
         /* Check direct handoff BEFORE restoring interrupts so another thread cannot race */
         if (m->locked && m->owner_pid == my_id && me != 0) {
             kmutex_remove_waiter_locked(m, me);
+            TRACE(TR_LOCK, EV_LOCK_GOT, m, trace_text(m->name));
             irq_restore(flags);
             STRESS_LOCKDEP_ACQ(m->name);
             return;
@@ -298,6 +305,9 @@ int kmutex_owner(const kmutex_t* m) {
 
 void kmutex_assert_none_held_by(process_t* target) {
     if (!target || target->is_kernel_task) return;
+#ifndef MYOS_STRESS /* there the owners of all mutexes are compared, in case the count is wrong */
+    if (target->kmutex_held_count == 0) return;
+#endif
     int target_id = kmutex_self_id(target);
 
     uint64_t flags = irq_save();

@@ -1,6 +1,7 @@
 #include "filesystem.h"
 #include "uaccess.h"
 #include "syscall.h"
+#include "trace.h"
 #include "syscall_table.h"
 #include "idt.h"
 #include "vga.h"
@@ -20,6 +21,7 @@
 #include "vfs.h"
 #include "errno.h"
 #include "timer.h"
+#include "clock.h"
 #include "pmm.h"
 #include "paging.h"
 #include "vma.h"
@@ -74,25 +76,14 @@ int validate_user_buffer(const void* ptr, uint64_t len, int write) {
     if (me->vma_list) {
         /* Auto-expand stack VMA downward if buffer is within valid user stack range */
         if (start >= USER_STACK_BOTTOM && end <= USER_STACK_TOP) {
-            vma_t* sv = me->vma_list;
-            while (sv) {
-                if (sv->flags & VMA_FLAG_STACK) {
-                    if (start < sv->start) {
-                        sv->start = start & ~0xFFFULL;
-                    }
-                    break;
-                }
-                sv = sv->next;
-            }
+            vma_grow_stack(me, start);
         }
 
         uint64_t cur = start;
         while (cur < end) {
-            vma_t* vma = vma_find(me, cur);
-            if (!vma) return -EFAULT;
-            if (write && !(vma->prot & VMA_PROT_WRITE)) return -EFAULT;
-            if (!write && !(vma->prot & VMA_PROT_READ)) return -EFAULT;
-            cur = vma->end;
+            uint32_t prot;
+            if (!vma_rights(me, cur, &prot, &cur)) return -EFAULT;
+            if (!(prot & (write ? VMA_PROT_WRITE : VMA_PROT_READ))) return -EFAULT;
         }
         return 0;
     }
@@ -134,25 +125,14 @@ int validate_user_string_max(const char* s, int max_len) {
 
     if (me->vma_list) {
         if (va >= USER_STACK_BOTTOM && va < USER_STACK_TOP) {
-            vma_t* sv = me->vma_list;
-            while (sv) {
-                if (sv->flags & VMA_FLAG_STACK) {
-                    if (va < sv->start) {
-                        sv->start = va & ~0xFFFULL;
-                    }
-                    break;
-                }
-                sv = sv->next;
-            }
+            vma_grow_stack(me, va);
         }
-        vma_t* vma = vma_find(me, va);
-        if (!vma || !(vma->prot & VMA_PROT_READ)) return -EFAULT;
+        uint32_t prot;
+        uint64_t end;
+        if (!vma_rights(me, va, &prot, &end) || !(prot & VMA_PROT_READ)) return -EFAULT;
         int len = 0;
         while (1) {
-            if (va >= vma->end) {
-                vma = vma_find(me, va);
-                if (!vma || !(vma->prot & VMA_PROT_READ)) return -EFAULT;
-            }
+            if (va >= end && (!vma_rights(me, va, &prot, &end) || !(prot & VMA_PROT_READ))) return -EFAULT;
             char c = *(const char*) va;
             if (c == '\0') return 0;
             len++;
@@ -762,6 +742,17 @@ static int do_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufs
     return (int)to_copy;
 }
 
+/* For nanosleep: sleep, and say how much was left if a signal ended it */
+static int finish_sleep(uint64_t until, struct timespec* rem) {
+    const int err = timer_sleep(until);
+    if (err == -EINTR && rem && validate_user_buffer(rem, sizeof(*rem), 1) == 0) {
+        const uint64_t now = clock_ns(), left = until > now ? until - now : 0;
+        struct timespec krem = { (int64_t)(left / NS_PER_SEC), (int64_t)(left % NS_PER_SEC) };
+        copy_to_user(rem, &krem, sizeof(krem));
+    }
+    return err;
+}
+
 void syscall_handler_internal(struct syscall_args* regs) {
     agent_killswitch_check_deferred();
     STRESS_PREEMPT("syscall_entry", 16);
@@ -858,6 +849,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         }
                         other->exit_code = status;
                         other->state = PROC_ZOMBIE;
+                        scheduler_zombie_thread();
                     }
                 }
                 me->group->num_threads = 1;
@@ -1087,7 +1079,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
             ep->kname[ki] = '\0';
             ep->resolved_canon[0] = '\0';
 
-            uint64_t t_lookup_start = rdtsc_cycles();
             vnode_t* vn = 0;
             int has_slash = 0;
             for (int k = 0; ep->kname[k]; k++) {
@@ -1115,7 +1106,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     break;
                 }
             }
-            uint64_t t_lookup_cycles = rdtsc_cycles() - t_lookup_start;
 
             if (me->agent_id > 0 && ep->resolved_canon[0]) {
                 int aerr = agent_check_access(me, CAP_EXEC, ep->resolved_canon, "exec");
@@ -1251,17 +1241,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 break;
             }
 
-            uint64_t bc_hits_before = 0, bc_miss_before = 0;
-            bcache_get_stats(&bc_hits_before, &bc_miss_before);
-            uint64_t t_read_start = rdtsc_cycles();
 
             int n = vn->ops->read(vn, 0, buf, hdr_read_sz);
 
-            uint64_t t_read_cycles = rdtsc_cycles() - t_read_start;
-            uint64_t bc_hits_after = 0, bc_miss_after = 0;
-            bcache_get_stats(&bc_hits_after, &bc_miss_after);
-            uint64_t bc_hits = bc_hits_after - bc_hits_before;
-            uint64_t bc_misses = bc_miss_after - bc_miss_before;
 
             if (n <= 0) {
                 vnode_unref(vn);
@@ -1413,14 +1395,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint32_t) -ENOMEM;
                     break;
                 }
-                uint64_t ibh0 = 0, ibm0 = 0, ibh1 = 0, ibm1 = 0;
-                bcache_get_stats(&ibh0, &ibm0);
-                uint64_t tir0 = rdtsc_cycles();
                 int in_n = interp_vn->ops->read(interp_vn, 0, interp_buf, ihdr_sz);
-                t_read_cycles += (rdtsc_cycles() - tir0);
-                bcache_get_stats(&ibh1, &ibm1);
-                bc_hits += (ibh1 - ibh0);
-                bc_misses += (ibm1 - ibm0);
                 if (in_n <= 0) {
                     kfree(interp_buf);
                     vnode_unref(interp_vn);
@@ -1443,10 +1418,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
             }
 
-            uint64_t t_map_start = rdtsc_cycles();
-            uint64_t t0 = t_map_start;
             address_space_t new_as = vmm_create_address_space(me->agent_id);
-            uint64_t t_pml4 = rdtsc_cycles() - t0;
             if (!new_as.pml4) {
                 if (interp_buf) kfree(interp_buf);
                 if (interp_vn) vnode_unref(interp_vn);
@@ -1458,18 +1430,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             me = scheduler_current();
-            uint64_t t1 = rdtsc_cycles();
             me->aslr_mmap_offset  = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_stack_offset = (((uint64_t)(random_u32() & 0x7FFULL)) << 12) | (((uint64_t)(random_u32() & 0x1FULL)) << 4);
             me->aslr_brk_offset   = ((uint64_t)(random_u32() & 0x1FFFFULL)) << 12;
             me->aslr_pie_offset   = ((uint64_t)(random_u32() & 0x3FFFFULL)) << 12;
-            uint64_t t_aslr = rdtsc_cycles() - t1;
             uint64_t entry, stack_top;
             vma_t* new_vmas = NULL;
-            uint64_t t2 = rdtsc_cycles();
             const char* main_canon_path = ep->resolved_canon[0] ? ep->resolved_canon : ep->kname;
             const char* ip_final = interp_canon[0] ? interp_canon : interp_path;
-            uint64_t main_full_size = vn->size;
             if (elf_load_into_ex(buf, (uint32_t) n, (uint64_t)vn->size, vn, main_canon_path,
                                  interp_buf, interp_size, interp_vn ? (uint64_t)interp_vn->size : 0,
                                  interp_vn, interp_vn ? ip_final : NULL,
@@ -1483,10 +1451,6 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) (pmm_can_allocate(4) ? -ENOEXEC : -ENOMEM);
                 break;
             }
-            uint64_t t_elf = rdtsc_cycles() - t2;
-            uint64_t t_map_cycles = rdtsc_cycles() - t_map_start;
-            serial_printf("[ELF_PROFILE] %s: pml4=%lu, aslr=%lu, elf_load=%lu (total=%lu)\n",
-                          ep->kname, (unsigned long)t_pml4, (unsigned long)t_aslr, (unsigned long)t_elf, (unsigned long)t_map_cycles);
             if (interp_buf) kfree(interp_buf);
             if (interp_vn) vnode_unref(interp_vn);
             vnode_unref(vn);
@@ -1497,22 +1461,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
             me->gs_base = 0;
             me->clear_child_tid = 0;
 
-            me->exec_lookup_cycles = t_lookup_cycles;
-            me->exec_read_cycles   = t_read_cycles;
-            me->exec_read_bytes    = main_full_size;
-            me->exec_bcache_hits   = bc_hits;
-            me->exec_bcache_misses = bc_misses;
-            me->exec_map_cycles    = t_map_cycles;
-            me->page_fault_count   = 0;
-            me->page_fault_cycles  = 0;
-            me->page_fault_bcache_hits   = 0;
-            me->page_fault_bcache_misses = 0;
 
-            serial_printf("[EXEC_METRICS] %s (size: %lu bytes): lookup=%lu cycles, read=%lu cycles (bcache: %lu hits, %lu misses), map=%lu cycles\n",
-                          ep->kname, (unsigned long)n,
-                          (unsigned long)t_lookup_cycles, (unsigned long)t_read_cycles,
-                          (unsigned long)bc_hits, (unsigned long)bc_misses,
-                          (unsigned long)t_map_cycles);
+
+            serial_printf("[exec] %s (pid %d)\n", ep->kname, me->pid);
 
             /* Close file descriptors marked with FD_CLOEXEC */
             for (int fd = 0; fd < MAX_FDS; fd++) {
@@ -1551,7 +1502,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             /* Change both together: other processes may look for pages to share */
             uint64_t swap_flags = irq_save();
-            vma_t* old_vmas = me->vma_list;
+            vma_t* old_vmas = vma_head(me);
             address_space_t old_as = me->as;
             me->vma_list = new_vmas;
             me->as = new_as;
@@ -1675,6 +1626,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     int reaped_pid = zombie->pid;
                     int exit_code = zombie->exit_code;
                     int sig = zombie->term_sig;
+                    zombie->ppid = -1; /* it is ours: no other thread that waits finds it any more */
                     irq_restore(wf);
                     if (user_status) {
                         if (sig == 0 && exit_code >= 128 && exit_code < 160) {
@@ -1743,16 +1695,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             me->heap_end = new_break;
-            if (me->vma_list) {
-                vma_t* v = me->vma_list;
-                while (v) {
-                    if (v->flags & VMA_FLAG_HEAP) {
-                        v->end = (new_break + 4095ULL) & ~4095ULL;
-                        break;
-                    }
-                    v = v->next;
-                }
-            }
+            vma_set_heap_end(me, (new_break + 4095ULL) & ~4095ULL);
             regs->eax = new_break;
             break;
         }
@@ -3348,7 +3291,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             if (res) {
                 int err = validate_user_buffer(res, sizeof(struct timespec), 1);
                 if (err != 0) { regs->eax = (uint64_t) err; break; }
-                struct timespec kres = { 0, 10000000L }; /* 10ms */
+                struct timespec kres = { 0, clock_is_exact() ? 1L : (long)NS_PER_TICK };
                 copy_to_user(res, &kres, sizeof(kres));
             }
             regs->eax = 0;
@@ -3367,36 +3310,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint64_t) -EINVAL;
                 break;
             }
-            uint32_t ticks = 0;
+            const int clk = (int) regs->ebx;
+            uint64_t until;
+            if (kreq.tv_sec < 0) { regs->eax = (uint64_t) -EINVAL; break; }
             if (flags & 1) { /* TIMER_ABSTIME */
-                uint32_t now_ticks = timer_get_ticks();
-                int64_t target_ticks = kreq.tv_sec * 100LL + (kreq.tv_nsec + 9999999LL) / 10000000LL;
-                if (target_ticks > (int64_t)now_ticks) {
-                    ticks = (uint32_t)(target_ticks - now_ticks);
-                }
+                uint64_t sec = (uint64_t) kreq.tv_sec;
+                if (clk == CLOCK_REALTIME) sec = sec > clock_real_sec() ? sec - clock_real_sec() : 0;
+                until = sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER : sec * NS_PER_SEC + (uint64_t) kreq.tv_nsec;
             } else {
-                ticks = (uint32_t)(kreq.tv_sec * 100ULL + (kreq.tv_nsec + 9999999ULL) / 10000000ULL);
+                until = clock_deadline((uint64_t) kreq.tv_sec, (uint64_t) kreq.tv_nsec);
             }
-            if (ticks == 0) { regs->eax = 0; break; }
-            process_t* me = scheduler_current();
-            uint32_t start = timer_get_ticks();
-            uint32_t deadline = start + ticks;
-            timer_sleep_enqueue(me, deadline);
-            scheduler_wait_channel(&me->sleep_deadline);
-            timer_sleep_dequeue(me);
-            uint32_t now = timer_get_ticks();
-            if (now < deadline) {
-                if (rem && !(flags & 1)) {
-                    if (validate_user_buffer(rem, sizeof(struct timespec), 1) == 0) {
-                        uint32_t rem_ticks = deadline - now;
-                        struct timespec krem = { rem_ticks / 100u, (rem_ticks % 100u) * 10000000L };
-                        copy_to_user(rem, &krem, sizeof(krem));
-                    }
-                }
-                regs->eax = (uint64_t) -EINTR;
-            } else {
-                regs->eax = 0;
-            }
+            regs->eax = (uint64_t) finish_sleep(until, flags & 1 ? NULL : rem);
             break;
         }
 
@@ -3498,13 +3422,16 @@ void syscall_handler_internal(struct syscall_args* regs) {
             void* utimeout = (void*) regs->edi;
             if (nfds < 0 || nfds > 1024) { regs->eax = (uint64_t) -EINVAL; break; }
             if (nfds > MAX_FDS) nfds = MAX_FDS;
-            int timeout_ms = -1;
+            int timeout_ms = -1; /* 0: do not wait, less: for ever */
+            uint64_t wait_ns = 0;
             if (utimeout) {
                 if (regs->eax == __NR_select) {
                     struct timeval ktv;
                     if (validate_user_buffer(utimeout, sizeof(ktv), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
                     copy_from_user(&ktv, utimeout, sizeof(ktv));
-                    timeout_ms = (int)((int64_t)ktv.tv_sec * 1000LL + ((int64_t)ktv.tv_usec + 999LL) / 1000LL);
+                    if (ktv.tv_sec < 0 || ktv.tv_usec < 0) { regs->eax = (uint64_t) -EINVAL; break; }
+                    wait_ns = (uint64_t)ktv.tv_sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER
+                                  : (uint64_t)ktv.tv_sec * NS_PER_SEC + (uint64_t)ktv.tv_usec * 1000U;
                 } else {
                     struct timespec kts;
                     if (validate_user_buffer(utimeout, sizeof(kts), 0) != 0) { regs->eax = (uint64_t) -EFAULT; break; }
@@ -3513,9 +3440,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
                         regs->eax = (uint64_t) -EINVAL;
                         break;
                     }
-                    timeout_ms = (int)(kts.tv_sec * 1000LL + (kts.tv_nsec + 999999LL) / 1000000LL);
+                    wait_ns = (uint64_t)kts.tv_sec > CLOCK_NEVER / NS_PER_SEC - 2 ? CLOCK_NEVER
+                                  : (uint64_t)kts.tv_sec * NS_PER_SEC + (uint64_t)kts.tv_nsec;
                 }
-                if (timeout_ms < 0) timeout_ms = 0;
+                timeout_ms = wait_ns != 0;
             }
             if (regs->eax == __NR_pselect6 && regs->ebp) {
                 struct pselect_sigarg { const sigset_t* ss; size_t ss_len; } psa;
@@ -3549,8 +3477,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 copy_from_user(emask, exceptfds, mask_bytes);
             }
             process_t* me = scheduler_current();
-            uint32_t start_ticks = timer_get_ticks();
-            uint32_t deadline = (timeout_ms > 0) ? (start_ticks + (uint32_t)((timeout_ms + 9) / 10)) : 0;
+            const uint64_t deadline = timeout_ms > 0 ? clock_deadline(0, wait_ns) : 0;
             uint64_t out_r[2] = {0, 0}, out_w[2] = {0, 0}, out_e[2] = {0, 0};
             int total_ready = 0;
             for (;;) {
@@ -3593,7 +3520,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     }
                 }
                 if (total_ready != 0 || timeout_ms == 0) break;
-                if (timeout_ms > 0 && timer_get_ticks() >= deadline) break;
+                if (timeout_ms > 0 && clock_ns() >= deadline) break;
                 MIGHT_SLEEP("sys_select");
                 STRESS_PREEMPT("select_before_sleep", 8);
                 uint64_t sf = irq_save();
@@ -3602,8 +3529,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     continue;
                 }
                 if (timeout_ms > 0) {
-                    if (timer_get_ticks() >= deadline) { irq_restore(sf); break; }
-                    timer_sleep_enqueue(me, deadline);
+                    if (clock_ns() >= deadline) { irq_restore(sf); break; }
+                    timer_sleep_until(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS)
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                 }
@@ -3741,19 +3668,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) -EINVAL;
                     break;
                 }
-                vma_unmap_range(me, addr_hint, len);
                 target_addr = addr_hint;
             } else if (addr_hint != 0 && (addr_hint & 0xFFFu) == 0 &&
                        addr_hint >= 0x1000 && addr_hint + len <= 0x00007FFFFFFFFFFFULL &&
-                       !vma_overlaps(me, addr_hint, addr_hint + len)) {
-                target_addr = addr_hint;
-            } else {
-                target_addr = vma_find_free_gap(me, len);
-                if (!target_addr) {
-                    regs->eax = (uint64_t) -ENOMEM;
-                    break;
-                }
-            }
+                       !(flags & MAP_FIXED)) {
+                const uint64_t of = irq_save();
+                if (!vma_overlaps(me, addr_hint, addr_hint + len)) target_addr = addr_hint;
+                irq_restore(of);
+            } /* else 0: vma_add() finds a place */
 
             uint32_t vma_flags = (flags & MAP_ANON) ? VMA_FLAG_ANON : VMA_FLAG_FILE;
             if (is_device) {
@@ -3777,18 +3699,34 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 vma_set_file_path(new_vma, file_path);
             }
 
-            if (vma_insert(&me->vma_list, new_vma) != 0) {
-                if (file) vnode_unref(file);
-                kfree(new_vma);
+            /* Another thread can take the place at the same moment: then once more */
+            vma_t shared_copy; /* for the driver: the area itself can be gone by then */
+            int placed = -ENOMEM;
+            for (int tries = 0; tries < 8 && placed != 0; tries++) {
+                if (flags & MAP_FIXED) {
+                    placed = vma_unmap_range(me, target_addr, len);
+                    if (placed != 0) break;
+                } else if (tries) {
+                    new_vma->start = 0;
+                    new_vma->end = len;
+                }
+                const uint64_t af = irq_save();
+                placed = vma_add(me, new_vma);
+                if (placed == 0) {
+                    target_addr = new_vma->start;
+                    if (is_device) memcpy(&shared_copy, new_vma, sizeof(shared_copy));
+                }
+                irq_restore(af);
+            }
+            if (placed != 0) {
+                new_vma->next = NULL;
+                vma_free_list(new_vma);
                 regs->eax = (uint64_t) -ENOMEM;
                 break;
             }
-            if (me->group) {
-                me->group->vma_list = me->vma_list;
-            }
 
             if (is_device && file && file->ops && file->ops->mmap) {
-                int mr = file->ops->mmap(file, new_vma);
+                int mr = file->ops->mmap(file, &shared_copy);
                 if (mr != 0) {
                     vma_unmap_range(me, target_addr, len);
                     regs->eax = (uint64_t) mr;
@@ -4130,16 +4068,17 @@ void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_GETTIMEOFDAY: {
-            struct timeval* tv = (struct timeval*) regs->ebx;
+            /* Two 32-bit numbers, not as in Linux: programs linked with libmyos so far have room for no more.
+             * C libraries of Linux do not come here, they use clock_gettime or the library of src/vdso. */
+            struct short_timeval { uint32_t tv_sec, tv_usec; };
+            struct short_timeval* tv = (struct short_timeval*) regs->ebx;
             struct timezone* tz = (struct timezone*) regs->ecx;
             if (tv) {
-                int err = validate_user_buffer(tv, sizeof(struct timeval), 1);
+                int err = validate_user_buffer(tv, sizeof(*tv), 1);
                 if (err != 0) { regs->eax = (uint32_t) err; break; }
-                uint32_t ticks = timer_get_ticks();
-                struct timeval ktv;
-                ktv.tv_sec = rtc_get_boot_epoch() + (ticks / 100u);
-                ktv.tv_usec = (ticks % 100u) * 10000u;
-                copy_to_user(tv, &ktv, sizeof(struct timeval));
+                const uint64_t ns = clock_ns();
+                struct short_timeval ktv = { (uint32_t)(clock_real_sec() + ns / NS_PER_SEC), (uint32_t)(ns % NS_PER_SEC / 1000u) };
+                copy_to_user(tv, &ktv, sizeof(ktv));
             }
             if (tz) {
                 int err = validate_user_buffer(tz, sizeof(struct timezone), 1);
@@ -4156,14 +4095,15 @@ void syscall_handler_internal(struct syscall_args* regs) {
             struct timespec* tp = (struct timespec*) regs->ecx;
             int err = validate_user_buffer(tp, sizeof(struct timespec), 1);
             if (err != 0) { regs->eax = (uint32_t) err; break; }
-            uint32_t ticks = timer_get_ticks();
+            const uint64_t ns = clock_ns();
             struct timespec ktp;
-            if (clk_id == CLOCK_REALTIME) {
-                ktp.tv_sec = rtc_get_boot_epoch() + (ticks / 100u);
-                ktp.tv_nsec = (ticks % 100u) * 10000000u;
-            } else if (clk_id == CLOCK_MONOTONIC || clk_id == 4 /* CLOCK_MONOTONIC_RAW */ || clk_id == 7 /* CLOCK_BOOTTIME */) {
-                ktp.tv_sec = ticks / 100u;
-                ktp.tv_nsec = (ticks % 100u) * 10000000u;
+            if (clk_id == CLOCK_REALTIME || clk_id == 5 /* CLOCK_REALTIME_COARSE */) {
+                ktp.tv_sec = clock_real_sec() + ns / NS_PER_SEC;
+                ktp.tv_nsec = ns % NS_PER_SEC;
+            } else if (clk_id == CLOCK_MONOTONIC || clk_id == 4 /* CLOCK_MONOTONIC_RAW */ ||
+                       clk_id == 6 /* CLOCK_MONOTONIC_COARSE */ || clk_id == 7 /* CLOCK_BOOTTIME */) {
+                ktp.tv_sec = ns / NS_PER_SEC;
+                ktp.tv_nsec = ns % NS_PER_SEC;
             } else if (clk_id == 2 /* CLOCK_PROCESS_CPUTIME_ID */) {
                 process_t* cur = scheduler_current();
                 uint32_t pticks = (cur && cur->group) ? cur->group->cpu_ticks_total : (cur ? cur->cpu_ticks : 0);
@@ -4194,30 +4134,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 regs->eax = (uint32_t) -EINVAL;
                 break;
             }
-            uint32_t ticks = kreq.tv_sec * 100u + (kreq.tv_nsec + 9999999u) / 10000000u;
-            process_t* me = scheduler_current();
-            if (ticks == 0) { regs->eax = 0; break; }
-            uint32_t start = timer_get_ticks();
-            uint32_t deadline = start + ticks;
-            timer_sleep_enqueue(me, deadline);
-            scheduler_wait_channel(&me->sleep_deadline);
-            timer_sleep_dequeue(me);
-            uint32_t now = timer_get_ticks();
-            if (now < deadline) {
-                if (rem) {
-                    err = validate_user_buffer(rem, sizeof(struct timespec), 1);
-                    if (err == 0) {
-                        uint32_t rem_ticks = deadline - now;
-                        struct timespec krem;
-                        krem.tv_sec = rem_ticks / 100u;
-                        krem.tv_nsec = (rem_ticks % 100u) * 10000000u;
-                        copy_to_user(rem, &krem, sizeof(struct timespec));
-                    }
-                }
-                regs->eax = (uint32_t) -EINTR;
-            } else {
-                regs->eax = 0;
-            }
+            if (kreq.tv_sec < 0) { regs->eax = (uint32_t) -EINVAL; break; }
+            regs->eax = (uint32_t) finish_sleep(clock_deadline((uint64_t) kreq.tv_sec, (uint64_t) kreq.tv_nsec), rem);
             break;
         }
 
@@ -4334,12 +4252,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             process_t* me = scheduler_current();
 
-            uint32_t start_ticks = timer_get_ticks();
-            uint32_t deadline = 0;
-            if (timeout > 0) {
-                uint32_t wait_ticks = (uint32_t)((timeout + 9) / 10);
-                deadline = start_ticks + wait_ticks;
-            }
+            const uint64_t deadline = timeout > 0 ? clock_deadline(0, (uint64_t)timeout * 1000000U) : 0;
 
             struct pollfd kfds[MAX_POLL_CHANNELS];
             if (nfds > 0) {
@@ -4405,8 +4318,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 if (timeout > 0) {
-                    uint32_t now = timer_get_ticks();
-                    if (now >= deadline) {
+                    if (clock_ns() >= deadline) {
                         ret_val = 0;
                         break;
                     }
@@ -4421,12 +4333,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     continue;
                 }
                 if (timeout > 0) {
-                    if (timer_get_ticks() >= deadline) {
+                    if (clock_ns() >= deadline) {
                         irq_restore(pf);
                         ret_val = 0;
                         break;
                     }
-                    timer_sleep_enqueue(me, deadline);
+                    timer_sleep_until(me, deadline);
                     if (me->num_poll_channels < MAX_POLL_CHANNELS) {
                         me->poll_channels[me->num_poll_channels++] = &me->sleep_deadline;
                     }
@@ -4439,7 +4351,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 }
 
                 /* Check timeout again after waking */
-                if (timeout > 0 && timer_get_ticks() >= deadline) {
+                if (timeout > 0 && clock_ns() >= deadline) {
                     ready_count = 0;
                     for (uint32_t i = 0; i < nfds; i++) {
                         kfds[i].revents = 0;
@@ -5885,8 +5797,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) test_smap_behavior(ptr);
                 }
             } else if (type == 2) {
-                vma_t* pv = (ptr && validate_user_buffer(ptr, 1, 0) == 0) ? vma_find(me, (uint64_t)ptr) : NULL;
-                if (!pv || !(pv->prot & VMA_PROT_EXEC) || !vmm_virt_to_phys(&me->as, (uint64_t)ptr)) {
+                uint32_t rights = 0;
+                uint64_t area_end;
+                if (!ptr || validate_user_buffer(ptr, 1, 0) != 0 || !vma_rights(me, (uint64_t)ptr, &rights, &area_end) || !(rights & VMA_PROT_EXEC) || !vmm_virt_to_phys(&me->as, (uint64_t)ptr)) {
                     regs->eax = (uint64_t) -EFAULT;
                 } else {
                     regs->eax = (uint64_t) test_smep_behavior(ptr);
@@ -5999,7 +5912,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
     }
 }
 
-void syscall_dispatch(struct registers* raw_regs) {
+static __attribute__((noinline)) void dispatch(struct registers* raw_regs) {
     if (raw_regs->rflags & 0x200) {
         asm volatile ("sti");
     }
@@ -6194,4 +6107,25 @@ void syscall_install(void) {
 
     /* FMASK MSR: RFLAGS mask to clear on syscall entry (clear IF, TF, DF) */
     wrmsr(MSR_FMASK, 0x3F7FD5ULL);
+}
+
+#if CONFIG_TRACE
+static __attribute__((noinline, cold)) void dispatch_traced(struct registers* regs) {
+    const uint32_t nr = (uint32_t)regs->rax;
+    TRACE(TR_SYSCALL, EV_SYSCALL, nr, regs->int_no == 128 ? regs->rbx : regs->rdi);
+    const uint64_t t = rdtsc_cycles();
+    dispatch(regs);
+    if (static_key(KEY_STATS)) trace_syscall_done(nr, rdtsc_cycles() - t);
+    TRACE(TR_SYSCALL, EV_SYSRET, nr, regs->rax);
+}
+#endif
+
+void syscall_dispatch(struct registers* regs) {
+#if CONFIG_TRACE
+    if (static_key(KEY_SYSCALL)) {
+        dispatch_traced(regs);
+        return;
+    }
+#endif
+    dispatch(regs);
 }

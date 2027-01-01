@@ -1,4 +1,5 @@
 #include "ethernet.h"
+#include "trace.h"
 #include "arp.h"
 #include "ipv4.h"
 #include <string.h>
@@ -36,6 +37,7 @@ void ethernet_rx(netdev_t* dev, pbuf_t* pbuf) {
 
 int ethernet_send(netdev_t* dev, pbuf_t* pbuf, const uint8_t* dst_mac, uint16_t ethertype) {
     if (!dev || !pbuf || !dev->send) return -1;
+    TRACE(TR_NET, EV_NET_TX, pbuf->len, ethertype);
     if (net_killswitch_active() && !(dev->flags & NETDEV_FLAG_LOOPBACK)) {
         return -1;
     }

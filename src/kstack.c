@@ -173,3 +173,19 @@ __attribute__((noinline, optimize("O0"))) void trigger_stack_overflow(volatile i
     trigger_stack_overflow(d + 1);
     buf[1] = (char)d;
 }
+
+/* For the log when a stack was too small: what is on it that looks like a return address */
+void kstack_report(const struct process* p, uint64_t rsp) {
+    extern char kernel_text_end[];
+    const uint64_t base = (uint64_t)p->kernel_stack_base;
+    serial_printf("[kstack] rsp=%lx stack %lx to %lx, return addresses:", (unsigned long)rsp, (unsigned long)base, (unsigned long)p->kernel_stack_top);
+    int n = 0;
+    for (uint64_t at = base; at < p->kernel_stack_top && n < 48; at += 8) {
+        const uint64_t v = *(const uint64_t*)at;
+        if (v >= 0xFFFFFFFF80100000ULL && v < (uint64_t)kernel_text_end) {
+            serial_printf(" %lx", (unsigned long)v);
+            n++;
+        }
+    }
+    serial_printf("\n");
+}

@@ -14,7 +14,7 @@ void kfree(void* ptr);
 
 uint64_t kheap_get_max_kmalloc_cycles(void);
 uint64_t kheap_get_max_kfree_cycles(void);
-uint32_t kheap_get_fallback_allocs(void);
+void kheap_patrol(void); /* check a few blocks for writes past their end */
 int test_kmalloc_walk_bound(void);
 int test_kmalloc_isr_context(void);
 

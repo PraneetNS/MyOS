@@ -1,4 +1,5 @@
 #include "idt.h"
+#include "clock.h"
 #include "io.h"
 #include "vga.h"
 #include "serial.h"
@@ -6,6 +7,7 @@
 #include "signal.h"
 #include "kstack.h"
 #include "kmutex.h"
+#include "trace.h"
 
 /* Deliver pending signals on return to user mode with IF restored: default
    actions (exit/core) take sleeping kmutexes (vfs/fat close, process_destroy),
@@ -62,7 +64,7 @@ extern void irq3(void);  extern void irq4(void);  extern void irq5(void);
 extern void irq6(void);  extern void irq7(void);  extern void irq8(void);
 extern void irq9(void);  extern void irq10(void); extern void irq11(void);
 extern void irq12(void); extern void irq13(void); extern void irq14(void);
-extern void irq15(void);
+extern void irq15(void); extern void irq16(void); extern void irq17(void);
 
 extern void isr128(void);
 
@@ -153,6 +155,7 @@ void idt_install(void) {
     idt_set_gate(42, (uint64_t)irq10, 0x08, 0x8E); idt_set_gate(43, (uint64_t)irq11, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)irq12, 0x08, 0x8E); idt_set_gate(45, (uint64_t)irq13, 0x08, 0x8E);
     idt_set_gate(46, (uint64_t)irq14, 0x08, 0x8E); idt_set_gate(47, (uint64_t)irq15, 0x08, 0x8E);
+    idt_set_gate(CLOCK_VECTOR, (uint64_t)irq16, 0x08, 0x8E); idt_set_gate(255, (uint64_t)irq17, 0x08, 0x8E);
 
     /* System call gate: 0xEF = DPL 3 Trap Gate (preserves IF=1 across int 0x80) */
     idt_set_gate(128, (uint64_t)isr128, 0x08, 0xEF);
@@ -172,6 +175,12 @@ static const char* exception_messages[32] = {
 };
 
 void isr_handler(struct registers* regs) {
+#if CONFIG_TRACE
+    if (regs->int_no == 2) { /* can come at any moment: nothing else may run here, signals neither */
+        trace_nmi(regs);
+        return;
+    }
+#endif
     if (regs->int_no == 1) {
         process_t* cur_p = scheduler_current();
         serial_printf("\n*** HARDWARE WATCHPOINT HIT at rip=%016lx rsp=%016lx rbp=%016lx rax=%016lx rbx=%016lx rdx=%016lx rsi=%016lx rdi=%016lx (pid=%d %s) ***\n",
@@ -204,6 +213,7 @@ void isr_handler(struct registers* regs) {
         asm volatile ("mov %%cr2, %0" : "=r"(cr2));
         if (cur_p && (is_kstack_guard_fault(cr2, cur_p) || is_kstack_guard_fault(regs->rsp, cur_p) ||
             (regs->rsp >= (uint64_t)cur_p->kernel_stack_base - 8192 && regs->rsp <= (uint64_t)cur_p->kernel_stack_base + 512))) {
+            kstack_report(cur_p, regs->rsp);
             if (kmutex_any_held_by_current()) {
                 serial_printf("*** KERNEL PANIC: kernel stack overflow in pid %d (syscall %lu) with locks held! ***\n",
                               cur_p->pid, (unsigned long)cur_p->current_syscall);
@@ -274,18 +284,25 @@ int in_interrupt(void) {
 }
 
 void irq_handler(struct registers* regs) {
+    if (regs->int_no == 255) return;
     g_irq_nesting++;
 
-    if (regs->int_no >= 40)
-        outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    if (regs->int_no == CLOCK_VECTOR) {
+        clock_interrupt_done();
+    } else {
+        if (regs->int_no >= 40)
+            outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
 
+    TRACE(TR_IRQ, EV_IRQ, regs->int_no - 32, 0);
     int hcnt = interrupt_handler_counts[regs->int_no];
     for (int i = 0; i < hcnt; i++) {
         if (interrupt_handlers[regs->int_no][i] != 0)
             interrupt_handlers[regs->int_no][i](regs);
     }
 
+    TRACE(TR_IRQ, EV_IRQ_END, regs->int_no - 32, 0);
     if (g_irq_nesting > 0) g_irq_nesting--;
 
     if ((regs->cs & 0x3) == 3) {

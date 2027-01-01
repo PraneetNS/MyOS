@@ -22,6 +22,7 @@ SECTIONS
 
     .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) {
         *(.text .text.*)
+        kernel_text_end = .;
     }
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
@@ -36,6 +37,10 @@ SECTIONS
         __filesystems_start = .;
         KEEP(*(.filesystems))
         __filesystems_end = .;
+        . = ALIGN(8);
+        __trace_sites_start = .;
+        KEEP(*(.trace_sites))
+        __trace_sites_end = .;
     }
 
     .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) {

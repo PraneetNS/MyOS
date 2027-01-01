@@ -14,6 +14,7 @@
 #ifdef MYOS_TINY
 
 /* Parts that are left out. src/tiny.c has the few functions that others still call. */
+#define CONFIG_TRACE             0          /* trace points, profiler, system call statistics */
 #define CONFIG_NET               0          /* TCP/IP, UDP, virtio-net */
 #define CONFIG_DISPLAY           0          /* framebuffer console, fonts, keyboard, mouse */
 #ifndef CONFIG_VERBOSE
@@ -63,6 +64,9 @@
 #define CONFIG_TTY_QUEUE         256
 #define CONFIG_SERIAL1_BUFFER    1024
 #define CONFIG_PIPE_BUFFER       1024
+#define CONFIG_PIPE_BUFFER_LARGE 1024
+#define CONFIG_EXACT_CLOCK       0
+#define CONFIG_VDSO              0
 #define CONFIG_UNIX_RING         4096
 #define CONFIG_TMPFS_BLOCK       64         /* files up to 4 MB */
 #define CONFIG_DISK_REQUEST_KB   4          /* largest single disk transfer */
@@ -71,10 +75,13 @@
 #define CONFIG_BCACHE_MAX_KB     1024
 #define CONFIG_BCACHE_RAM_SHARE  48         /* use at most 1/48 of the RAM */
 #define CONFIG_BCACHE_BUCKETS    64U
+#define CONFIG_BCACHE_GROW_SHARE 0          /* stays as it is */
+#define CONFIG_FAT_RUNS          4
 #define CONFIG_BLOCK_CACHE_PAGES 4          /* per mounted device other than the root disk */
 
 #else /* normal build */
 
+#define CONFIG_TRACE             1
 #define CONFIG_NET               1
 #define CONFIG_DISPLAY           1
 #define CONFIG_VERBOSE           1
@@ -117,7 +124,10 @@
 #define CONFIG_TTY_LINE          1024
 #define CONFIG_TTY_QUEUE         2048
 #define CONFIG_SERIAL1_BUFFER    8192
-#define CONFIG_PIPE_BUFFER       4096
+#define CONFIG_PIPE_BUFFER       4096       /* if there is no memory for the large one */
+#define CONFIG_PIPE_BUFFER_LARGE (64 * 1024)
+#define CONFIG_EXACT_CLOCK       1          /* time stamp counter and timer of the local APIC */
+#define CONFIG_VDSO              1          /* programs read the clock without a system call */
 #define CONFIG_UNIX_RING         (64 * 1024)
 #define CONFIG_TMPFS_BLOCK       1024       /* files up to 64 MB */
 #define CONFIG_DISK_REQUEST_KB   128
@@ -125,7 +135,9 @@
 #define CONFIG_BCACHE_DEFAULT_KB 2048
 #define CONFIG_BCACHE_MAX_KB     4096
 #define CONFIG_BCACHE_RAM_SHARE  0
-#define CONFIG_BCACHE_BUCKETS    2048U
+#define CONFIG_BCACHE_BUCKETS    2048U      /* at least; a quarter of the blocks it can have */
+#define CONFIG_BCACHE_GROW_SHARE 4          /* grows to 1/4 of the RAM while there is plenty, and gives it back */
+#define CONFIG_FAT_RUNS          16
 #define CONFIG_BLOCK_CACHE_PAGES 32
 
 #endif

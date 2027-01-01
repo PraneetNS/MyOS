@@ -1,6 +1,6 @@
 # MyFS: design
 
-> **Design:** the core (`src/myfs`) exists and passes its tests on the build machine. The kernel does not use it yet: there is no driver, no `mkfs.myfs` and no installer.
+> **Design:** the core (`src/myfs`), the kernel driver (`src/fs/myfs.c`) and the `myfs` program exist. MyFS can be mounted, but not yet be the system disk. Still missing: the page cache, scrubbing while mounted, owners and attributes through system calls, and the installer.
 
 The file system for the system disk. FAT stays for the boot partition and for sticks.
 
@@ -115,7 +115,7 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 
 ## Memory
 
-**One page cache** for `read`, `write` and `mmap`, with 4 KB pages found by file and position. `MAP_SHARED` with writing will work, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
+**One page cache** (not built yet: the driver reads and writes through the small cache of the block layer) for `read`, `write` and `mmap`, with 4 KB pages found by file and position. `MAP_SHARED` with writing will work, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
 
 - Unwritten data may take at most a tenth of the RAM, between 1 and 64 MB. Then `write` waits for the disk.
 - Clean pages are given back when memory gets scarce, the longest unused first.
@@ -133,7 +133,7 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 
 - A wrong checksum gives `EIO` for that read, a line in the log and in `/proc/fs/myfs`, and nothing else. It never stops the kernel. If a tree node is damaged while changes are pending, the file system becomes read-only.
 - **Scrub** (`myfs scrub`) reads every used block in the background and checks it, while the system runs.
-- **`fsck.myfs`** checks the structure: order of keys, link counts, extents that overlap, and that the reference table is what the trees say. It repairs what can be computed again: the reference table, link counts, orphans. It cannot bring back a damaged data block; it says which file it belongs to. It changes nothing without `-y`.
+- **`fsck.myfs`** checks the structure: order of keys, link counts, extents that overlap, and that the reference table is what the trees say. It repairs what can be computed again: the reference table, link counts, orphans. It cannot bring back a damaged data block; it says which file it belongs to. It changes nothing without `-y`. If a tree node itself is lost, it writes nothing at all, because it cannot know what was below. The program is `myfs check`, or `fsck.myfs` as another name of the same file.
 
 ## Fragmentation
 
@@ -171,7 +171,10 @@ The core (trees, table, commit) is plain C without kernel calls, so that the sam
 | Format, shared by all | `src/myfs/myfs_format.h` |
 | Nodes and trees, table, commit, files and folders, check | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c` in the same folder |
 | Tests on the build machine | `tools/myfstest.cpp`, `tools/hwtest_myfs.py` |
-| Kernel side, still to come | `myfs.c`, `pagecache.c` |
+| Kernel driver | `src/fs/myfs.c` |
+| Program to make, check, list, snapshot; in MyOS and on the build machine | `userland/myfs.c`, `tools/build_myfs_tool.sh` |
+| Tests in MyOS, killed virtual machines among them | `tools/hwtest_myfs_vm.py` |
+| Still to come | `pagecache.c` |
 
 ## Tests
 
@@ -182,6 +185,7 @@ The numbers are the least that has to pass.
 | **Power cut, host** | A layer below the core records each write and flush. For at least 8 workloads, build at least 2,000 states: every prefix, and between two flushes any subset and order of the blocks, also half-written ones. Each state must mount, pass `fsck.myfs`, and contain what the workload was promised |
 | **Power cut, virtual machine** | Kill QEMU 200 times at random moments during the workloads |
 | **Model** | 500,000 random operations, snapshots and clones among them, compared with a model in memory, also with `MYOS_STRESS=1` |
+| **Repair** | Damage the reference table, counts, and numbers in inodes; repair must bring back exactly the same files, also when the power goes in the middle of it. A lost tree node must be reported and nothing written |
 | **Bit rot** | Flip bits in every kind of block. Scrub finds all; nothing panics; `fsck` repairs or names the file |
 | **Space** | Full disk, quotas, a file over 4 GB, filling and deleting over and over |
 | **Speed** | Against FAT32, with and without KVM, slower results included |

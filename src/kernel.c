@@ -4,6 +4,7 @@
 #include "gdt.h"
 #include "idt.h"
 #include "timer.h"
+#include "clock.h"
 #include "keyboard.h"
 #include "mouse.h"
 #include "input.h"
@@ -255,6 +256,7 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     kprintf("[ok] PIT timer installed (100Hz)\n");
 
     rtc_init();
+    clock_init();
     kprintf("[ok] RTC driver initialized\n");
 
     keyboard_install();
@@ -290,6 +292,8 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
 
     syscall_install();
     kprintf("[ok] Syscall interface installed (int 0x80)\n");
+
+    clock_init_interrupt();
 
     pci_init();
     kprintf("[ok] PCI bus initialized\n");

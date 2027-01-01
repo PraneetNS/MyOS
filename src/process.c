@@ -3,6 +3,8 @@
 #include "vma.h"
 #include "pmm.h"
 #include "kheap.h"
+#include "stress.h"
+#include "clock.h"
 #include "vga.h"
 #include "elf.h"
 #include "paging.h"
@@ -31,6 +33,7 @@ void kernel_idle_task(void) {
         scheduler_reap_zombie_threads();
         console_flush_deferred(0);
         serial_drain_to_tty();
+        kheap_patrol();
         if (respawn_shell_needed) {
             int old_pid = respawn_shell_needed;
             respawn_shell_needed = 0;
@@ -45,11 +48,12 @@ void kernel_idle_task(void) {
             }
         }
         scheduler_yield();
-        asm volatile ("sti; hlt");
+        if (!serial_log_drain()) asm volatile ("sti; hlt");
     }
 }
 
 static process_t table[MAX_PROCESSES];
+int g_process_slots = 1; /* all slots from here on are unused: searches stop here */
 #if CONFIG_STATIC_GROUPS
 static thread_group_t thread_group_table[MAX_PROCESSES];
 #define GROUP0 (&thread_group_table[0])
@@ -164,7 +168,8 @@ int kthread_at_boot(const char* name, void (*fn)(void)) {
    that kill, ps, wait and shutdown pass over them; a negative tid tells them apart for kmutexes. */
 static void start_kthreads(void) {
     for (int i = 0; i < s_kthread_count; i++) {
-        int slot = MAX_PROCESSES - 1 - i;
+        int slot = 1 + i;
+        g_process_slots = slot + 1;
         process_t* p = &table[slot];
         thread_group_t* tg = GROUP0;
         if (kstack_alloc(slot, 0, &p->kernel_stack_base, &p->kernel_stack_top) != 0) {
@@ -235,6 +240,8 @@ void process_init_table(int use_kshell) {
     memset(&shell->sigaltstack, 0, sizeof(shell->sigaltstack));
     shell->sleep_deadline = 0;
     shell->sleep_next = 0;
+    shell->exact_deadline = 0;
+    shell->exact_next = 0;
     shell->cpu_ticks = 0;
     shell->nice = 0;
     shell->current_op_flags = 0;
@@ -324,19 +331,20 @@ process_t* process_spawn_by_name(const char* name, int parent_pid) {
 
 process_t* process_get_shell(void) { return &table[0]; }
 process_t* process_table_entry(int i) { return &table[i]; }
+int process_table_index(const process_t* p) { return (int)(p - table); }
 
 process_t* process_find_by_pid(int pid) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].pid == pid && table[i].tid == pid)
             return &table[i];
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].pid == pid)
             return &table[i];
     return 0;
 }
 
 process_t* process_find_by_tid(int tid) {
-    for (int i = 0; i < MAX_PROCESSES; i++)
+    for (int i = 0; i < g_process_slots; i++)
         if (table[i].state != PROC_UNUSED && table[i].tid == tid)
             return &table[i];
     return 0;
@@ -344,8 +352,10 @@ process_t* process_find_by_tid(int tid) {
 
 static int alloc_process_slot_embryo(int start_idx) {
     uint64_t f = irq_save();
+    while (g_process_slots > 1 && table[g_process_slots - 1].state == PROC_UNUSED) g_process_slots--;
     for (int i = start_idx; i < MAX_PROCESSES; i++) {
         if (table[i].state == PROC_UNUSED) {
+            if (i >= g_process_slots) g_process_slots = i + 1;
             table[i].state = PROC_EMBRYO;
             table[i].pid = -1;
             table[i].tid = -1;
@@ -469,6 +479,8 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
     p->is_forked = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = (parent_pid > 0 && process_find_by_pid(parent_pid)) ? process_find_by_pid(parent_pid)->nice : 0;
     p->heap_end = tg->heap_end;
@@ -497,7 +509,22 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
 }
 
 void process_destroy(process_t* p) {
-    if (p->state == PROC_UNUSED) return;
+    /* Every thread looks for others that have ended. Only the first may clean up: a second one would go on when the
+     * place is taken again, and free the kernel stack of a new process. */
+    const uint64_t df = irq_save();
+    const int taken = p->state == PROC_UNUSED || p->dying;
+#if !defined(MYOS_MUTATE_DOUBLE_REAP) && !defined(MYOS_MUTATE_GROUP_REUSE)
+    if (!taken) p->dying = 1;
+#endif
+    irq_restore(df);
+    if (taken) return;
+#ifdef MYOS_TEST_GROUP_REUSE
+    /* Now and then the others get time to come here with the same process */
+    static unsigned s_turn;
+    process_t* const me = scheduler_current();
+    if (p->tid != p->pid && ++s_turn % 8 == 0 && me && !me->is_kernel_task && !me->exiting && me->state == PROC_READY)
+        timer_sleep(clock_ns() + 3000000);
+#endif
     kmutex_assert_none_held_by(p);
     if (p->agent_id > 0) {
         if (p->group && p->group->num_threads > 1 && p->tid != p->pid) {
@@ -516,20 +543,33 @@ void process_destroy(process_t* p) {
     }
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->num_poll_channels = 0;
 
-    if (p->group) {
+    /* First let go of it: once it is freed, a new process can get the same memory for its group. If this one still
+     * pointed to it when that one ends, each of the two would look like a thread of the other, and they would destroy
+     * each other without end. */
+    thread_group_t* const group = p->group;
+#ifndef MYOS_MUTATE_GROUP_REUSE
+    p->group = NULL;
+#endif
+    if (group) {
         if (p->tid == p->pid) {
             for (int i = 1; i < MAX_PROCESSES; i++) {
-                if (&table[i] != p && table[i].group == p->group && table[i].state == PROC_ZOMBIE) {
+                if (&table[i] != p && table[i].group == group && table[i].state == PROC_ZOMBIE) {
                     process_destroy(&table[i]);
                 }
             }
         }
-        p->group->ref_count--;
-        if (p->group->ref_count <= 0) {
-            thread_group_free(p->group);
-        }
+        const uint64_t gf = irq_save();
+        const int last = --group->ref_count <= 0;
+        irq_restore(gf);
+        if (last) thread_group_free(group);
+        STRESS_PREEMPT("process_destroy_group_freed", 2);
+#ifdef MYOS_TEST_GROUP_REUSE
+        for (int i = 0; i < 60 && scheduler_current() != p; i++) scheduler_yield(); /* time for a whole process */
+#endif
         p->group = NULL;
     }
 
@@ -545,6 +585,7 @@ void process_destroy(process_t* p) {
     p->uninterruptible_wait = 0;
     p->kmutex_held_count = 0;
     p->in_interrupt = 0;
+    p->dying = 0;
     p->state = PROC_UNUSED;
 }
 
@@ -584,7 +625,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
         return 0;
     }
 
-    if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
+    if (vmm_clone_user_pages(&p->as, &parent->as, parent) != 0) {
         serial_printf("[proc] fork: failed to clone address space (out of memory?)\n");
         vmm_destroy_address_space(&p->as);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
@@ -600,7 +641,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
         return 0;
     }
 
-    p->vma_list = vma_clone_list(parent->vma_list);
+    p->vma_list = vma_clone_of(parent);
     if (parent->vma_list && !p->vma_list) {
         vmm_destroy_address_space(&p->as);
         thread_group_free(tg);
@@ -662,6 +703,8 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
     p->wait_channel = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;
@@ -841,14 +884,14 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
-            if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
+            if (vmm_clone_user_pages(&p->as, &parent->as, parent) != 0) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);
                 agent_proc_exited(parent->agent_id);
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
-            p->vma_list = vma_clone_list(parent->vma_list);
+            p->vma_list = vma_clone_of(parent);
             if (parent->vma_list && !p->vma_list) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);
@@ -927,6 +970,8 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
     p->wait_channel = 0;
     p->sleep_deadline = 0;
     p->sleep_next = 0;
+    p->exact_deadline = 0;
+    p->exact_next = 0;
     p->cpu_ticks = 0;
     p->nice = parent->nice;
     p->exit_code = 0;

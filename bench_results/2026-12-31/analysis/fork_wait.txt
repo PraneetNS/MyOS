@@ -1,0 +1,64 @@
+fork_wait
+
+Profile: 1431 samples of all processes; khz=3194664 lost=0 by=counter period=798666
+
+    own  with callees  function
+  95.0%         95.0%  serial_putc_[k]
+   2.7%          2.7%  pmm_alloc_frame_[k]
+   0.3%          0.3%  kstack_alloc_[k]
+   0.3%          0.3%  memcpy_[k]
+   0.2%          0.2%  fb_draw_cell_glyph.part.0_[k]
+   0.2%          0.2%  irq0_[k]
+   0.2%          0.3%  kernel_idle_task_[k]
+   0.1%         10.3%  kvprintf_[k]
+   0.1%          0.1%  serial_drain_to_tty_[k]
+   0.1%          0.1%  vmm_destroy_address_space_[k]
+   0.1%          1.0%  vmm_clone_user_pages_[k]
+   0.1%          0.1%  scheduler_reap_zombie_threads_[k]
+   0.1%          0.1%  timer_sleep_dequeue_unlocked_[k]
+   0.1%          0.1%  __block_all_sigs
+
+Trace: 1471 events in 431.82 ms
+
+Processor
+    5.0%      21547.7 us  bench (297)
+    3.1%      13214.4 us  bench-fork-fork (323)
+    3.0%      13133.6 us  bench-fork-fork (324)
+    3.0%      12740.9 us  bench-fork-fork (302)
+    2.9%      12657.8 us  bench-fork-fork (327)
+    2.9%      12582.9 us  bench-fork-fork (306)
+    2.9%      12542.1 us  bench-fork-fork (315)
+    2.9%      12436.6 us  bench-fork-fork (325)
+    2.9%      12427.7 us  bench-fork-fork (308)
+    2.9%      12413.8 us  bench-fork-fork (319)
+    2.9%      12411.4 us  bench-fork-fork (328)
+    2.9%      12404.5 us  bench-fork-fork (312)
+
+What                                  count     total us   average us   longest us
+  syscall: wait4                          34    1229689.2     36167.33     431610.7
+  syscall: nanosleep                       1     201476.9    201476.90     201476.9
+  syscall: poll                            1     200391.4    200391.44     200391.4
+  syscall: fork                           34       7796.2       229.30        384.1
+  syscall: sync                            1       6492.5      6492.48       6492.5
+  disk: flush                              1       3383.0      3382.98       3383.0
+  disk: write                              7       2931.0       418.71        705.4
+  syscall: writev                          4       1279.8       319.95        970.3
+  fault: page fault                      172       1197.1         6.96         34.2
+  irq: interrupt 11                        8        367.1        45.89         64.7
+  irq: interrupt 0                        44        313.1         7.12        129.5
+  syscall: rt_sigprocmask                199        115.9         0.58          1.9
+  syscall: socket                          2         40.6        20.30         33.8
+  syscall: open                            3         35.4        11.80         28.2
+  syscall: set_tid_address                34         23.5         0.69          1.1
+  syscall: agent_info                     32         14.7         0.46          1.9
+  syscall: close                           5         11.8         2.36          7.6
+  syscall: connect                         2          7.4         3.72          4.9
+  syscall: clock_gettime                   7          7.2         1.03          2.4
+  syscall: mmap                            2          5.6         2.81          4.3
+  syscall: fstat                           1          5.5         5.51          5.5
+  syscall: getdents64                      3          4.5         1.50          2.6
+  syscall: arch_prctl                      1          2.9         2.94          2.9
+  syscall: ioctl                           2          2.3         1.16          1.4
+  syscall: munmap                          1          1.5         1.50          1.5
+
+Events: syscall 418, sysret 377, fault 172, fault_end 172, switch 95, name 85, irq 60, irq_end 60, wake 16, block 8, block_end 8

@@ -137,6 +137,7 @@ static int serial0_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t cou
 static int serial0_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
     (void) vn;
     (void) offset;
+    serial_log_flush();
     for (uint32_t i = 0; i < count; i++) {
         serial_putc(buf[i]);
     }

@@ -1,4 +1,5 @@
 #include "socket.h"
+#include "pipe.h"
 #include "net/icmp.h"
 #include "kheap.h"
 #include "process.h"
@@ -496,11 +497,11 @@ int socket_send(socket_t* s, const void* buf, uint32_t len, int flags) {
 #ifndef MYOS_MUTATE_FLOW_SOCKET_WRITE
         peer->rx_ring.flow_labels |= flow_process_labels(me);
 #endif
-        while (written < len && peer->rx_ring.count < UNIX_RING_SIZE) {
-            peer->rx_ring.buffer[peer->rx_ring.head] = src[written++];
-            peer->rx_ring.head = (peer->rx_ring.head + 1) % UNIX_RING_SIZE;
-            peer->rx_ring.count++;
-        }
+        uint32_t n = UNIX_RING_SIZE - peer->rx_ring.count;
+        if (n > len - written) n = len - written;
+        ring_put(peer->rx_ring.buffer, UNIX_RING_SIZE, &peer->rx_ring.head, src + written, n);
+        peer->rx_ring.count += n;
+        written += n;
         irq_restore(f);
 
         scheduler_wake_channel(&peer->rx_ring.read_wait);
@@ -529,7 +530,6 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
         nonblock = 1;
     }
 
-    uint8_t* dst = (uint8_t*) buf;
     uint32_t read_bytes = 0;
 
     for (;;) {
@@ -540,11 +540,9 @@ int socket_recv(socket_t* s, void* buf, uint32_t len, int flags) {
 #ifndef MYOS_MUTATE_FLOW_SOCKET_READ
             flow_taint_process(me, s->rx_ring.flow_labels);
 #endif
-            while (read_bytes < len && s->rx_ring.count > 0) {
-                dst[read_bytes++] = s->rx_ring.buffer[s->rx_ring.tail];
-                s->rx_ring.tail = (s->rx_ring.tail + 1) % UNIX_RING_SIZE;
-                s->rx_ring.count--;
-            }
+            read_bytes = len < s->rx_ring.count ? len : s->rx_ring.count;
+            ring_get(buf, s->rx_ring.buffer, UNIX_RING_SIZE, &s->rx_ring.tail, read_bytes);
+            s->rx_ring.count -= read_bytes;
             irq_restore(f);
             break;
         }

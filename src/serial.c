@@ -9,6 +9,7 @@
 #include "scheduler.h"
 #include "signal.h"
 #include "vfs.h"
+#include "timer.h"
 
 #define COM1 COM1_PORT
 
@@ -29,6 +30,9 @@ static void serial_callback(struct registers* regs) {
     serial_drain_to_tty();
 }
 
+static char s_out[16];
+static uint32_t s_out_max = 1;
+
 void serial_init(void) {
     outb(COM1 + 1, 0x00);    /* Disable all interrupts initially */
     outb(COM1 + 3, 0x80);    /* Enable DLAB (set baud rate divisor) */
@@ -37,6 +41,7 @@ void serial_init(void) {
     outb(COM1 + 3, 0x03);    /* 8 bits, no parity, one stop bit (8N1) */
     outb(COM1 + 2, 0x07);    /* Enable 16-byte FIFO, clear, 1-byte trigger for max RX headroom */
     outb(COM1 + 4, 0x0B);    /* IRQs enabled, RTS/DSR set */
+    if ((inb(COM1 + 2) & 0xC0) == 0xC0) s_out_max = sizeof(s_out); /* its buffer works */
 }
 
 void serial_install_irq(void) {
@@ -65,6 +70,30 @@ void serial_putc(char c) {
     }
     while (serial_is_transmit_empty() == 0);
     outb(COM1, c);
+}
+
+/*
+ * For more than one character: a chip with a buffer takes 16 at a time when it says that it is empty, and in a
+ * virtual machine a string of them costs no more than one. serial_out_end() sends the rest. Interrupts are off.
+ */
+static uint32_t s_out_n;
+
+void serial_out_end(void) {
+    if (!s_out_n) return;
+    while (serial_is_transmit_empty() == 0);
+    const char* from = s_out;
+    uint64_t n = s_out_n;
+    asm volatile ("rep outsb" : "+S"(from), "+c"(n) : "d"((uint16_t)COM1) : "memory");
+    s_out_n = 0;
+}
+
+void serial_out(char c) {
+    if (c == '\n') {
+        s_out[s_out_n++] = '\r';
+        if (s_out_n == s_out_max) serial_out_end();
+    }
+    s_out[s_out_n++] = c;
+    if (s_out_n == s_out_max) serial_out_end();
 }
 
 void serial_puts(const char* s) {
@@ -235,12 +264,93 @@ static void kvprintf(void (*out)(char), const char* fmt, va_list args) {
     }
 }
 
+/*
+ * The log of the kernel. Each character on the serial port costs several exits from a virtual machine, some
+ * 20 us in all, so nobody waits for them: messages go into a ring and out while the processor is idle. When
+ * the kernel stops for good, or its own memory is not to be trusted, everything goes out at once.
+ */
+#if CONFIG_VERBOSE
+#define LOG_SIZE 262144U
+static char s_log[LOG_SIZE];
+static uint32_t s_log_head, s_log_tail;    /* count up for ever */
+static uint32_t s_log_lost;
+static uint32_t s_log_drained;             /* tick of the last line that went out */
+static int s_log_now;                      /* no more waiting: see above */
+
+static void log_putc(char c) {
+    if (s_log_head - s_log_tail == LOG_SIZE) {
+        s_log_tail++;
+        s_log_lost++;
+    }
+    s_log[s_log_head++ % LOG_SIZE] = c;
+}
+
+/* One line, so that the output of programs does not land inside it. Interrupts are off. */
+static void log_out_line(void) {
+    char c = 0;
+    if (s_log_lost) {
+        const uint32_t lost = s_log_lost;
+        s_log_lost = 0;
+        while (s_log_tail != s_log_head && s_log[s_log_tail++ % LOG_SIZE] != '\n') { } /* the rest of a line without its start */
+        for (const char* t = "[log] too much at once, characters lost: "; *t; t++) serial_out(*t);
+        print_number(serial_out, lost, 10, 0, 0, ' ');
+        serial_out('\n');
+    }
+    while (s_log_tail != s_log_head && c != '\n') {
+        c = s_log[s_log_tail++ % LOG_SIZE];
+        serial_out(c);
+    }
+    serial_out_end();
+    s_log_drained = timer_get_ticks();
+}
+
+int serial_log_drain(void) {
+    const uint64_t f = irq_save();
+    const int some = s_log_tail != s_log_head;
+    if (some) log_out_line();
+    irq_restore(f);
+    return some;
+}
+
+/* Before a program writes to the screen: what the kernel said first is to be seen first */
+void serial_log_flush(void) {
+    while (serial_log_drain()) { }
+}
+
+/* If the processor is never idle, a line goes out now and then all the same */
+void serial_log_tick(void) {
+    if (s_log_tail != s_log_head && timer_get_ticks() - s_log_drained >= 10) log_out_line();
+}
+
+static int is_last_word(const char* fmt) {
+    static const char* const words[] = { "PANIC", "KERNEL PAGE FAULT", "ASSERTION", "System halted" };
+    for (unsigned w = 0; w < sizeof(words) / sizeof(words[0]); w++)
+        for (const char* p = fmt; *p; p++) {
+            int i = 0;
+            while (words[w][i] && p[i] == words[w][i]) i++;
+            if (!words[w][i]) return 1;
+        }
+    return 0;
+}
+
+/* Where a message goes. What was waiting goes first. */
+static void (*log_way(const char* fmt, int direct))(char) {
+    if (is_last_word(fmt)) s_log_now = 1;
+    if (!s_log_now && !direct && scheduler_is_started()) return log_putc;
+    while (s_log_tail != s_log_head) log_out_line();
+    return serial_out;
+}
+#else
+#define log_way(fmt, direct) serial_out
+#endif
+
 void (serial_printf)(const char* fmt, ...) {
     uint64_t saved_eflags = irq_save();
 
     va_list args;
     va_start(args, fmt);
-    kvprintf(serial_putc, fmt, args);
+    kvprintf(log_way(fmt, 0), fmt, args);
+    serial_out_end();
     va_end(args);
 
     irq_restore(saved_eflags);
@@ -248,7 +358,7 @@ void (serial_printf)(const char* fmt, ...) {
 
 static void kprint_char(char c) {
     terminal_putchar(c);
-    serial_putc(c);
+    serial_out(c);
 }
 
 void kprintf(const char* fmt, ...) {
@@ -256,10 +366,20 @@ void kprintf(const char* fmt, ...) {
 
     va_list args;
     va_start(args, fmt);
+    (void)log_way(fmt, 1);
     kvprintf(kprint_char, fmt, args);
+    serial_out_end();
     va_end(args);
 
     irq_restore(saved_eflags);
+}
+
+void kvprintf_all(const char* fmt, va_list args) {
+    uint64_t flags = irq_save();
+    (void)log_way(fmt, 1);
+    kvprintf(kprint_char, fmt, args);
+    serial_out_end();
+    irq_restore(flags);
 }
 
 static char* s_ksnprintf_ptr = NULL;
