@@ -45,10 +45,10 @@ You need QEMU. The commands are for Linux or WSL2 on Windows.
 
 ### Try the release
 
-The [v0.11.0 release](https://github.com/PraneetNS/MyOS/releases/tag/v0.11.0) has the desktop, the assistant and the Linux programs. The disk image unpacks to 4 GB.
+The [v0.12.0 release](https://github.com/PraneetNS/MyOS/releases/tag/v0.12.0) has the desktop, the assistant and the Linux programs. The disk image unpacks to 4 GB.
 
 ```bash
-base=https://github.com/PraneetNS/MyOS/releases/download/v0.11.0
+base=https://github.com/PraneetNS/MyOS/releases/download/v0.12.0
 for f in myos.iso myos-desktop.iso disk.img.gz mpkg-repo.tar.gz SHA256SUMS; do curl -fLO "$base/$f"; done
 sha256sum -c SHA256SUMS && gunzip disk.img.gz
 

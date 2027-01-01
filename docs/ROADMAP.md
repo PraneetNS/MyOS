@@ -23,6 +23,7 @@ What comes next, in this order. Each stage is finished and tested before the nex
 
 | Version | |
 |:---|:---|
+| v0.12.0 | Speed: benchmarks against Linux, a tracer and a profiler, program starts 350 times faster, a disk cache that uses free memory, a clock without system calls and precise sleeps; fixes for errors that could stop the system; MyFS, an own copy-on-write file system, for other disks than the system disk (early) |
 | v0.11.0 | Desktop, assistant, sandboxed apps, USB, SATA, NVMe, SD, more network cards, sound, ext2 to ext4 and seven more file systems, undo, teams and standing agents, a build for 1.25 MB of RAM |
 | v0.10.0 | FAT32, AVX2, C++17, llama.cpp, OpenSSL, signed packages |
 | v0.9.x | 64-bit mode, UEFI, Linux system calls, dynamic linking, CPython, Go, Rust, Git |
