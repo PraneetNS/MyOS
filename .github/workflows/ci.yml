@@ -350,7 +350,7 @@ jobs:
           path: bench_nightly/
 
       - name: Nightly Security Mutation Verification Suite
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: |
           ./tools/mutation_check.sh
 

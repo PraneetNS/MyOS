@@ -162,6 +162,29 @@ On a mounted file system, `myfs info`, `snapshot`, `clone`, `delete`, `scrub` an
 
 Data gets its place at commit time, so a file that is written in one go lies in one piece. The search for space starts behind the last place and looks for a run that is long enough. Changing a large file in the middle tears it apart. Copying the file puts it together again; snapshots then no longer share it. A command for this does not exist yet.
 
+## Speed
+
+`tools/bench/fs_compare.py` starts MyOS from FAT32 and from MyFS, on virtio disks with the same files and 512 MB of RAM. Measured on a laptop on 2027-01-01; median of 3 with KVM, one round without.
+
+| | FAT32 | MyFS | FAT32, emulated CPU | MyFS, emulated CPU |
+|:---|---:|---:|---:|---:|
+| Write 128 MB, synced | 144 MB/s | 137 MB/s | 111 MB/s | **63 MB/s** |
+| Read 128 MB from the disk | 355 MB/s | 547 MB/s | 248 MB/s | **146 MB/s** |
+| Read it again from memory | 323 MB/s | 9,708 MB/s | 242 MB/s | 2,076 MB/s |
+| 8,000 random writes of 4 KB, synced | 1,435 ms | 321 ms | 1,698 ms | 776 ms |
+| 8,000 random reads of 4 KB | 839 ms | 6 ms | 1,153 ms | 33 ms |
+| 200 appends of 100 bytes, each with `fsync` | 378 ms | **1,481 ms** | 338 ms | **1,654 ms** |
+| Create 2,000 files of 2 KB, synced | 725 ms | 114 ms | 5,531 ms | 356 ms |
+| `stat` them | 87 ms | 4 ms | 1,642 ms | 50 ms |
+| Read them | 87 ms | 6 ms | 1,638 ms | 59 ms |
+| Delete them, synced | 58 ms | 17 ms | 887 ms | 115 ms |
+
+Bold: MyFS is slower.
+
+- **`fsync`** is about 4 times slower: each one is a commit, with two flushes of the disk. FAT makes one, and promises less.
+- **Large transfers on an emulated processor** are 1.7 times slower. Every byte gets a checksum and is copied once more, into the page cache.
+- The comparisons from memory say more about the page cache than about the format: on FAT, large reads go around its cache.
+
 ## Limits
 
 | | |

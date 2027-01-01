@@ -36,7 +36,7 @@ def main():
     got = {"fat": [], "myfs": []}
     with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
         prog = f"{work}/fsbench.elf"
-        subprocess.run([f"{HERE}/../myos-gcc", "-O2", f"{HERE}/fsbench.c", "-o", prog], check=True)
+        subprocess.run(["musl-gcc", "-static", "-O2", f"{HERE}/fsbench.c", "-o", prog], check=True)
         t = hwtest_install.Images(work)
         image = f"{work}/files.img"
         for _ in range(rounds):     # taking turns, so that a slow moment of this machine does not hit only one
