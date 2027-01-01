@@ -274,7 +274,7 @@ def test_no_card(tmp):
 
 def test_loopback(tmp):
     with KernelVM() as vm:
-        vm.check("nettest loopback; echo rc=$?", "every byte right", "rc=0", timeout=40)
+        vm.check("nettest loopback; echo rc=$?", "every byte right", "closes at once", "rc=0", timeout=60)
         healthy(vm)
         vm.poweroff()
 

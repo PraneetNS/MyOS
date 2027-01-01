@@ -909,6 +909,55 @@ static void test_loopback_slow_reader(void) {
     PASS("3 MB over loopback to a slow reader, every byte right");
 }
 
+/* The other side answers and closes at once, or says that it has nothing more to send: what was written has arrived */
+static void test_quick_close(void) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(7791);
+    inet_aton("127.0.0.1", &sin.sin_addr);
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l >= 0 && bind(l, (struct sockaddr*)&sin, sizeof(sin)) == 0 && listen(l, 4) == 0, "quick close: listen failed");
+    enum { ROUNDS = 300 };
+    pid_t server = fork();
+    CHECK(server >= 0, "fork failed");
+    if (server == 0) {
+        for (int i = 0; i < ROUNDS; i++) {
+            char b[64];
+            int s = accept(l, NULL, NULL);
+            if (s < 0) _exit(1);
+            if (i % 2) shutdown(s, SHUT_WR); /* first our end, then theirs */
+            int n = 0, r;
+            while (n < 40 && (r = (int)read(s, b, sizeof(b))) > 0) n += r;
+            if (n != 40) _exit(2);
+            if (!(i % 2) && write(s, "answer", 6) != 6) _exit(3);
+            close(s);
+        }
+        _exit(0);
+    }
+    close(l);
+    static const char request[40] = "a request of forty bytes";
+    for (int i = 0; i < ROUNDS; i++) {
+        char b[16];
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(s >= 0 && connect(s, (struct sockaddr*)&sin, sizeof(sin)) == 0, "quick close: connect failed");
+        if (i % 2) CHECK(read(s, b, sizeof(b)) == 0, "quick close: no end of file");
+        ssize_t w = write(s, request, sizeof(request));
+        if (w != (ssize_t)sizeof(request)) {
+            printf("round %d: write %d, errno %d\n", i, (int)w, errno);
+            kill(server, SIGKILL);
+            FAIL("a write that arrived was reported as failed");
+        }
+        if (!(i % 2)) CHECK(read(s, b, sizeof(b)) == 6, "quick close: no answer");
+        close(s);
+    }
+    int st = -1;
+    waitpid(server, &st, 0);
+    if (st != 0) printf("server %x\n", st);
+    CHECK(st == 0, "quick close: the server did not get everything");
+    PASS("300 connections that the other side closes at once");
+}
+
 static void test_200_socket_cycles_zero_leak(void) {
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));
@@ -1060,6 +1109,7 @@ static void test_modeld_direct_backend(void) {
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "loopback") == 0) {
         test_loopback_slow_reader();
+        test_quick_close();
         return 0;
     }
     printf("=== MyOS Phase 6.5 Network, TLS & Gateway Test Suite ===\n");
@@ -1068,6 +1118,7 @@ int main(int argc, char** argv) {
     test_pci_and_devfs();
     test_raw_socket_agent_isolation();
     test_loopback_slow_reader();
+    test_quick_close();
     test_strict_url_parser();
     test_domain_label_boundaries();
     test_ssrf_block();
