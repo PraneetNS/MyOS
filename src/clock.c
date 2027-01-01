@@ -51,21 +51,43 @@ static int counter_is_steady(void) {
     return (d >> 8) & 1;
 }
 
-/* Cycles in 1/100 s, from the second channel of the timer chip, which runs for 1/200 s */
+/*
+ * Cycles in 1/100 s, from the second channel of the timer chip, which runs for 1/400 s. In a virtual machine the host
+ * can take the processor away at any moment. What cannot be seen then, before the start and between the last two looks
+ * at the chip, is the possible error: only a measurement with a small one counts.
+ */
 static uint64_t measure_counter(void) {
-    const uint32_t count = PIT_HZ / 200;
-    outb(0x61, (uint8_t)(inb(0x61) & ~3));  /* stop, loudspeaker off */
-    outb(0x43, 0xB0);                       /* channel 2, count down once */
-    outb(0x42, (uint8_t)count);
-    outb(0x42, (uint8_t)(count >> 8));
-    outb(0x61, (uint8_t)(inb(0x61) | 1));
-    const uint64_t start = clock_tsc();
-    while (!(inb(0x61) & 0x20)) {
-        if (clock_tsc() - start > 1000000000ULL) return 0;
+    const uint32_t count = PIT_HZ / 400;
+    uint64_t best = 0, best_error = UINT64_MAX;
+    for (int attempt = 0; attempt < 40; attempt++) {
+        outb(0x61, (uint8_t)(inb(0x61) & ~3));  /* stop, loudspeaker off */
+        outb(0x43, 0xB0);                       /* channel 2, count down once */
+        outb(0x42, (uint8_t)count);
+        outb(0x42, (uint8_t)(count >> 8));
+        const uint8_t gate = (uint8_t)(inb(0x61) | 1);
+        const uint64_t before = clock_tsc();
+        outb(0x61, gate);
+        const uint64_t start = clock_tsc();
+        uint64_t look = start, last = start;
+        while (!(inb(0x61) & 0x20)) {
+            last = look;
+            look = clock_tsc();
+            if (look - start > 1000000000ULL) return 0;
+        }
+        const uint64_t end = clock_tsc();
+        last = look > last ? look : last;
+        const uint64_t error = (start - before) + (end - last);
+        if (error < best_error) {
+            best_error = error;
+            best = (end + last) / 2 - (start + before) / 2;
+        }
+        if (attempt >= 1 && best_error < best / 500) break; /* 0.2 %, the ticks do the rest */
     }
-    const uint64_t cycles = clock_tsc() - start;
     outb(0x61, (uint8_t)(inb(0x61) & ~1));
-    return cycles * PIT_HZ / (count * 100ULL);
+#ifdef MYOS_MUTATE_CLOCK_RATE
+    best = best * 5 / 4;
+#endif
+    return best * PIT_HZ / (count * 100ULL);
 }
 
 void clock_init_interrupt(void) {
@@ -121,27 +143,40 @@ void clock_init(void) {
 
 /*
  * The time begins with the first tick. The longer it runs, the better the ticks tell how fast the counter is:
- * corrected after 10 s, 100 s and so on, without a jump. A difference of more than 0.2 % means that ticks were
- * lost, for instance because the machine was suspended.
+ * corrected after 1 s, 2 s, 4 s and so on, without a jump. A large difference has two possible reasons: the first
+ * measurement was wrong, or ticks were lost, for instance because the machine was suspended. In the first case the
+ * next check says the same again.
  */
 void clock_tick(uint32_t ticks) {
+    static uint64_t s_last_better;
     const uint64_t mult = s_clock.page.mult;
     if (!mult) return;
     const uint64_t now = clock_tsc();
     if (!s_first_tsc) {
         s_first_tsc = now;
         s_first_tick = ticks;
-        s_next_check = 1000;
+        s_next_check = 100;
         set_page(now, ticks * NS_PER_TICK, mult);
         return;
     }
     if (ticks - s_first_tick < s_next_check) return;
+#ifndef MYOS_MUTATE_CLOCK_RATE
     const uint64_t better = (((ticks - s_first_tick) * EXACT_TICK) << 24) / ((now - s_first_tsc) >> 8);
-    if (better > mult - mult / 500 && better < mult + mult / 500) set_page(now, clock_ns(), better);
-    if (s_next_check < 100000) s_next_check *= 10;
+    const int close = better > mult - mult / 500 && better < mult + mult / 500;
+    const int again = better > s_last_better - s_last_better / 500 && better < s_last_better + s_last_better / 500;
+    /* A tick can be served a few ms late, which is too much in the first seconds if the measurement was good */
+    if ((close && ticks - s_first_tick >= 1000) || (!close && again)) {
+        if (!close) serial_printf("[clock] corrected from %lu to %lu ns for 1000000 cycles\n",
+                                  (unsigned long)((mult * 1000000U) >> 32), (unsigned long)((better * 1000000U) >> 32));
+        set_page(now, clock_ns(), better);
+    }
+    s_last_better = better;
+#endif
+    if (s_next_check < 100000) s_next_check *= 2;
     else {
         s_first_tsc = now;
         s_first_tick = ticks;
+        s_last_better = 0;
     }
 }
 

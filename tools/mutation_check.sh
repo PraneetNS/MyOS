@@ -198,8 +198,8 @@ for entry in "correct:" "TCP_RESEND:-DMYOS_MUTATE_TCP_RESEND"; do
     rm -f "$LOG_FILE"
 done
 # The clock: a page that programs could write to, and an interrupt between two ticks that is not asked for
-for name in VDSO_WRITE TIMER_LOST; do
-    touch src/paging.c src/timer.c
+for name in VDSO_WRITE TIMER_LOST CLOCK_RATE; do
+    touch src/paging.c src/timer.c src/clock.c
     make EXTRA_CFLAGS="-DMYOS_MUTATE_$name" -j"$(nproc)" > /dev/null 2>&1
     LOG_FILE=$(mktemp)
     if python3 tools/hwtest_clock.py > "$LOG_FILE" 2>&1 || ! grep -q "CLOCK FAILED" "$LOG_FILE"; then
@@ -211,7 +211,7 @@ for name in VDSO_WRITE TIMER_LOST; do
     fi
     rm -f "$LOG_FILE"
 done
-touch src/paging.c src/timer.c
+touch src/paging.c src/timer.c src/clock.c
 
 # The block cache gives memory back although its contents are not on the disk yet
 touch src/bcache.c

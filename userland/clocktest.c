@@ -66,6 +66,17 @@ static void clocks(void) {
         fail("gettimeofday or time", v.tv_sec, time(NULL));
 }
 
+/* The clock comes from the processor, this from the timer chip */
+#define SYS_myos_ticks 1000
+
+static void rate(void) {
+    const long ticks = syscall(SYS_myos_ticks);
+    const int64_t start = now(CLOCK_MONOTONIC);
+    while (now(CLOCK_MONOTONIC) - start < 2000000000LL) usleep(10000);
+    const long got = syscall(SYS_myos_ticks) - ticks;
+    if (got < 190 || got > 210) fail("the clock runs too fast or too slowly: ticks in 2 s", got, 200);
+}
+
 /* ---- never early, and close */
 
 static void* s_unused;
@@ -194,6 +205,7 @@ int main(int argc, char** argv) {
     if (!library || memcmp((void*)library, ELFMAG, SELFMAG) != 0) fail("no library from the kernel", (long long)library, 0);
     if (argc > 1 && strcmp(argv[1], "coarse") == 0) s_late = 25000000;
     clocks();
+    rate();
     sleeps();
     crowd();
     signals();
