@@ -40,7 +40,7 @@ still have to be written; of those there are at most 2 MB. `/proc/meminfo` shows
 Each process has a list of areas (`src/vma.c`): anonymous memory, file, stack, heap, shared memory or device. Nothing is allocated when an area is made. The first access faults, and `src/paging.c` then provides the page.
 
 - **`fork`** shares all private pages read-only and copies a page when one side writes to it.
-- **File mappings** are read page by page. `MAP_PRIVATE` works on every file system. `MAP_SHARED` with writing works on tmpfs; on FAT it is read-only, and writing fails with `ENODEV`.
+- **File mappings** are read page by page. `MAP_PRIVATE` works on every file system. `MAP_SHARED` with writing works on tmpfs and MyFS; on FAT it is read-only, and writing fails with `ENODEV`. A shared mapping of a file that was not open for writing stays read-only, also after `mprotect`.
 - **Files on tmpfs** and `MAP_SHARED | MAP_ANONYMOUS` share the same frames between processes. Touching a page behind the end of the file raises `SIGBUS`.
 - **An agent's `max_mem_pages`** counts its pages, page tables and kernel stacks. `mmap` and `brk` fail with `ENOMEM` when it is used up.
 

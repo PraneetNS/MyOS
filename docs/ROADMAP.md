@@ -6,7 +6,7 @@ What comes next, in this order. Each stage is finished and tested before the nex
 
 ## Now
 
-- **A. MyFS**: a file system of our own for the system disk. Copy-on-write, checksums on everything, snapshots, owners and permissions, and no damage after a power cut. FAT stays for the boot partition and for sticks. With an installer.
+- **A. MyFS** (done on `main`, comes with the next release): a [file system of our own](myfs.md) for the system disk, with an installer. FAT stays for the boot partition and for sticks.
 - **B. Users**: accounts, permissions, login and lock screen, `doas`, a key store for passwords and API keys, and a user of its own for each agent.
 - **C. Updates and transactions**: system updates that go back by themselves when they fail, snapshots of your files, and agent runs that work on a copy which you review before it becomes real.
 

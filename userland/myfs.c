@@ -227,6 +227,36 @@ static int tree(const char* path, const char* name) {
     return rc == 0 ? 0 : complain(path, rc);
 }
 
+/* A file of this machine into the top folder of a disk that is not mounted */
+static int put(const char* path, const char* from, const char* name) {
+    static unsigned char buf[65536];
+    int fd;
+    mf_dev_t dev;
+    mf_fs_t* fs;
+    mf_sub_t* s;
+    uint64_t ino, at = 0;
+    const int in = open(from, O_RDONLY);
+    if (in < 0) return complain(from, -errno);
+    if (open_disk(path, 1, &fd, &dev)) return 1;
+    int rc = mf_mount(&dev, 0, &fs);
+    if (rc != 0) return complain(path, rc);
+    rc = mf_sub_get(fs, 1, &s);
+    if (rc == 0) rc = mf_create(fs, s, MF_ROOT_INO, name, 0100755, 0, 0, 0, &ino);
+    while (rc == 0) {
+        const ssize_t n = read(in, buf, sizeof(buf));
+        if (n == 0) break;
+        const int64_t done = n < 0 ? -errno : mf_write(fs, s, ino, at, buf, (uint32_t)n);
+        if (done != n) rc = done < 0 ? (int)done : -ENOSPC;
+        at += (uint64_t)n;
+    }
+    if (rc == 0) rc = mf_commit(fs);
+    if (rc == 0) rc = disk_flush(&fd);
+    mf_unmount(fs);
+    close(fd);
+    close(in);
+    return rc == 0 ? 0 : complain(path, rc);
+}
+
 /* what: 0 snapshot (cannot be changed), 1 clone, 2 delete */
 static int subvolume(const char* path, int what, const char* from, const char* name) {
     int fd;
@@ -307,6 +337,7 @@ static int usage(void) {
                     "       myfs check [-n|-y] DISK             look for damage; -n: not in the contents of files; -y: repair\n"
                     "       myfs info DISK                      size, free space, subvolumes\n"
                     "       myfs tree DISK [NAME]               all files with their checksums\n"
+                    "       myfs put DISK FILE NAME             copy a file into its top folder\n"
                     "       myfs snapshot|clone DISK FROM NAME  a copy that cannot, or can, be changed\n"
                     "       myfs delete DISK NAME               delete a snapshot or clone\n"
                     "       myfs scrub FOLDER                   read everything and compare the checksums, while it is in use\n"
@@ -345,6 +376,7 @@ int main(int argc, char** argv) {
     if (flag) return usage();
     if (strcmp(cmd, "info") == 0 && left == 1) return info(disk);
     if (strcmp(cmd, "tree") == 0 && left <= 2) return tree(disk, left == 2 ? argv[at + 1] : "root");
+    if (strcmp(cmd, "put") == 0 && left == 3) return put(disk, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "snapshot") == 0 && left == 3) return subvolume(disk, 0, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "clone") == 0 && left == 3) return subvolume(disk, 1, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "delete") == 0 && left == 2) return subvolume(disk, 2, argv[at + 1], 0);

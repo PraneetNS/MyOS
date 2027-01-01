@@ -1,6 +1,8 @@
 # MyFS: design
 
-> **Design:** the core (`src/myfs`), the kernel driver (`src/fs/myfs.c`) and the `myfs` program exist. MyFS can be mounted, but not yet be the system disk. Still missing: the page cache, scrubbing while mounted, owners and attributes through system calls, and the installer.
+> **Verified against:** v0.12.0-4-g2c33223 (2c33223)
+
+MyFS can be the system disk. `myos-install` puts it there, see [Installing](#installing). The system image of a release is still FAT32.
 
 The file system for the system disk. FAT stays for the boot partition and for sticks.
 
@@ -115,12 +117,16 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 
 ## Memory
 
-**One page cache** (not built yet: the driver reads and writes through the small cache of the block layer) for `read`, `write` and `mmap`, with 4 KB pages found by file and position. `MAP_SHARED` with writing will work, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
+**One page cache** (`src/fs/pagecache.c`) for `read`, `write` and shared mappings, with 4 KB pages found by file and position. `MAP_SHARED` with writing works, because everybody sees the same page. The block cache of the kernel (`bcache`) is not used by MyFS; FAT keeps it.
+
+- `write` changes pages only. Before **every** commit all unwritten pages go to the core, so a commit never has a part of what was done until then. The core runs commits of its own when many nodes are changed; it calls the driver for this first.
+- A page of a shared mapping is writable only while it is unwritten. Writing it takes the right away, and the next change faults and marks it again. The contents are copied with interrupts off before they are written, so the checksum fits what reaches the disk.
+- Private mappings, programs among them, get copies. Processes that run the same program share these as on FAT.
 
 - Unwritten data may take at most a tenth of the RAM, between 1 and 64 MB. Then `write` waits for the disk.
 - Clean pages are given back when memory gets scarce, the longest unused first.
-- Pages count against the agent that brought them in, as for tmpfs today.
-- Reading ahead starts after two reads in a row and grows to 512 KB. Extents are written in requests as large as the disk takes.
+- An agent pays for the pages that it has mapped, because those cannot be given back. The first one that maps a page pays for it, until nobody maps it any more. Pages that were only read or written cost it nothing.
+- Reading ahead starts at the beginning of a file or after two reads in a row, and grows to 512 KB. Blocks side by side are written in one request, as large as the disk takes.
 
 ## Full disk and quotas
 
@@ -132,12 +138,29 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 ## Damage
 
 - A wrong checksum gives `EIO` for that read, a line in the log and in `/proc/fs/myfs`, and nothing else. It never stops the kernel. If a tree node is damaged while changes are pending, the file system becomes read-only.
-- **Scrub** (`myfs scrub`) reads every used block in the background and checks it, while the system runs.
+- **Scrub** (`myfs scrub /`) reads every used block of the last commit from the disk and checks it, while the system runs: 2 MB at a time, then others get their turn. Blocks that snapshots share are read once for each. Only what an intact node points to can be checked, so after a damaged node has been replaced, run it again.
 - **`fsck.myfs`** checks the structure: order of keys, link counts, extents that overlap, and that the reference table is what the trees say. It repairs what can be computed again: the reference table, link counts, orphans. It cannot bring back a damaged data block; it says which file it belongs to. It changes nothing without `-y`. If a tree node itself is lost, it writes nothing at all, because it cannot know what was below. The program is `myfs check`, or `fsck.myfs` as another name of the same file.
+
+## Installing
+
+`myos-install /dev/nvme0n1` copies the running system to another disk, which then starts through BIOS and UEFI. This is also the way from a FAT system disk to MyFS. On the build machine `tools/build_myfs_disk.sh OUTPUT` makes a disk image with the same program.
+
+| Part | Contents |
+|:---|:---|
+| Sector 0, and a partition of 1 MB | GRUB for BIOS |
+| 64 MB, FAT32 | GRUB for UEFI, the kernel, the menu |
+| The rest | MyFS |
+
+- All of the disk is overwritten, after a question. The partition table is written last, so an interrupted installation leaves an empty disk and not half a system. Disks in use are refused, and agents may not do it.
+- The kernel finds its root by its identity (`root=UUID=...`), not by the name of the disk. `root=/dev/...` works too. `rootflags=` takes the options of `mount -o`; the last entry of the menu uses it to start with the state before the last commit.
+- Files of a FAT disk have no permissions. What is a program by its contents becomes executable.
+- A new kernel has to be installed again for now: nothing updates the one in the boot partition yet. There is no recovery partition. Both are part of stage C.
+
+On a mounted file system, `myfs info`, `snapshot`, `clone`, `delete`, `scrub` and `trim` take a folder in place of the disk. `trim` tells the disk which blocks are free in every state that is on it; only the NVMe driver supports that so far.
 
 ## Fragmentation
 
-Data gets its place at commit time, so a file that is written in one go lies in one piece. The search for space starts behind the last place and looks for a run that is long enough. Changing a large file in the middle tears it apart. `myfs defrag <file>` writes it again; snapshots then no longer share it.
+Data gets its place at commit time, so a file that is written in one go lies in one piece. The search for space starts behind the last place and looks for a run that is long enough. Changing a large file in the middle tears it apart. Copying the file puts it together again; snapshots then no longer share it. A command for this does not exist yet.
 
 ## Limits
 
@@ -154,7 +177,7 @@ Data gets its place at commit time, so a file that is written in one go lies in 
 
 The kernel's own interfaces are too narrow. `struct vnode`, `fs_ops`, `struct stat` and `open_file_t` in `src/vfs.h` have **32-bit** sizes, offsets and inode numbers, folders are read by an index instead of a cookie, and there are no owners. All file systems use them. So the first step does not touch MyFS at all:
 
-Done: 1, 2, and in 3 the room in `stat`.
+Done: 1 to 4. The old one in point 5 is still there, for a start without any disk, but no longer called MyFS. Agents may change attributes that begin with `user.`, and no owners. Owners and modes are stored, and nothing checks them yet: that is stage B.
 
 1. Sizes, offsets and inode numbers with 64 bits in the VFS, the system calls and every driver. FAT, ext and the others keep their own limits and return `EFBIG`.
 2. `readdir` with a 64-bit cookie.
@@ -169,12 +192,13 @@ The core (trees, table, commit) is plain C without kernel calls, so that the sam
 | Part | Files |
 |:---|:---|
 | Format, shared by all | `src/myfs/myfs_format.h` |
-| Nodes and trees, table, commit, files and folders, check | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c` in the same folder |
+| Nodes and trees, table, commit, files and folders, check, scrub | `myfs_tree.c`, `myfs_space.c`, `myfs_commit.c`, `myfs_file.c`, `myfs_check.c`, `myfs_scrub.c` in the same folder |
 | Tests on the build machine | `tools/myfstest.cpp`, `tools/hwtest_myfs.py` |
-| Kernel driver | `src/fs/myfs.c` |
+| Kernel driver, page cache, finding the root | `src/fs/myfs.c`, `src/fs/pagecache.c`, `src/fs/root.c` |
+| Installer | `userland/myos-install.c`, `tools/build_boot.sh`, `tools/build_myfs_disk.sh` |
 | Program to make, check, list, snapshot; in MyOS and on the build machine | `userland/myfs.c`, `tools/build_myfs_tool.sh` |
 | Tests in MyOS, killed virtual machines among them | `tools/hwtest_myfs_vm.py` |
-| Still to come | `pagecache.c` |
+| Starting from MyFS, installing, power cuts on the system disk | `tools/hwtest_install.py` |
 
 ## Tests
 
@@ -188,8 +212,8 @@ The numbers are the least that has to pass.
 | **Repair** | Damage the reference table, counts, and numbers in inodes; repair must bring back exactly the same files, also when the power goes in the middle of it. A lost tree node must be reported and nothing written |
 | **Bit rot** | Flip bits in every kind of block. Scrub finds all; nothing panics; `fsck` repairs or names the file |
 | **Space** | Full disk, quotas, a file over 4 GB, filling and deleting over and over |
-| **Speed** | Against FAT32, with and without KVM, slower results included |
-| **Mutants** | No checksum check, no flush before the superblock, overwriting in place, blocks given out again too early. Each must be caught by a test of its own |
+| **Speed** | Against FAT32, with and without KVM, slower results included: `tools/bench/fs_compare.py` |
+| **Mutants** | In the core: no checksum check, no flush before the superblock, overwriting in place, blocks given out again too early, discarding what an older state needs. In the kernel: a change through a mapping that is missed, unwritten pages given back, a commit without the unwritten pages, writing through a mapping of a file that is open for reading, mapped pages that no agent pays for. Each must be caught by a test of its own |
 
 ## Open questions
 
