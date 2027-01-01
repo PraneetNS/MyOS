@@ -23,7 +23,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ext_model import Model, compare, random_ops, sh  # noqa: E402
-from kernel_vm import SLOW, KernelVM  # noqa: E402
+from kernel_vm import SLOW, KernelVM, readable  # noqa: E402
 
 BAD_WORDS = ("PAGE FAULT", "PANIC", "ASSERTION", "wrong checksum", "Nothing more is written", "could not be written", "WARNING: mutex 'myfs'")
 
@@ -183,9 +183,11 @@ def pages(t):
         vm.check("/home/pagetest.elf map /mnt/e", "PAGES PASSED: map", timeout=60)
         # More than fits into memory, written and changed through a mapping
         vm.check("/home/pagetest.elf big /mnt/e 160", "PAGES PASSED: big", timeout=100)
+        vm.check("/home/pagetest.elf touch /mnt/e ; /home/pagetest.elf all /mnt/e 150", "PAGES PASSED: touch", "PAGES PASSED: all", timeout=100)
+        vm.check("/home/pagetest.elf wait /mnt/e", "PAGES PASSED: wait", timeout=100)
         vm.check("/home/pagetest.elf full /mnt/e", "PAGES PASSED: full", timeout=100)
         vm.check("/home/pagetest.elf attr /mnt/e", "PAGES PASSED: attr", timeout=60)
-        vm.check("umount /mnt/e ; mount", absent=("/mnt/e",))
+        vm.check("umount /mnt/e ; mount", "devfs /dev", absent=("/mnt/e myfs",))
         vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf attrs /mnt/e", "PAGES PASSED: attrs")
         vm.run("mkdir /mnt/e/a ; agentctl create a --fs-read /home --fs-read /mnt/e/a --fs-write /mnt/e/a --exec /")
         vm.check("agentctl run 1 /home/pagetest.elf agent /mnt/e/a", "PAGES PASSED: agent")
@@ -216,6 +218,13 @@ def memory(t):
         # What it had is given back
         vm.run("agentctl create large --fs-read / --fs-write /mnt/e --exec / --mem 12000 --procs 4")
         vm.check("agentctl run 2 /home/pagetest.elf touch /mnt/e ; agentctl run 2 /home/pagetest.elf touch /mnt/e ; echo 'E'ND", "PAGES PASSED: touch", "END", timeout=60)
+        # The agent pays, another program has the same pages, the agent is killed: nobody pays, and its place is free again
+        vm.run("agentctl create third --fs-read / --exec / --mem 12000 --procs 4 ; agentctl run 3 /home/pagetest.elf hold /mnt/e &")
+        vm.run("sleep 2 ; /home/pagetest.elf hold /mnt/e &")
+        vm.check("sleep 2 ; agentctl status 3 ; agentctl kill 3 ; sleep 1", "Killed")
+        out = vm.run("agentctl status 3")
+        if not re.search(r"MemPages:\s+0\b", out) or vm.console.count("PAGES HELD") != 2:
+            raise AssertionError("after the end of the agent:\n" + readable(out))
         healthy(vm)
         vm.poweroff()
     return "memory"

@@ -7,7 +7,7 @@
  *
  * Who may do what:
  *  - Only the holder of the file system's lock adds, changes or drops pages.
- *  - pmm.c takes clean pages that nobody uses at any moment, also in the middle of other work. So a page_t is
+ *  - pmm.c takes clean pages back at any moment, also in the middle of other work, and from programs if it must. So a page_t is
  *    good only with interrupts off, or while it is dirty and the lock is held.
  *  - A frame from pc_get() carries a reference and can be read without the lock.
  */
@@ -17,6 +17,7 @@
 #if defined(MYOS_TINY)
 static inline uint32_t pagecache_reclaim(uint32_t want) { (void)want; return 0; }
 static inline uint32_t pagecache_reclaimable(void) { return 0; }
+static inline void pagecache_reclaim_agent(int agent_id) { (void)agent_id; }
 #else
 
 struct pc_file;
@@ -55,8 +56,12 @@ int pc_clean_first(pc_file_t* f, uint32_t want_index, int any, uint8_t* out, uin
 /* Drops all pages from `first` on. `unmap` runs for each that is used elsewhere. */
 void pc_drop(pc_file_t* f, uint32_t first, void (*unmap)(pc_file_t* f, uint32_t index, uint64_t phys));
 
+/* `unmap` takes a page away from all programs that have it in a shared mapping */
+void pagecache_init(void (*unmap)(pc_file_t* f, uint32_t index, uint64_t phys));
 uint32_t pagecache_reclaim(uint32_t want);      /* give up to this many frames back; interrupts are off */
 uint32_t pagecache_reclaimable(void);
+/* The agent is gone. What it paid for may still be mapped by others: nobody pays for that any more. */
+void pagecache_reclaim_agent(int agent_id);
 void pagecache_stats(uint32_t* pages, uint32_t* dirty);
 #endif
 #endif

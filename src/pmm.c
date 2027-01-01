@@ -24,7 +24,6 @@ static uint8_t* frame_owner = 0;
 /* The frame belongs to the page cache. An agent is charged for it only while it is mapped somewhere. */
 #define OWNER_CACHE 0x80U
 _Static_assert(MAX_AGENTS < OWNER_CACHE, "agent IDs must fit in the frame owner table");
-static uint32_t cached_in_use = 0; /* frames of the page cache with more than one reference */
 static uint64_t highest_frame = 0;
 static uint64_t free_frames = 0;
 static uint64_t total_usable_frames = 0;
@@ -376,7 +375,7 @@ void pmm_ref(uint64_t phys_addr) {
     uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
     if (frame < MAX_FRAMES && frame_refcount && frame_refcount[frame] != REFCOUNT_PINNED) {
-        if (++frame_refcount[frame] == 2 && (frame_owner[frame] & OWNER_CACHE)) cached_in_use++;
+        frame_refcount[frame]++;
     }
     irq_restore(flags);
 }
@@ -402,7 +401,6 @@ void pmm_unref(uint64_t phys_addr) {
 
     frame_refcount[frame]--;
     if (frame_refcount[frame] == 1 && (frame_owner[frame] & OWNER_CACHE)) {
-        cached_in_use--;
         const int agent = (int)(frame_owner[frame] & ~OWNER_CACHE);
         if (agent) agent_uncharge_mem(agent, 1);
         frame_owner[frame] = OWNER_CACHE;
@@ -427,7 +425,6 @@ void pmm_cache(uint64_t phys_addr) {
 void pmm_uncache(uint64_t phys_addr) {
     uint64_t flags = irq_save();
     const uint64_t frame = phys_addr / FRAME_SIZE;
-    if (frame_refcount[frame] > 1) cached_in_use--;
     frame_owner[frame] &= (uint8_t)~OWNER_CACHE;
     irq_restore(flags);
 }
@@ -447,7 +444,12 @@ int pmm_charge_cached(uint64_t phys_addr, int agent_id) {
     return ok;
 }
 
-uint32_t pmm_cached_in_use(void) { return cached_in_use; }
+void pmm_forgive_cached(uint64_t phys_addr, int agent_id) {
+    uint8_t* owner = &frame_owner[phys_addr / FRAME_SIZE];
+    if (*owner != (OWNER_CACHE | (uint32_t)agent_id)) return;
+    agent_uncharge_mem(agent_id, 1);
+    *owner = OWNER_CACHE;
+}
 
 void pmm_free_frame(uint64_t phys_addr) {
     pmm_unref(phys_addr);

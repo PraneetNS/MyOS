@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install System Dependencies
-        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage fonts-dejavu-core
+        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-efi-amd64-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage ovmf fonts-dejavu-core
 
       - name: Enable KVM
         # Without this rule the runner's user cannot open /dev/kvm, and all tests run in slow software emulation
@@ -194,7 +194,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install System Dependencies
-        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage ovmf fonts-dejavu-core bzip2 zip curl xz-utils cmake
+        run: bash tools/ci_packages.sh gcc-multilib g++-multilib mtools dosfstools grub-pc-bin grub-efi-amd64-bin grub-common xorriso qemu-system-x86 python3 python3-pip musl-tools tcc squashfs-tools genisoimage ovmf fonts-dejavu-core bzip2 zip curl xz-utils cmake
 
       - name: Enable KVM
         # Without this rule the runner's user cannot open /dev/kvm, and all tests run in slow software emulation

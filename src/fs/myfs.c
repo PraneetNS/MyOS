@@ -1112,6 +1112,7 @@ FILESYSTEM(myfs_filesystem);
 
 static int myfs_init(void) {
     kmutex_init(&s_list_lock, "myfs_mounts");
+    pagecache_init(unmap_page);
     return kthread_at_boot("myfs", commit_thread);
 }
 DRIVER_INIT_EARLY(myfs_init);

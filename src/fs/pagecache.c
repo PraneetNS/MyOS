@@ -1,6 +1,7 @@
 /* See pagecache.h. The lists are touched only with interrupts off. */
 #include "../pagecache.h"
 #include "../errno.h"
+#include "../futex.h"
 #include "../io.h"
 #include "../kheap.h"
 #include "../paging.h"
@@ -117,7 +118,7 @@ uint64_t pc_new_frame(void) {
     const uint64_t flags = irq_save();
     /* When memory is no longer plentiful, a new page takes the place of an old one */
     uint64_t phys = 0;
-    if (pmm_plenty() || s_pages < MIN_PAGES || pagecache_reclaim(1)) phys = pmm_alloc_frame_high();
+    if (pmm_plenty() || s_pages < MIN_PAGES || pagecache_reclaim(32)) phys = pmm_alloc_frame_high();
     irq_restore(flags);
     return phys;
 }
@@ -248,16 +249,37 @@ void pc_drop(pc_file_t* f, uint32_t first, void (*unmap)(pc_file_t* f, uint32_t 
     }
 }
 
+static void (*s_unmap)(pc_file_t* f, uint32_t index, uint64_t phys);
+
+void pagecache_init(void (*unmap)(pc_file_t* f, uint32_t index, uint64_t phys)) { s_unmap = unmap; }
+
+/* Programs that wait for each other find the page by its address */
+static int must_stay(uint64_t phys) {
+#ifdef MYOS_MUTATE_PAGE_FUTEX
+    (void)phys;
+    return 0;
+#else
+    return futex_waits_in(phys);
+#endif
+}
+
+/* The oldest clean pages, also those that programs have mapped: they get them back from the disk when they touch them
+ * again. So a mapping can be larger than the memory. Taking unmapped pages first would be wrong: these are the ones
+ * that were just read ahead. */
 uint32_t pagecache_reclaim(uint32_t want) {
     uint32_t got = 0;
     page_t* p = s_lru.lru_prev;
     for (uint32_t steps = 0; p != &s_lru && got < want && steps < 65536U; steps++) {
         page_t* before = p->lru_prev;
-        int busy = pmm_refcount(phys_of(p)) > 1;
+        const uint64_t phys = phys_of(p);
 #ifndef MYOS_MUTATE_PAGE_DIRTY
-        busy |= p->dirty;
+        if (p->dirty) {
+            p = before;
+            continue;
+        }
 #endif
-        if (!busy) {
+        if (pmm_refcount(phys) > 1 && s_unmap && !must_stay(phys)) s_unmap(p->file, p->index, phys);
+        if (pmm_refcount(phys) == 1) { /* else somebody is reading from it */
             forget(p);
             got++;
         }
@@ -266,9 +288,12 @@ uint32_t pagecache_reclaim(uint32_t want) {
     return got;
 }
 
-uint32_t pagecache_reclaimable(void) {
-    const uint32_t used = s_dirty + pmm_cached_in_use();
-    return s_pages > used ? s_pages - used : 0;
+uint32_t pagecache_reclaimable(void) { return s_pages - s_dirty; }
+
+void pagecache_reclaim_agent(int agent_id) {
+    const uint64_t flags = irq_save();
+    for (page_t* p = s_lru.lru_next; p != &s_lru; p = p->lru_next) pmm_forgive_cached(phys_of(p), agent_id);
+    irq_restore(flags);
 }
 
 void pagecache_stats(uint32_t* pages, uint32_t* dirty) {

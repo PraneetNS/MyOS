@@ -124,8 +124,8 @@ This is stronger than POSIX demands. It is a consequence of commits that take ev
 - Private mappings, programs among them, get copies. Processes that run the same program share these as on FAT.
 
 - Unwritten data may take at most a tenth of the RAM, between 1 and 64 MB. Then `write` waits for the disk.
-- Clean pages are given back when memory gets scarce, the longest unused first.
-- An agent pays for the pages that it has mapped, because those cannot be given back. The first one that maps a page pays for it, until nobody maps it any more. Pages that were only read or written cost it nothing.
+- Clean pages are given back when memory gets scarce, the longest unused first. Programs lose mapped pages too, and get them back from the disk when they touch them, so a mapping can be larger than the memory. A page stays while a program waits (futex) for a word in it.
+- An agent pays for the pages that it has mapped, because those are the ones that it can claim. The first one that maps a page pays for it, until nobody maps it any more. Pages that were only read or written cost it nothing.
 - Reading ahead starts at the beginning of a file or after two reads in a row, and grows to 512 KB. Blocks side by side are written in one request, as large as the disk takes.
 
 ## Full disk and quotas
@@ -236,7 +236,7 @@ The numbers are the least that has to pass.
 | **Bit rot** | Flip bits in every kind of block. Scrub finds all; nothing panics; `fsck` repairs or names the file |
 | **Space** | Full disk, quotas, a file over 4 GB, filling and deleting over and over |
 | **Speed** | Against FAT32, with and without KVM, slower results included: `tools/bench/fs_compare.py` |
-| **Mutants** | In the core: no checksum check, no flush before the superblock, overwriting in place, blocks given out again too early, discarding what an older state needs. In the kernel: a change through a mapping that is missed, unwritten pages given back, a commit without the unwritten pages, writing through a mapping of a file that is open for reading, mapped pages that no agent pays for. Each must be caught by a test of its own |
+| **Mutants** | In the core: no checksum check, no flush before the superblock, overwriting in place, blocks given out again too early, discarding what an older state needs. In the kernel: a change through a mapping that is missed, unwritten pages given back, a commit without the unwritten pages, writing through a mapping of a file that is open for reading, mapped pages that no agent pays for, a page that goes although a program waits for a word in it. Each must be caught by a test of its own |
 
 ## Open questions
 

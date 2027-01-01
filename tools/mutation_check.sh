@@ -258,8 +258,9 @@ touch src/net/tcp.c src/net/ethernet.c
 make -j"$(nproc)" > /dev/null 2>&1
 
 # MyFS in the kernel: a page that is written through a mapping after a commit, memory given back too early, a commit
-# without the contents that programs have written, mappings of files that are open for reading only, free file pages for agents
-for entry in MMAP_LOST:pages PAGE_DIRTY:pages MMAP_RIGHTS:pages COMMIT_ORDER:renames MEM_CACHED:memory; do
+# without the contents that programs have written, mappings of files that are open for reading only, free file
+# pages for agents, a page that goes although a program waits for a word in it
+for entry in MMAP_LOST:pages PAGE_DIRTY:pages PAGE_FUTEX:pages MMAP_RIGHTS:pages COMMIT_ORDER:renames MEM_CACHED:memory; do
     IFS=: read -r name part <<< "$entry"
     touch src/fs/pagecache.c src/vma.c src/pmm.c src/myfs/myfs_commit.c
     make EXTRA_CFLAGS="-DMYOS_MUTATE_$name" -j"$(nproc)" > /dev/null 2>&1

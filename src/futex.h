@@ -39,5 +39,8 @@ void futex_handle_thread_exit(struct process* p);
 void futex_remove_waiters_for_task(struct process* p);
 int futex_get_active_waiter_count(void);
 
+/* Does somebody wait for a word of this frame, which several processes share? Interrupts are off. */
+int futex_waits_in(uint64_t frame_phys);
+
 #endif
 

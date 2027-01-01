@@ -22,6 +22,14 @@ static void fail(const char* what, long a) {
 }
 #define OK(x) do { if (!(x)) fail(#x, __LINE__); } while (0)
 
+static long sys(long n, long a, long b, long c, long d, long e) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    return r;
+}
+
 static int file(const char* dir, const char* name, int flags) {
     snprintf(s_path, sizeof(s_path), "%s/%s", dir, name);
     int fd = open(s_path, flags, 0644);
@@ -196,8 +204,42 @@ static void sync_part(const char* dir, int check) {
     close(fd);
 }
 
-/* Every page of a large file, mapped */
-static void touch(const char* dir) {
+/* A mapping that is larger than the memory, every page of it written, and then checked */
+static void all(const char* dir, uint32_t mb) {
+    const size_t len = (size_t)mb << 20;
+    int fd = file(dir, "all", O_RDWR | O_CREAT | O_TRUNC);
+    OK(ftruncate(fd, (off_t)len) == 0);
+    volatile uint32_t* m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    OK(m != MAP_FAILED);
+    for (size_t i = 0; i < len / 4; i += 512) m[i] = (uint32_t)i * 2654435761U + 1;
+    for (size_t i = 0; i < len / 4; i += 512) if (m[i] != (uint32_t)i * 2654435761U + 1 || m[i + 1]) fail("a page of the mapping is wrong", (long)(i / 1024));
+    munmap((void*)m, len);
+    close(fd);
+    OK(unlink(s_path) == 0);
+}
+
+/* Two processes wait for each other in a shared file page, while a third one needs all of the memory */
+static void wait_part(const char* dir) {
+    int fd = file(dir, "wait", O_RDWR | O_CREAT | O_TRUNC), st;
+    OK(ftruncate(fd, P) == 0);
+    volatile uint32_t* m = mmap(0, P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    OK(m != MAP_FAILED);
+    const pid_t c = fork();
+    if (c == 0) {
+        while (m[0] == 0) sys(202, (long)m, 0, 0, 0, 0);
+        _exit(m[0] == 7 ? 0 : 1);
+    }
+    sleep(1);
+    fsync(fd); /* a clean page, which could go */
+    all(dir, 120);
+    m[0] = 7;
+    OK(sys(202, (long)m, 1, 10, 0, 0) == 1); /* exactly one was waiting there */
+    OK(waitpid(c, &st, 0) == c && st == 0);
+    close(fd);
+}
+
+/* Every page of a large file, mapped; kept for a while if asked to */
+static void touch(const char* dir, int keep) {
     int fd = file(dir, "big", O_RDONLY);
     struct stat s;
     OK(fstat(fd, &s) == 0);
@@ -206,15 +248,12 @@ static void touch(const char* dir) {
     uint32_t sum = 0;
     for (long i = 0; i < s.st_size; i += P) sum += m[i];
     OK(sum != 0);
+    if (!keep) return;
+    printf("PAGES HELD\n");
+    fflush(stdout);
+    sleep((unsigned)keep);
 }
 
-static long sys(long n, long a, long b, long c, long d, long e) {
-    long r;
-    register long r10 __asm__("r10") = d;
-    register long r8 __asm__("r8") = e;
-    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
-    return r;
-}
 enum { SETX = 188, LSETX, FSETX, GETX, LGETX, FGETX, LISTX, LLISTX, FLISTX, REMX, LREMX, FREMX };
 
 static void attr(const char* dir, int again) {
@@ -292,8 +331,11 @@ int main(int argc, char** argv) {
     const char *part = argv[1], *dir = argv[2];
     if (!strcmp(part, "map")) map_part(dir);
     else if (!strcmp(part, "big")) big(dir, (uint32_t)atoi(argv[3]));
+    else if (!strcmp(part, "all")) all(dir, (uint32_t)atoi(argv[3]));
+    else if (!strcmp(part, "wait")) wait_part(dir);
     else if (!strcmp(part, "full")) full(dir);
-    else if (!strcmp(part, "touch")) touch(dir);
+    else if (!strcmp(part, "touch")) touch(dir, 0);
+    else if (!strcmp(part, "hold")) touch(dir, 30);
     else if (!strcmp(part, "attr")) attr(dir, 0);
     else if (!strcmp(part, "attrs")) attr(dir, 1);
     else if (!strcmp(part, "agent")) agent_attr(dir);
