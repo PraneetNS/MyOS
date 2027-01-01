@@ -59,7 +59,7 @@ static int counter_is_steady(void) {
 static uint64_t measure_counter(void) {
     const uint32_t count = PIT_HZ / 400;
     uint64_t best = 0, best_error = UINT64_MAX;
-    for (int attempt = 0; attempt < 40; attempt++) {
+    for (int attempt = 0; attempt < 12; attempt++) {
         outb(0x61, (uint8_t)(inb(0x61) & ~3));  /* stop, loudspeaker off */
         outb(0x43, 0xB0);                       /* channel 2, count down once */
         outb(0x42, (uint8_t)count);
@@ -81,7 +81,7 @@ static uint64_t measure_counter(void) {
             best_error = error;
             best = (end + last) / 2 - (start + before) / 2;
         }
-        if (attempt >= 1 && best_error < best / 500) break; /* 0.2 %, the ticks do the rest */
+        if (attempt >= 1 && best_error < best / 100) break; /* 1 % at most; the ticks do the rest in two seconds */
     }
     outb(0x61, (uint8_t)(inb(0x61) & ~1));
 #ifdef MYOS_MUTATE_CLOCK_RATE
