@@ -1,10 +1,9 @@
 # Where the time goes
 
-> **Verified against:** v0.11.0-35-ga327560 (a327560)
+> **Historical:** the state at commit a327560, before anything was made faster. What was done about it is in [performance.md](performance.md#what-was-improved).
 
 The ten rows of [performance.md](performance.md) with the worst ratio to Linux, looked at with `prof` and `trace`. The lists and flame graphs are in
-[bench_results/2026-12-31/analysis](../bench_results/2026-12-31/analysis). They come from a kernel with `PROFILE=1`, and nothing has been changed to
-make it faster yet.
+[bench_results/2026-12-31/analysis](../bench_results/2026-12-31/analysis). They come from a kernel with `PROFILE=1`.
 
 | | Row | Times Linux | Where the time goes |
 |---:|:---|---:|:---|
@@ -54,4 +53,4 @@ They were read from the source, before there was a profiler:
 
 ## Also found
 
-- `sleep` can end up to 10 ms too early: 289.6 ms instead of 300.
+- `sleep` could end up to 10 ms too early: 289.6 ms instead of 300. Fixed since.

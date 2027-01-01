@@ -21,7 +21,7 @@ It has its own kernel, drivers, file systems, network stack and desktop, and it 
 - [Linux programs](#linux-programs)
 - [Drivers](#drivers) and [file systems](#file-systems)
 - [Networking](#networking)
-- [Memory use](#memory-use)
+- [Performance](#performance) and [memory use](#memory-use)
 - [Local models](#local-models)
 - [Demos](#demos), [tests](#tests), [limits](#limits)
 - [Source layout](#source-layout), [documentation](#documentation), [contributing](#contributing)
@@ -308,8 +308,9 @@ When you ask for something:
 
 ### Kernel
 
-- Preemptive scheduler for one processor, 100 Hz timer, threads, signals, futexes
-- 4-level paging, memory on demand, copy-on-write `fork`, up to 16 GB of RAM
+- Preemptive scheduler for one processor, 100 Hz tick with precise sleeps in between, threads, signals, futexes
+- Programs read the clock without a system call
+- 4-level paging, memory on demand, copy-on-write `fork`, up to 16 GB of RAM; the disk cache uses free memory and gives it back
 - Boots through BIOS or UEFI with GRUB; the small build has its own boot sector
 - Pipes, Unix sockets, shared memory, pseudo terminals, `epoll`, `eventfd`, `timerfd`, `signalfd`
 - Drivers and file systems register themselves: add one C file and rebuild
@@ -394,6 +395,46 @@ netctl killswitch on                                          cut all traffic
 
 Agents reach the web through the gateway `netd`. It allows only the sites in the agent's own rights, blocks private addresses, limits size and rate, can add a secret that the agent never sees, and marks every answer as untrusted. For now only a program can grant sites, through `agent_create()`; `agentctl` has no option for it, and agents without a grant reach none. See [docs/networking.md](docs/networking.md) and [docs/netd.md](docs/netd.md).
 
+## Performance
+
+Measured with the same program, disk image and virtual machine in both systems. Linux runs without its protections against processor bugs, because MyOS has none either.
+
+<!-- performance -->
+AMD Ryzen 7 6800HS with Radeon Graphics, QEMU 10.2.1, KVM inside WSL 2, one virtual processor, 1 GB, 2027-01-01.
+
+| | MyOS | Linux (Alpine, `mitigations=off`) | |
+|:---|---:|---:|:---|
+| System call that does nothing | 168 ns | 49 ns | 3.4 times slower |
+| Read the clock | 21 ns | 24 ns | 1.1 times faster |
+| Sleep 1 ms | 1335.4 µs | 1121.9 µs | 1.2 times slower |
+| Switch between two processes | 1020 ns | 1120 ns | 1.1 times faster |
+| fork and wait | 37.7 µs | 36.0 µs | equal within noise |
+| fork, exec and wait | 60.9 µs | 86.6 µs | 1.4 times faster |
+| Create a thread and join it | 25.3 µs | 13.6 µs | 1.9 times slower |
+| First use of a page of memory | 585 ns | 770 ns | 1.3 times faster |
+| First use of a page of a file | 1179 ns | 91 ns | 13.0 times slower |
+| Pipe, 1 MB pieces | 17,038 MB/s | 8,697 MB/s | 2.0 times faster |
+| Unix socket, 64 KB pieces | 17,300 MB/s | 9,699 MB/s | 1.8 times faster |
+| TCP inside the machine, 64 KB pieces | 1,654 MB/s | 5,069 MB/s | 3.1 times slower |
+| TCP round trip inside the machine | 3566 ns | 5922 ns | 1.7 times faster |
+| Read a file from start to end | 8,909 MB/s | 17,576 MB/s | 2.0 times slower |
+| Read a file at random places, 4 KB | 5,244 MB/s | 12,112 MB/s | 2.3 times slower |
+| Write a file from start to end | 376 MB/s | 5,453 MB/s | 14.5 times slower |
+| Write a file at random places, 4 KB | 46 MB/s | 5,069 MB/s | 110.2 times slower |
+| epoll with one descriptor | 897 ns | 311 ns | 2.9 times slower |
+| Start of the machine to the prompt | 0.74 s | 0.67 s | 1.1 times the time |
+| Memory in use at the prompt | 17 MB | 129 MB | 7.7 times less |
+<!-- /performance -->
+
+**Where MyOS is slower:**
+
+- **Writing files.** MyOS sends large writes to the disk at once and lets at most 2 MB wait, so that a crash costs little. Linux keeps them in memory for up to half a minute.
+- **System calls.** Each one runs in C code that saves everything and returns the slow way (`iretq`).
+- **Many open files or processes.** A program can have 128 files open, and there are 128 places for processes and threads. Linux has no such limits here.
+- **One processor.** MyOS uses only one, whatever the machine has.
+
+All numbers, the method, what was improved and how, budgets, and the tools `trace` and `prof` are in [docs/performance.md](docs/performance.md). The raw samples are in [`bench_results/`](bench_results).
+
 ## Memory use
 
 | | Normal build | Small build (`make TINY=1`) |
@@ -453,7 +494,7 @@ Other checks:
 
 | Command | Checks |
 |:---|:---|
-| `tools/mutation_check.sh` | Turns off 42 protections one at a time; the tests must notice each |
+| `tools/mutation_check.sh` | Turns off 50 protections one at a time; the tests must notice each |
 | `tools/canary_bugs.sh` | Adds 8 bugs on purpose; the tests must find each |
 | `python3 tools/syscall_policy_audit.py` | Every system call has a security rule |
 | `python3 tools/test_sysfuzz.py`, `tools/packet_fuzz.py` | Random system calls and network packets |

@@ -57,7 +57,7 @@ MyOS supports native ELF64 dynamic linking via `PT_INTERP` (verified with `/lib/
 
 ### Not Supported (Yet)
 - **glibc `ld-linux-x86-64.so.2`** (only musl `ld-musl-x86_64.so.1` is shipped and verified).
-- **Shared library page deduplication across processes** (private file mappings demand-page per process via the 2 MB `bcache`; unified shared page cache is planned).
+- **Shared library page deduplication across processes** (private file mappings demand-page per process through the block cache; a unified page cache is planned).
 - **`MAP_SHARED` writable file mappings on FAT16** (supported on `tmpfs`, returns `-ENODEV` on FAT16).
 - **Thread-local dynamic `TLSGD` across `dlopen`** beyond musl's static/initial-exec TLS model (basic `dlopen` works; exotic `dlmopen` namespaces are unsupported).
 
@@ -110,7 +110,9 @@ Executed via `/bin/python3 /usr/lib/python3.12/run_cpython_subset.py` inside MyO
 - **`CLONE_VM` `posix_spawn`**, **`fcntl` byte-range locks** (`F_GETLK`/`F_SETLK`/`F_SETLKW`), **`FIONBIO`** (`O_NONBLOCK_LINUX` sync), **`SO_ACCEPTCONN`/`SO_PROTOCOL`/`SO_DOMAIN`**, **`-ENOTDIR`** on non-directory parent lookups, **non-zero `fat16_truncate`**, **`execve` slash resolution**, and **slot-indexed `/proc/<pid>/fd` + multi-entry `getdents64`**.
 - **Clean `-ENOSYS` handling**: Unimplemented syscalls occasionally probed by Stage C runtimes (`mremap` nr 25, `waitid` nr 247, `pidfd_open` nr 434) safely return `-ENOSYS` and trigger standard CPython/Go fallbacks without errors.
 
-#### Go 1.23.6 Timer Resolution (`gotest.elf timer`, 100Hz PIT)
+#### Go 1.23.6 Timer Resolution (`gotest.elf timer`), before precise sleeps
+**Older measurement**, when timeouts ended only with a 10 ms tick. Today's behavior is described below the table.
+
 Measured directly inside MyOS (`CLOCK_MONOTONIC` TSC-backed reads paired with 10ms PIT wakeup ticks):
 
 | Requested Sleep | Measured Sleep (`gotest.elf timer`) | Error / Notes |
@@ -124,7 +126,7 @@ Measured directly inside MyOS (`CLOCK_MONOTONIC` TSC-backed reads paired with 10
 | `50ms` | `50ms` | `0.00ms` |
 | `5x10ms Ticker` | `50ms` | Exact `50ms` (`GO_TICKER_5X10MS`) |
 
-Because `nanosleep`/`clock_nanosleep` and `futex` timeouts use ceiling tick rounding ($\lceil n / 10\text{ms} \rceil$), deadlines never fire early and Go/Rust/Python threads avoid busy-spinning, at a bounded worst-case sub-10ms wakeup latency under the 100Hz PIT.
+Timeouts of `nanosleep`, `clock_nanosleep`, `futex`, `poll`, `select` and `epoll_wait` are kept in nanoseconds and end through the timer of the local APIC, never early and usually less than 0.2 ms late. `timerfd` and `alarm` still work in steps of 10 ms, and so does everything on a machine without a steady time stamp counter or without a local APIC. `clock_gettime`, `gettimeofday` and `time` need no system call: programs find a small library through `AT_SYSINFO_EHDR` (`__vdso_clock_gettime` and others, version `LINUX_2.6`), which reads the clock from a shared page.
 
 #### Disk image and FAT limits
 - The default `disk.img` is a sparse **4 GB FAT32** volume (`MYOS_FS=fat16` builds a 256 MB FAT16 one). Files can have up to 4 GB; long filenames up to 255 bytes are supported, while POSIX symlinks/FIFOs/hardlinks and per-file Unix mode/uid ownership exist on `tmpfs` (`/run`, `/dev/shm`) and ext2 rather than on the FAT root (`/`, and so `/tmp`).
@@ -190,7 +192,7 @@ During regression test suite execution (Session 23, `musltest.elf`, `busybox`, `
 | 89 | `readlink` | Musl libc, BusyBox readlink | Reading symlink target |
 | 90 | `chmod` | Musl libc, BusyBox chmod | File mode attribute modification |
 | 95 | `umask` | Musl libc, BusyBox | File mode creation mask |
-| 96 | `gettimeofday` | Musl libc, MicroPython | Real-time clock wall time |
+| 96 | `gettimeofday` | libmyos | Time of day. **Not the layout of Linux**: two 32-bit numbers, for programs linked with libmyos. Linux programs use `clock_gettime` or the library of the kernel, which has the right layout |
 | 97 | `getrlimit` | Musl libc | Resource limits query |
 | 99 | `sysinfo` | Musl libc, BusyBox | System statistics query |
 | 102 | `getuid` | Musl libc | User ID (0 / root) |
