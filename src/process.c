@@ -4,6 +4,7 @@
 #include "pmm.h"
 #include "kheap.h"
 #include "stress.h"
+#include "clock.h"
 #include "vga.h"
 #include "elf.h"
 #include "paging.h"
@@ -508,7 +509,22 @@ process_t* process_spawn_from_elf(const char* name, const uint8_t* image, uint64
 }
 
 void process_destroy(process_t* p) {
-    if (p->state == PROC_UNUSED) return;
+    /* Every thread looks for others that have ended. Only the first may clean up: a second one would go on when the
+     * place is taken again, and free the kernel stack of a new process. */
+    const uint64_t df = irq_save();
+    const int taken = p->state == PROC_UNUSED || p->dying;
+#if !defined(MYOS_MUTATE_DOUBLE_REAP) && !defined(MYOS_MUTATE_GROUP_REUSE)
+    if (!taken) p->dying = 1;
+#endif
+    irq_restore(df);
+    if (taken) return;
+#ifdef MYOS_TEST_GROUP_REUSE
+    /* Now and then the others get time to come here with the same process */
+    static unsigned s_turn;
+    process_t* const me = scheduler_current();
+    if (p->tid != p->pid && ++s_turn % 8 == 0 && me && !me->is_kernel_task && !me->exiting && me->state == PROC_READY)
+        timer_sleep(clock_ns() + 3000000);
+#endif
     kmutex_assert_none_held_by(p);
     if (p->agent_id > 0) {
         if (p->group && p->group->num_threads > 1 && p->tid != p->pid) {
@@ -569,6 +585,7 @@ void process_destroy(process_t* p) {
     p->uninterruptible_wait = 0;
     p->kmutex_held_count = 0;
     p->in_interrupt = 0;
+    p->dying = 0;
     p->state = PROC_UNUSED;
 }
 

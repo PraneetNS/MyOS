@@ -144,7 +144,7 @@ touch src/kstack.c
 make -j"$(nproc)" > /dev/null 2>&1
 
 # A new process gets the memory of the group of one that is just being taken apart. Both kernels switch tasks in that gap.
-for entry in "correct:" "GROUP_REUSE:-DMYOS_MUTATE_GROUP_REUSE"; do
+for entry in "correct:" "GROUP_REUSE:-DMYOS_MUTATE_GROUP_REUSE" "DOUBLE_REAP:-DMYOS_MUTATE_DOUBLE_REAP"; do
     IFS=: read -r name flag <<< "$entry"
     touch src/process.c
     make EXTRA_CFLAGS="-DMYOS_TEST_GROUP_REUSE $flag" -j"$(nproc)" > /dev/null 2>&1
@@ -152,8 +152,8 @@ for entry in "correct:" "GROUP_REUSE:-DMYOS_MUTATE_GROUP_REUSE"; do
     python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 && RC=0 || RC=$?
     if [ "$name" = correct ] && [ "$RC" -eq 0 ]; then
         echo "GROUP_GAP PASS: processes that end and begin at the same moment"
-    elif [ "$name" != correct ] && [ "$RC" -ne 0 ] && grep -q "kernel stack overflow" "$LOG_FILE"; then
-        echo "$name PASS: $(grep -m1 "kernel stack overflow" "$LOG_FILE")"
+    elif [ "$name" != correct ] && [ "$RC" -ne 0 ] && grep -qE "kernel stack overflow|PANIC|PAGE FAULT|ASSERTION" "$LOG_FILE"; then
+        echo "$name PASS: $(grep -m1 -oE "kernel stack overflow.*|KERNEL PANIC.*|KERNEL PAGE FAULT.*|ASSERTION.*" "$LOG_FILE" | cut -c1-100)"
     else
         echo "$name FAIL: processes that end and begin at the same moment (rc $RC)"
         tail -c 2000 "$LOG_FILE"

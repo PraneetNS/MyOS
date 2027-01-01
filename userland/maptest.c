@@ -49,6 +49,27 @@ static void* worker(void* arg) {
 
 static void* nothing(void* arg) { return arg; }
 
+/* What one thread maps in front of everything else, the others can use at once */
+static pthread_barrier_t s_step;
+static void* second(void* arg) {
+    pthread_barrier_wait(&s_step);
+    pthread_barrier_wait(&s_step);
+    if (write(s_file, arg, 1) != 1) bad("a thread does not know what another one has mapped", 1, 0);
+    return NULL;
+}
+
+static void in_front(void) {
+    void* const low = (void*)0x200000;
+    pthread_t t;
+    pthread_barrier_init(&s_step, NULL, 2);
+    if (pthread_create(&t, NULL, second, low) != 0) { bad("pthread_create", 0, 0); return; }
+    pthread_barrier_wait(&s_step);
+    if (mmap(low, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != low) bad("mmap in front", 0, 0);
+    pthread_barrier_wait(&s_step);
+    pthread_join(t, NULL);
+    munmap(low, PAGE);
+}
+
 int main(void) {
     static char page[PAGE];
     pthread_t t[8];
@@ -57,6 +78,7 @@ int main(void) {
         memset(page, 'a' + i, PAGE);
         if (write(s_file, page, PAGE) != PAGE) return 1;
     }
+    in_front();
     for (intptr_t i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, worker, (void*)(i * 16))) { printf("MAPS FAILED: no thread\n"); return 1; }
     /* meanwhile threads that come and go by themselves; each gives its stack back as the last thing it does */
     pthread_attr_t at;
