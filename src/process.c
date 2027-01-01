@@ -513,6 +513,7 @@ void process_destroy(process_t* p) {
      * place is taken again, and free the kernel stack of a new process. */
     const uint64_t df = irq_save();
     const int taken = p->state == PROC_UNUSED || p->dying;
+    const int tid = p->tid;
 #if !defined(MYOS_MUTATE_DOUBLE_REAP) && !defined(MYOS_MUTATE_GROUP_REUSE)
     if (!taken) p->dying = 1;
 #endif
@@ -525,6 +526,10 @@ void process_destroy(process_t* p) {
     if (p->tid != p->pid && ++s_turn % 8 == 0 && me && !me->is_kernel_task && !me->exiting && me->state == PROC_READY)
         timer_sleep(clock_ns() + 3000000);
 #endif
+    if (p->state == PROC_UNUSED || p->tid != tid) { /* cannot happen as long as only one comes this far */
+        serial_printf("[process] ASSERTION FAILED: thread %d was cleaned up twice, its place now has %d\n", tid, p->tid);
+        return;
+    }
     kmutex_assert_none_held_by(p);
     if (p->agent_id > 0) {
         if (p->group && p->group->num_threads > 1 && p->tid != p->pid) {
