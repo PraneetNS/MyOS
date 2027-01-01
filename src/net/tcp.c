@@ -122,6 +122,11 @@ static tcp_cb_t* get_or_create_tcb(socket_t* sock, int agent_id) {
     return (tcp_cb_t*) sock->inet_data;
 }
 
+/* The other side may have said that it sends nothing more (CLOSE_WAIT); it still listens */
+static int can_send(const tcp_cb_t* tcb) {
+    return tcb->state == TCP_STATE_ESTABLISHED || tcb->state == TCP_STATE_CLOSE_WAIT;
+}
+
 static int tcp_send_segment(socket_t* sock, uint8_t flags, uint32_t seq, uint32_t ack, const void* data, uint32_t len) {
     if (!sock) return -1;
 
@@ -377,7 +382,7 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
         cf = irq_save();
         int cur_state = (sock->inet_data == tcb) ? tcb->state : TCP_STATE_CLOSED;
         irq_restore(cf);
-        if (cur_state == TCP_STATE_ESTABLISHED) {
+        if (cur_state == TCP_STATE_ESTABLISHED || cur_state == TCP_STATE_CLOSE_WAIT) {
             sock->state = SS_CONNECTED;
             kmutex_unlock(&sock->lock);
             return 0;
@@ -443,7 +448,7 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
     }
 
     cf = irq_save();
-    int established = (tcb->state == TCP_STATE_ESTABLISHED);
+    int established = can_send(tcb); /* the other side can have said already that it sends nothing more */
     irq_restore(cf);
     if (!established) {
         kmutex_unlock(&sock->lock);
@@ -453,11 +458,6 @@ static int tcp_connect(socket_t* sock, const struct sockaddr* addr, uint32_t add
     sock->state = SS_CONNECTED;
     kmutex_unlock(&sock->lock);
     return 0;
-}
-
-/* The other side may have said that it sends nothing more (CLOSE_WAIT); it still listens */
-static int can_send(const tcp_cb_t* tcb) {
-    return tcb->state == TCP_STATE_ESTABLISHED || tcb->state == TCP_STATE_CLOSE_WAIT;
 }
 
 static int tcp_send(socket_t* sock, const void* buf, uint32_t len, int flags) {
