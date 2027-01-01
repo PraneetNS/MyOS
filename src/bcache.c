@@ -4,6 +4,8 @@
 #include "paging.h"
 #include "kheap.h"
 #include "kmutex.h"
+#include "scheduler.h"
+#include "process.h"
 #include "serial.h"
 #include "vga.h"
 #include "io.h"
@@ -517,15 +519,15 @@ int bcache_read(uint32_t lba, uint8_t* out) {
     return bcache_read_sectors(lba, 1, out);
 }
 
-/* Writes all that waits, in the order of the disk. The caller holds the lock. */
-static int write_dirty(void) {
-    kmutex_begin_long_op(&bcache_mutex);
+/* Puts all that waits into the order of the disk, so that neighbours go out together. The caller holds the lock. */
+static void sort_dirty(void) {
     uint32_t ndirty = 0;
     for (uint32_t i = 0; i < s_ndirty; i++) {
         const int32_t slot = (int32_t)s_dirty_slots[i];
         if (meta(slot)->valid && meta(slot)->dirty) s_dirty_slots[ndirty++] = (uint32_t)slot;
         else meta(slot)->listed = 0;
     }
+    s_ndirty = ndirty;
 
     /* Shell sort dirty slots by ascending LBA so adjacent dirty sectors coalesce into 128KB DMA writes */
     for (uint32_t gap = ndirty / 2; gap > 0; gap /= 2) {
@@ -540,39 +542,45 @@ static int write_dirty(void) {
             s_dirty_slots[j] = tmp;
         }
     }
+}
 
-    int err = 0;
-    uint32_t kept = 0;
+/*
+ * Writes the first blocks of the list, each with those that follow it on the disk. Only a few requests, because
+ * everybody else waits for the lock meanwhile: all at once took up to four seconds. Returns how many entries of the
+ * list are done, or -1 if the disk did not take one.
+ */
+static int write_some(uint32_t requests) {
+    static int32_t run_slots[BLKDEV_MAX_SECTORS];
     uint32_t max_req = blkdev_max_sectors();
     if (max_req > BLKDEV_MAX_SECTORS) max_req = BLKDEV_MAX_SECTORS;
-
-    uint32_t idx = 0;
-    while (idx < ndirty) {
-        uint32_t start_lba = meta(s_dirty_slots[idx])->lba;
-        uint32_t run = 1;
-        while (idx + run < ndirty && run < max_req) {
-            if (meta(s_dirty_slots[idx + run])->lba != start_lba + run) break;
-            run++;
-        }
-        for (uint32_t k = 0; k < run; k++) {
-            memcpy(s_io_buf + k * BCACHE_BLOCK_SIZE,
-                   slot_data((int32_t)s_dirty_slots[idx + k]),
-                   BCACHE_BLOCK_SIZE);
-        }
-        if (blkdev_write(start_lba, run, s_io_buf) != 0) {
-            err = -1;
-            for (uint32_t k = 0; k < run; k++) s_dirty_slots[kept++] = s_dirty_slots[idx + k]; /* tried again next time */
-        } else {
-            for (uint32_t k = 0; k < run; k++) {
-                meta(s_dirty_slots[idx + k])->dirty = 0;
-                meta(s_dirty_slots[idx + k])->listed = 0;
+    kmutex_begin_long_op(&bcache_mutex);
+    uint32_t done = 0;
+    int err = 0;
+    for (; done < s_ndirty && requests; done++) {
+        const int32_t slot = (int32_t)s_dirty_slots[done];
+        if (meta(slot)->valid && meta(slot)->dirty) {
+            const uint32_t lba = meta(slot)->lba;
+            uint32_t run = 0;
+            while (run < max_req) {
+                const uint64_t f = irq_save();
+                const int32_t next = run ? find_slot(lba + run) : slot;
+                irq_restore(f);
+                if (next < 0 || !meta(next)->dirty) break;
+                memcpy(s_io_buf + run * BCACHE_BLOCK_SIZE, slot_data(next), BCACHE_BLOCK_SIZE);
+                run_slots[run++] = next;
             }
+            if (blkdev_write(lba, run, s_io_buf) != 0) { /* stays in the list */
+                err = 1;
+                break;
+            }
+            for (uint32_t k = 0; k < run; k++) meta(run_slots[k])->dirty = 0;
+            requests--;
         }
-        idx += run;
+        meta(slot)->listed = 0;
     }
-
-    s_ndirty = kept;
-    return err;
+    s_ndirty -= done;
+    for (uint32_t i = 0; i < s_ndirty; i++) s_dirty_slots[i] = s_dirty_slots[i + done];
+    return err ? -1 : (int)done;
 }
 
 int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
@@ -610,7 +618,7 @@ int bcache_write_sectors(uint32_t lba, uint32_t count, const uint8_t* in) {
     }
 
     if (s_ndirty >= DIRTY_MAX) {
-        write_dirty();
+        write_some(8);
         if (s_ndirty >= DIRTY_MAX) { /* the disk takes nothing any more */
             kmutex_unlock(&bcache_mutex);
             return -1;
@@ -653,9 +661,20 @@ int bcache_sync(void) {
     if (!s_io_buf) return 0;
 
     fat16_sync_fsinfo();
+    int err = 0;
     kmutex_lock(&bcache_mutex);
-    int err = write_dirty();
-    kmutex_end_long_op(&bcache_mutex);
+    sort_dirty();
+    /* What gets dirty from now on is behind these in the list and can wait for the next time */
+    for (int left = (int)s_ndirty; left > 0 && !err;) {
+        const int done = write_some(16);
+        if (done < 0) err = -1;
+        left = done > 0 ? left - done : 0; /* 0: others have written the rest meanwhile */
+        kmutex_unlock(&bcache_mutex);
+        /* Let those who wait go first, unless this process is ending: it would not come back */
+        process_t* const me = scheduler_is_started() ? scheduler_current() : NULL;
+        if (left > 0 && me && me->state == PROC_READY && !me->exiting && !in_interrupt()) scheduler_yield();
+        kmutex_lock(&bcache_mutex);
+    }
     kmutex_unlock(&bcache_mutex);
 
     /* Everything is handed over; now the disk makes it permanent, which can take seconds. Without
