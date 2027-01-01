@@ -101,6 +101,18 @@ static const syscall_policy_entry_t s_syscall_table[] = {
     { SYS_CHOWN,       "chown",       sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP,     PROF_FS_RW },
     { __NR_lchown,     "lchown",      sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP,     PROF_FS_RW },
     { __NR_fchownat,   "fchownat",    sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP,     PROF_FS_RW },
+    { __NR_setxattr, "setxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RW },
+    { __NR_lsetxattr, "lsetxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RW },
+    { __NR_fsetxattr, "fsetxattr", sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK, PROF_FS_RW },
+    { __NR_getxattr, "getxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RO },
+    { __NR_lgetxattr, "lgetxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RO },
+    { __NR_fgetxattr, "fgetxattr", sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK, PROF_FS_RO },
+    { __NR_listxattr, "listxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RO },
+    { __NR_llistxattr, "llistxattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RO },
+    { __NR_flistxattr, "flistxattr", sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK, PROF_FS_RO },
+    { __NR_removexattr, "removexattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RW },
+    { __NR_lremovexattr, "lremovexattr", sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP, PROF_FS_RW },
+    { __NR_fremovexattr, "fremovexattr", sc_handle_fs_fd, SC_CLASS_FS_FD, SC_HOOK_FD_CHECK, PROF_FS_RW },
     { SYS_UTIMENSAT,   "utimensat",   sc_handle_fs_path, SC_CLASS_FS_PATH, SC_HOOK_FS_CANON | SC_HOOK_FS_CAP,     PROF_FS_RW },
 
     /* === PROC: Process lifecycle, exec, credentials, isolation === */

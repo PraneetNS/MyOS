@@ -208,6 +208,85 @@ static void touch(const char* dir) {
     OK(sum != 0);
 }
 
+static long sys(long n, long a, long b, long c, long d, long e) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    return r;
+}
+enum { SETX = 188, LSETX, FSETX, GETX, LGETX, FGETX, LISTX, LLISTX, FLISTX, REMX, LREMX, FREMX };
+
+static void attr(const char* dir, int again) {
+    struct stat st;
+    char buf[2048], names[600];
+    const long NOW = 0x3FFFFFFF, OMIT = 0x3FFFFFFE;
+    int fd = file(dir, "attr", again ? O_RDWR : O_RDWR | O_CREAT | O_TRUNC);
+    const long p = (long)s_path;
+    if (!again) {
+        long t[4] = { 1000000000, 123456789, 1100000000, 987654321 };
+        OK(sys(92, p, 1000, 100, 0, 0) == 0 && stat(s_path, &st) == 0 && st.st_uid == 1000 && st.st_gid == 100);
+        OK(sys(93, fd, -1, 200, 0, 0) == 0 && stat(s_path, &st) == 0 && st.st_uid == 1000 && st.st_gid == 200);
+        OK(write(fd, "data", 4) == 4); /* its time must not win over the one that is set now */
+        OK(sys(280, -100, p, (long)t, 0, 0) == 0 && stat(s_path, &st) == 0);
+        OK(st.st_atime == 1000000000 && st.st_mtime == 1100000000);
+        long o[4] = { 0, NOW, 0, OMIT };
+        OK(sys(280, fd, 0, (long)o, 0, 0) == 0 && fstat(fd, &st) == 0 && st.st_atime > 1100000000 && st.st_mtime == 1100000000);
+        long bad[4] = { 0, 1000000000, 0, 0 };
+        OK(sys(280, fd, 0, (long)bad, 0, 0) == -EINVAL);
+        OK(sys(GETX, p, (long)"user.a", 0, 0, 0) == -61);
+        OK(sys(SETX, p, (long)"user.a", (long)"hello", 5, 2) == -61 && sys(SETX, p, (long)"user.a", (long)"hello", 5, 1) == 0);
+        OK(sys(SETX, p, (long)"user.a", (long)"hallo", 5, 1) == -EEXIST && sys(FSETX, fd, (long)"user.empty", 0, 0, 0) == 0);
+        memset(buf, 'v', sizeof(buf));
+        OK(sys(SETX, p, (long)"trusted.long", (long)buf, 1800, 0) == 0 && sys(SETX, p, (long)"user.b", (long)buf, 70000, 0) == -E2BIG);
+        for (int i = 0; i < 20; i++) {
+            snprintf(names, sizeof(names), "user.n%d", i);
+            OK(sys(SETX, p, (long)names, (long)&i, 4, 0) == 0);
+        }
+        OK(sys(FREMX, fd, (long)"user.n3", 0, 0, 0) == 0 && sys(REMX, p, (long)"user.n3", 0, 0, 0) == -61);
+    }
+    OK(stat(s_path, &st) == 0 && st.st_uid == 1000 && st.st_gid == 200 && st.st_mtime == 1100000000 && st.st_size == 4);
+    OK(sys(GETX, p, (long)"user.a", 0, 0, 0) == 5 && sys(GETX, p, (long)"user.a", (long)buf, 3, 0) == -ERANGE);
+    OK(sys(FGETX, fd, (long)"user.a", (long)buf, 100, 0) == 5 && memcmp(buf, "hello", 5) == 0);
+    OK(sys(GETX, p, (long)"user.empty", (long)buf, 100, 0) == 0 && sys(GETX, p, (long)"trusted.long", (long)buf, 2048, 0) == 1800);
+    long n = sys(LISTX, p, (long)names, sizeof(names), 0, 0), count = 0;
+    OK(n > 0 && n == sys(FLISTX, fd, 0, 0, 0, 0) && sys(LISTX, p, (long)names, 5, 0, 0) == -ERANGE);
+    OK(sys(LISTX, p, (long)names, sizeof(names), 0, 0) == n);
+    for (long i = 0; i < n; i += (long)strlen(names + i) + 1) count++;
+    OK(count == 22);
+    unsigned long f[15];
+    OK(sys(138, fd, (long)f, 0, 0, 0) == 0 && f[2] == 400 * 256 && f[4] < f[3] && f[3] < f[2]);
+    close(fd);
+}
+
+/* In an agent: attributes of its own, but no owners and no names of the system */
+static void agent_attr(const char* dir) {
+    int fd = file(dir, "own", O_RDWR | O_CREAT);
+    OK(sys(SETX, (long)s_path, (long)"user.x", (long)"1", 1, 0) == 0);
+    OK(sys(SETX, (long)s_path, (long)"security.flow", (long)"1", 1, 0) == -EPERM && sys(FREMX, fd, (long)"trusted.x", 0, 0, 0) == -EPERM);
+    OK(sys(92, (long)s_path, 7, 7, 0, 0) == -EPERM && sys(93, fd, 7, -1, 0, 0) == -EPERM && sys(93, fd, 0, 0, 0, 0) == 0);
+    OK(sys(SETX, (long)"/mnt/e/attr", (long)"user.x", (long)"1", 1, 0) == -EACCES && sys(GETX, (long)"/mnt/e/attr", (long)"user.a", 0, 0, 0) == -EACCES);
+}
+
+/* Many files, each renamed when it is complete, and never a sync: until the power goes */
+static void storm(const char* dir) {
+    char to[256];
+    for (int i = 0;; i++) {
+        int fd = file(dir, "new", O_WRONLY | O_CREAT | O_TRUNC);
+        memset(s_buf, 'A' + i % 26, 6000);
+        OK(write(fd, s_buf, 6000) == 6000);
+        close(fd);
+        snprintf(to, sizeof(to), "%s/f%d", dir, i % 4000);
+        OK(rename(s_path, to) == 0);
+        /* Names alone fill tree nodes too: so commits also come while contents are still unwritten */
+        for (int k = 0; k < 3; k++) {
+            snprintf(to, sizeof(to), "a-long-name-without-any-contents-%0100d-%d", i % 4000, k);
+            close(file(dir, to, O_WRONLY | O_CREAT));
+        }
+        if (i % 500 == 0) printf("STORM %d\n", i), fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
     const char *part = argv[1], *dir = argv[2];
@@ -215,6 +294,10 @@ int main(int argc, char** argv) {
     else if (!strcmp(part, "big")) big(dir, (uint32_t)atoi(argv[3]));
     else if (!strcmp(part, "full")) full(dir);
     else if (!strcmp(part, "touch")) touch(dir);
+    else if (!strcmp(part, "attr")) attr(dir, 0);
+    else if (!strcmp(part, "attrs")) attr(dir, 1);
+    else if (!strcmp(part, "agent")) agent_attr(dir);
+    else if (!strcmp(part, "storm")) storm(dir);
     else if (!strcmp(part, "after")) after(dir);
     else sync_part(dir, !strcmp(part, "synced"));
     printf("PAGES PASSED: %s\n", part);

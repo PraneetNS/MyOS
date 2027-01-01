@@ -17,7 +17,7 @@
 #include "../paging.h"
 #include "../pmm.h"
 #include "../process.h"
-#include "../rtc.h"
+#include "../clock.h"
 #include "../scheduler.h"
 #include "../serial.h"
 #include "../timer.h"
@@ -131,7 +131,8 @@ static int dev_flush(void* ctx) {
 }
 
 static mf_time_t time_now(void) {
-    mf_time_t t = { rtc_get_epoch(), 0, 0 };
+    const uint64_t ns = clock_ns();
+    mf_time_t t = { (int64_t)(clock_real_sec() + ns / NS_PER_SEC), (uint32_t)(ns % NS_PER_SEC), 0 };
     return t;
 }
 
@@ -750,6 +751,93 @@ static int myfs_chmod(vnode_t* vn, uint32_t mode) {
     return rc;
 }
 
+static int myfs_chown(vnode_t* vn, uint32_t uid, uint32_t gid) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    mf_inode_t i;
+    i.uid = uid;
+    i.gid = gid;
+    lock(m);
+    int rc = mf_setattr(m->fs, m->sub, f->ino, &i, (uid != 0xFFFFFFFFU ? MF_SET_UID : 0) | (gid != 0xFFFFFFFFU ? MF_SET_GID : 0));
+    unlock(m);
+    return rc;
+}
+
+static int myfs_utimens(vnode_t* vn, const struct timespec times[2]) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    mf_inode_t i;
+    mf_time_t t[2];
+    for (int k = 0; k < 2; k++) {
+        t[k] = time_now();
+        if (times[k].tv_nsec == UTIME_NOW) continue;
+        t[k].sec = times[k].tv_sec;
+        t[k].nsec = (uint32_t)times[k].tv_nsec;
+    }
+    i.atime = t[0];
+    i.mtime = t[1];
+    const uint32_t what = (times[0].tv_nsec != UTIME_OMIT ? MF_SET_ATIME : 0) | (times[1].tv_nsec != UTIME_OMIT ? MF_SET_MTIME : 0);
+    if (!what) return 0;
+    lock(m);
+    int rc = mf_setattr(m->fs, m->sub, f->ino, &i, what);
+    if (rc == 0 && (what & MF_SET_MTIME)) f->mtime = t[1]; /* writing back must not change it again */
+    unlock(m);
+    return rc;
+}
+
+static int myfs_getxattr(vnode_t* vn, const char* name, void* value, uint32_t size) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    lock(m);
+    int rc = mf_getxattr(m->fs, m->sub, f->ino, name, value, size);
+    unlock(m);
+    return rc;
+}
+
+static int myfs_setxattr(vnode_t* vn, const char* name, const void* value, uint32_t size, int flags) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    lock(m);
+    int rc = flags ? mf_getxattr(m->fs, m->sub, f->ino, name, 0, 0) : 0;
+    if (flags & XATTR_CREATE) rc = rc >= 0 ? -EEXIST : rc == -ENODATA ? 0 : rc;
+    if (rc >= 0) rc = value ? mf_setxattr(m->fs, m->sub, f->ino, name, value, size) : mf_removexattr(m->fs, m->sub, f->ino, name);
+    unlock(m);
+    return rc;
+}
+
+static int myfs_listxattr(vnode_t* vn, char* names, uint32_t size) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    char name[MF_NAME_MAX + 1];
+    uint64_t pos = 0;
+    uint32_t sum = 0;
+    int rc;
+    lock(m);
+    while ((rc = mf_listxattr(m->fs, m->sub, f->ino, &pos, name)) == 1) {
+        const uint32_t n = (uint32_t)strlen(name) + 1;
+        if (size && sum + n > size) {
+            rc = -ERANGE;
+            break;
+        }
+        if (size) memcpy(names + sum, name, n);
+        sum += n;
+    }
+    unlock(m);
+    return rc < 0 ? rc : (int)sum;
+}
+
+static int myfs_statfs(vnode_t* vn, uint64_t blocks[3]) {
+    mount_t* m = ((file_t*)vn->fs_data)->m;
+    lock(m);
+    /* What is freed comes back with the next commits, so it counts as free */
+    const int64_t free = (int64_t)m->fs->super.free - (int64_t)m->fs->promised;
+    blocks[0] = m->fs->super.blocks;
+    blocks[1] = free > 0 ? (uint64_t)free : 0;
+    blocks[2] = free > (int64_t)m->fs->reserve ? (uint64_t)free - m->fs->reserve : 0;
+    unlock(m);
+    return 0;
+}
+
 static int myfs_stat(vnode_t* vn, struct stat* st) {
     file_t* f = vn->fs_data;
     mount_t* m = f->m;
@@ -786,7 +874,8 @@ static const struct fs_ops myfs_ops = {
     .lookup = myfs_lookup, .read = myfs_read, .write = myfs_write, .create = myfs_create, .mkdir = myfs_mkdir,
     .unlink = myfs_unlink, .rmdir = myfs_rmdir, .rename = myfs_rename, .readdir = myfs_readdir, .truncate = myfs_truncate,
     .stat = myfs_stat, .cleanup = myfs_cleanup, .symlink = myfs_symlink, .link = myfs_link, .chmod = myfs_chmod,
-    .map_shared = myfs_map_shared,
+    .map_shared = myfs_map_shared, .chown = myfs_chown, .utimens = myfs_utimens, .statfs = myfs_statfs,
+    .getxattr = myfs_getxattr, .setxattr = myfs_setxattr, .listxattr = myfs_listxattr,
 };
 
 /* ---- mounting ------------------------------------------------------------ */

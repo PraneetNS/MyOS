@@ -3,7 +3,7 @@
 
     hwtest_myfs_vm.py             random operations against a model, ordinary programs, 8 power cuts
     hwtest_myfs_vm.py --kills N   only the power cuts, N of them
-    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory
+    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory, renames
 
 A power cut is a QEMU that gets killed while operations run. Afterwards the disk must pass the check
 without repair, and hold exactly what the model has after one of the operations: one that is not older
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -183,8 +184,12 @@ def pages(t):
         # More than fits into memory, written and changed through a mapping
         vm.check("/home/pagetest.elf big /mnt/e 160", "PAGES PASSED: big", timeout=100)
         vm.check("/home/pagetest.elf full /mnt/e", "PAGES PASSED: full", timeout=100)
+        vm.check("/home/pagetest.elf attr /mnt/e", "PAGES PASSED: attr", timeout=60)
         vm.check("umount /mnt/e ; mount", absent=("/mnt/e",))
-        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf after /mnt/e", "PAGES PASSED: after", timeout=60)
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf attrs /mnt/e", "PAGES PASSED: attrs")
+        vm.run("mkdir /mnt/e/a ; agentctl create a --fs-read /home --fs-read /mnt/e/a --fs-write /mnt/e/a --exec /")
+        vm.check("agentctl run 1 /home/pagetest.elf agent /mnt/e/a", "PAGES PASSED: agent")
+        vm.check("/home/pagetest.elf after /mnt/e", "PAGES PASSED: after", timeout=60)
         # Synced through a mapping, then the power goes
         vm.check("/home/pagetest.elf sync /mnt/e", "PAGES PASSED: sync", timeout=60)
         healthy(vm)
@@ -214,6 +219,31 @@ def memory(t):
         healthy(vm)
         vm.poweroff()
     return "memory"
+
+
+def renames(t):
+    """Files that are written, closed and renamed, without a sync: after a power cut each is whole or not there.
+    So many that the core commits by itself, not only every 5 seconds."""
+    def one(seed):
+        image = t.image(f"ren{seed}", 200)
+        with KernelVM({"/home/pagetest.elf": f"{t.work}/pagetest.elf"}, extra=nvme(image), mem="40M") as vm:
+            vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+            vm.vm.send_line("/home/pagetest.elf storm /mnt/e")
+            if vm.vm.wait_for(f"STORM {5000 + 1500 * seed}", timeout=60 * SLOW) is None:
+                raise AssertionError("no storm:\n" + vm.console[-1500:])
+            time.sleep(0.1 * seed)
+            vm.vm.proc.kill()
+            vm.vm.proc.wait()
+            healthy(vm)
+        t.check(image)
+        files = [x for x in t.tree(image) if x.split(" ")[1].startswith("/f")]
+        bad = [x for x in files if x.split(" ", 4)[4] not in whole]
+        if bad or len(files) < 100:
+            raise AssertionError(f"{len(bad)} of {len(files)} files are not whole: {bad[:3]}")
+        return len(files)
+    whole = {f"6000 {zlib.crc32(bytes([65 + k]) * 6000):08x}" for k in range(26)}
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        return f"renames: {list(pool.map(one, range(1, 7)))} files, all whole"
 
 
 def repair(t):
@@ -288,7 +318,7 @@ def power_cut(t, seed):
 
 def main():
     kills = int(sys.argv[sys.argv.index("--kills") + 1]) if "--kills" in sys.argv else 0
-    parts = (operations, programs, damage, repair, pages, memory)
+    parts = (operations, programs, damage, repair, pages, memory, renames)
     if "--only" in sys.argv:
         name = sys.argv[sys.argv.index("--only") + 1]
         with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
