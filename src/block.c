@@ -108,7 +108,7 @@ void block_release(block_device_t* dev) {
 
 /* One request to a driver, with its trace points. The boot disk has its own in blkdev.c. */
 static int request(block_device_t* d, uint64_t lba, uint32_t count, void* rbuf, const void* wbuf) {
-    if (d == &s_boot) return d->read(d, lba, count, rbuf);
+    if (d == &s_boot) return wbuf ? d->write(d, lba, count, wbuf) : d->read(d, lba, count, rbuf);
     TRACE(TR_BLOCK, EV_BLOCK, lba, count | (uint64_t)(wbuf != 0) << 32);
     int rc = wbuf ? d->write(d, lba, count, wbuf) : d->read(d, lba, count, rbuf);
     TRACE(TR_BLOCK, EV_BLOCK_END, lba, rc);
@@ -168,6 +168,33 @@ static void drop_page(block_device_t* d, uint64_t page) {
         }
 }
 
+/* Whole pages past the cache, in requests as large as the disk takes. The device lock is held. Returns the bytes
+ * that are done; 0: this way is not possible. */
+static uint32_t bulk(block_device_t* d, uint64_t off, uint8_t* rbuf, const uint8_t* wbuf, uint32_t len, int* rc) {
+    if (off % BLOCK_PAGE || len < 2 * BLOCK_PAGE || d->max_sectors < 16) return 0;
+    if (!d->bulk) {
+        const uint32_t frames = (d->max_sectors < 256 ? d->max_sectors : 256) / 8;
+        uint64_t phys = pmm_alloc_contiguous_frames(frames);
+        if (!phys) return 0;
+        if (phys + frames * BLOCK_PAGE > 1ULL << 32) { /* not every controller reaches it */
+            pmm_free_contiguous_frames(phys, frames);
+            return 0;
+        }
+        d->bulk = P2V(phys);
+        d->bulk_frames = frames;
+    }
+    uint32_t n = len / BLOCK_PAGE;
+    if (n > d->bulk_frames) n = d->bulk_frames;
+    const uint64_t page = off / BLOCK_PAGE;
+    if (wbuf) {
+        memcpy(d->bulk, wbuf, n * BLOCK_PAGE);
+        for (uint32_t i = 0; i < n; i++) drop_page(d, page + i);
+    }
+    *rc = request(d, page * 8, n * 8, wbuf ? 0 : d->bulk, wbuf ? d->bulk : 0);
+    if (rbuf && *rc == 0) memcpy(rbuf, d->bulk, n * BLOCK_PAGE);
+    return n * BLOCK_PAGE;
+}
+
 static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint8_t* wbuf, uint32_t len) {
     if (!dev) return -ENODEV;
     uint64_t size = dev->sectors * BLOCK_SECTOR;
@@ -185,6 +212,14 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
         if (dev->gone) { /* the cache must not hide it */
             rc = -EIO;
             break;
+        }
+        const uint32_t many = bulk(dev, off, rbuf, wbuf, len, &rc);
+        if (many) {
+            if (rbuf) rbuf += many;
+            else wbuf += many;
+            off += many;
+            len -= many;
+            continue;
         }
         uint64_t page = off / BLOCK_PAGE;
         uint32_t at = (uint32_t)(off % BLOCK_PAGE), n = BLOCK_PAGE - at;
@@ -231,6 +266,38 @@ int block_flush(block_device_t* dev) {
     kmutex_lock(&dev->lock);
     kmutex_begin_long_op(&dev->lock);
     int rc = dev->flush(dev);
+    kmutex_end_long_op(&dev->lock);
+    kmutex_unlock(&dev->lock);
+    return rc;
+}
+
+int block_can_discard(const block_device_t* dev) {
+    return (dev->parent ? dev->parent : dev)->discard != 0;
+}
+
+int block_discard(block_device_t* dev, uint64_t offset, uint64_t len) {
+    const uint64_t size = dev->sectors * BLOCK_SECTOR;
+    if (offset > size || len > size - offset) return -EINVAL;
+    if (dev->read_only) return -EROFS;
+    if (dev->parent) {
+        offset += dev->start * BLOCK_SECTOR;
+        dev = dev->parent;
+    }
+    if (!dev->discard) return -EOPNOTSUPP;
+    if (offset % BLOCK_PAGE || len % BLOCK_PAGE) return -EINVAL;
+    int rc = 0;
+    kmutex_lock(&dev->lock);
+    kmutex_begin_long_op(&dev->lock);
+    for (int i = 0; dev->cache && i < BLOCK_CACHE_PAGES; i++) {
+        const uint64_t page = dev->cache->slot[i].page;
+        if (page >= offset / BLOCK_PAGE && page < (offset + len) / BLOCK_PAGE) drop_page(dev, page);
+    }
+    while (len > 0 && rc == 0) {
+        const uint64_t n = len < 1U << 30 ? len : 1U << 30;
+        rc = dev->gone ? -EIO : dev->discard(dev, offset / BLOCK_SECTOR, (uint32_t)(n / BLOCK_SECTOR));
+        offset += n;
+        len -= n;
+    }
     kmutex_end_long_op(&dev->lock);
     kmutex_unlock(&dev->lock);
     return rc;
@@ -441,6 +508,25 @@ int block_unregister(block_device_t* dev) {
 static int boot_read(block_device_t* dev, uint64_t lba, uint32_t count, void* buf) {
     (void)dev;
     return blkdev_read(lba, count, buf);
+}
+
+static int boot_write(block_device_t* dev, uint64_t lba, uint32_t count, const void* buf) {
+    (void)dev;
+    return blkdev_write(lba, count, buf);
+}
+
+static int boot_flush(block_device_t* dev) {
+    (void)dev;
+    return blkdev_flush();
+}
+
+void block_take_boot_disk(const block_device_t* root) {
+    if ((root->parent ? root->parent : root) != &s_boot || blkdev_is_read_only()) return;
+    s_boot.write = boot_write;
+    s_boot.flush = boot_flush;
+    s_boot.max_sectors = blkdev_max_sectors();
+    for (block_device_t* d = s_devices; d; d = d->next)
+        if (d == &s_boot || d->parent == &s_boot) d->read_only = 0;
 }
 
 void block_init(void) {

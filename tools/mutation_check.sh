@@ -257,6 +257,26 @@ rm -f "$LOG_FILE"
 touch src/net/tcp.c src/net/ethernet.c
 make -j"$(nproc)" > /dev/null 2>&1
 
+# MyFS in the kernel: a page that is written through a mapping after a commit, memory given back too early, a commit
+# without the contents that programs have written, mappings of files that are open for reading only, free file
+# pages for agents, a page that goes although a program waits for a word in it
+for entry in MMAP_LOST:pages PAGE_DIRTY:pages PAGE_FUTEX:pages MMAP_RIGHTS:pages COMMIT_ORDER:renames MEM_CACHED:memory; do
+    IFS=: read -r name part <<< "$entry"
+    touch src/fs/pagecache.c src/vma.c src/pmm.c src/myfs/myfs_commit.c
+    make EXTRA_CFLAGS="-DMYOS_MUTATE_$name" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    if python3 tools/hwtest_myfs_vm.py --only "$part" > "$LOG_FILE" 2>&1 || ! grep -qE "PAGES FAILED|files are not whole|missing 'BUDGET EXCEEDED" "$LOG_FILE"; then
+        echo "$name FAIL: the MyFS test ($part) did not notice it"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    else
+        echo "$name PASS: $(grep -m1 -oE "PAGES FAILED.*|[0-9]+ of [0-9]+ files are not whole|missing 'BUDGET EXCEEDED" "$LOG_FILE" | cut -c1-100)"
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/fs/pagecache.c src/vma.c src/pmm.c src/myfs/myfs_commit.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 bash tools/test_flow_mutants.sh || ALL_MUTANTS_PASSED=0
 python3 tools/hwtest_myfs.py --bugs || ALL_MUTANTS_PASSED=0
 

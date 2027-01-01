@@ -28,6 +28,7 @@
 #include "kmutex.h"
 #include "stress.h"
 #include "bcache.h"
+#include "pagecache.h"
 #include "trace.h"
 
 static vnode_t proc_root_vnode;
@@ -184,7 +185,7 @@ static int proc_meminfo_read(vnode_t* vn, uint64_t offset64, uint8_t* buf, uint3
     append_str(text, &pos, sizeof(text), " kB\nMemFree:        ");
     append_uint(text, &pos, sizeof(text), free_kb);
     append_str(text, &pos, sizeof(text), " kB\nCached:         ");
-    append_uint(text, &pos, sizeof(text), bcache_reclaimable() * 4U);
+    append_uint(text, &pos, sizeof(text), (bcache_reclaimable() + pagecache_reclaimable()) * 4U);
     append_str(text, &pos, sizeof(text), " kB\nFramesTotal:    ");
     append_uint(text, &pos, sizeof(text), total_frames);
     append_str(text, &pos, sizeof(text), "\nFramesFree:     ");

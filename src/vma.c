@@ -404,6 +404,11 @@ int vma_unmap_range(process_t* proc, uint64_t start, uint64_t len) {
     return 0;
 }
 
+/* Is this a shared mapping whose file system wants to know of the first write to a page? */
+int vma_maps_cache(const vma_t* v) {
+    return v && (v->flags & VMA_FLAG_SHARED) && v->file && v->file->ops && v->file->ops->map_shared;
+}
+
 static void sync_pte(process_t* proc, uint64_t va, uint32_t vprot) {
     address_space_t* as = &proc->as;
     uint64_t pml4_idx = (va >> 39) & 0x1FFULL;
@@ -431,6 +436,8 @@ static void sync_pte(process_t* proc, uint64_t va, uint32_t vprot) {
             vma_t* v = vma_find(proc, va);
             if (pmm_refcount(frame_phys) > 1 && !(v && (v->flags & (VMA_FLAG_SHARED | VMA_FLAG_DEVICE)))) {
                 cow_bit = PTE_COW;
+            } else if (vma_maps_cache(v)) {
+                /* stays read-only: the first write tells the file system */
             } else {
                 new_flags |= PAGE_WRITE;
             }
@@ -483,6 +490,9 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
         }
         irq_restore(cf);
         if (!v || (vflags & VMA_FLAG_GOING)) return -ENOMEM;
+#ifndef MYOS_MUTATE_MMAP_RIGHTS
+        if ((prot & 0x2) && (vflags & VMA_FLAG_NOWRITE)) return -EACCES;
+#endif
         if ((prot & 0x2) && (vflags & VMA_FLAG_VDSO)) return -EACCES;
         /* Inside an agent, adding PROT_EXEC to a file-backed VMA requires CAP_EXEC */
         if ((prot & 0x4) && proc->agent_id > 0 && (vflags & VMA_FLAG_FILE)) {
@@ -509,7 +519,7 @@ int vma_mprotect(process_t* proc, uint64_t start, uint64_t len, int prot) {
     for (vma_t* v = vma_head(proc); v; v = v->next) {
         if (v->start < start || v->end > end || (v->flags & VMA_FLAG_GOING)) continue;
         /* Another thread may have put something else there since the check above */
-        if ((prot & 0x2) && (v->flags & VMA_FLAG_VDSO)) continue;
+        if ((prot & 0x2) && (v->flags & (VMA_FLAG_VDSO | VMA_FLAG_NOWRITE))) continue;
         v->prot = vprot;
         v->file_id = 0; /* its pages may differ from the file from now on */
     }

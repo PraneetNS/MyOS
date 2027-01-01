@@ -11,6 +11,7 @@
  *   myfs_commit.c mount, mkfs, commit, snapshots
  *   myfs_file.c   files, folders, attributes
  *   myfs_check.c  is the structure consistent?
+ *   myfs_scrub.c  read everything while it is in use; tell the disk what is free
  */
 
 #include <stddef.h>
@@ -34,6 +35,7 @@ typedef struct {
     int (*write)(void* ctx, uint64_t block, uint32_t count, const void* buf);
     int (*flush)(void* ctx);
     mf_time_t (*now)(void* ctx);
+    int (*discard)(void* ctx, uint64_t block, uint32_t count); /* optional: nobody needs these any more */
 } mf_dev_t;
 
 /* ---- state ---- */
@@ -69,6 +71,11 @@ typedef struct mf_fs {
     int broken;             /* a change could not be finished: nothing is written any more */
     int changed;            /* the running operation has changed something */
     int committing;
+    /* For a caller that keeps data in memory: blocks that it will still write, and the function that writes all of
+     * them. It runs before each commit, so that no commit has only a part of what was done until then. */
+    uint64_t promised;
+    int (*write_back)(struct mf_fs* fs);
+    int writing_back;
     mf_super_t super;       /* the state being made; gen is that of the next commit */
     mf_super_t old[2];      /* the last two on the disk; gen 0: there is none */
     uint32_t reserve;
@@ -93,6 +100,7 @@ typedef struct mf_fs {
 #define MF_BUG_NO_FLUSH     2U
 #define MF_BUG_IN_PLACE     4U
 #define MF_BUG_EARLY_REUSE  8U
+#define MF_BUG_TRIM         16U
 
 /* ---- commit.c ---- */
 
@@ -104,6 +112,9 @@ int mf_mount(const mf_dev_t* dev, uint32_t flags, mf_fs_t** out);
 /* Without a commit: what was not committed is lost */
 void mf_unmount(mf_fs_t* fs);
 int mf_commit(mf_fs_t* fs);
+
+/* Commits until what was freed can be used: at most twice */
+int mf_settle(mf_fs_t* fs);
 
 int mf_sub_get(mf_fs_t* fs, uint64_t id, mf_sub_t** out);
 int mf_sub_find(mf_fs_t* fs, const char* name, uint64_t* id);
@@ -164,6 +175,14 @@ int mf_check(mf_fs_t* fs, int with_data);
  * lost; then nothing was written. Unmount it afterwards. */
 int mf_repair(mf_fs_t* fs);
 
+/* ---- scrub.c ---- */
+
+typedef struct { uint64_t part, sub, index; mf_key_t key; uint64_t blocks, bad; } mf_scrub_t;
+/* Start with zeros. Reads about `blocks` blocks of the last commit. 1: call it again, 0: that was all */
+int mf_scrub(mf_fs_t* fs, mf_scrub_t* s, uint32_t blocks);
+/* Discards the free blocks in `parts` parts of 1020 blocks from *part on. 1: there are more */
+int mf_trim(mf_fs_t* fs, uint64_t* part, uint32_t parts, uint64_t* blocks);
+
 /* ---- between the files ---- */
 
 uint32_t mf_crc(const void* data, uint32_t len);
@@ -179,6 +198,7 @@ void mf_list_add(mf_buf_t* head, mf_buf_t* b);
 void mf_list_del(mf_buf_t* b);
 int mf_read_refs(mf_fs_t* fs, const mf_ptr_t* p, int level, uint64_t index, mf_buf_t** out);
 int mf_read_node(mf_fs_t* fs, const mf_ptr_t* p, int level, mf_buf_t** out);
+int mf_node_ok(const mf_fs_t* fs, const mf_buf_t* b, const mf_ptr_t* p, int level);
 void mf_make_clean(mf_fs_t* fs, mf_buf_t* b);
 /* 1: found. 0: not, the path shows where it would be. With cow, all nodes on the path may be changed. */
 int mf_search(mf_fs_t* fs, mf_tree_t t, mf_key_t key, int cow, mf_path_t* p);
@@ -215,6 +235,8 @@ int mf_alloc(mf_fs_t* fs, uint32_t want, uint64_t* block, uint32_t* got);
 int mf_ref_add(mf_fs_t* fs, uint64_t block, uint32_t count);
 /* 1 if the count of the block is 0 now */
 int mf_ref_drop(mf_fs_t* fs, uint64_t block);
+/* For each block of a part whether it is in use now or in one of the two states on the disk */
+int mf_used_counts(mf_fs_t* fs, uint64_t part, uint32_t used[]);
 int mf_ref_count(mf_fs_t* fs, uint64_t block, uint32_t* count);
 int mf_refs_buf(mf_fs_t* fs, const mf_super_t* from, int level, uint64_t index, mf_buf_t** out); /* 0 in *out: all zero */
 int mf_refs_change(mf_fs_t* fs, int level, uint64_t index, mf_buf_t** out);

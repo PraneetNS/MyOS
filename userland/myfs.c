@@ -1,5 +1,5 @@
 /*
- * myfs - make, check and look at MyFS file systems that are not mounted.
+ * myfs - make, check and look at MyFS file systems. Some of it also works on a mounted one, in MyOS only.
  * The same source is built for MyOS (build.sh) and for the build machine (tools/build_myfs_tool.sh).
  * Called as mkfs.myfs or fsck.myfs, it does only that.
  */
@@ -12,7 +12,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include "../src/myfs/myfs_core.h"
+#include "../src/myfs/myfs_ioctl.h"
 
 #define PATH_SIZE 4096
 
@@ -225,6 +227,36 @@ static int tree(const char* path, const char* name) {
     return rc == 0 ? 0 : complain(path, rc);
 }
 
+/* A file of this machine into the top folder of a disk that is not mounted */
+static int put(const char* path, const char* from, const char* name) {
+    static unsigned char buf[65536];
+    int fd;
+    mf_dev_t dev;
+    mf_fs_t* fs;
+    mf_sub_t* s;
+    uint64_t ino, at = 0;
+    const int in = open(from, O_RDONLY);
+    if (in < 0) return complain(from, -errno);
+    if (open_disk(path, 1, &fd, &dev)) return 1;
+    int rc = mf_mount(&dev, 0, &fs);
+    if (rc != 0) return complain(path, rc);
+    rc = mf_sub_get(fs, 1, &s);
+    if (rc == 0) rc = mf_create(fs, s, MF_ROOT_INO, name, 0100755, 0, 0, 0, &ino);
+    while (rc == 0) {
+        const ssize_t n = read(in, buf, sizeof(buf));
+        if (n == 0) break;
+        const int64_t done = n < 0 ? -errno : mf_write(fs, s, ino, at, buf, (uint32_t)n);
+        if (done != n) rc = done < 0 ? (int)done : -ENOSPC;
+        at += (uint64_t)n;
+    }
+    if (rc == 0) rc = mf_commit(fs);
+    if (rc == 0) rc = disk_flush(&fd);
+    mf_unmount(fs);
+    close(fd);
+    close(in);
+    return rc == 0 ? 0 : complain(path, rc);
+}
+
 /* what: 0 snapshot (cannot be changed), 1 clone, 2 delete */
 static int subvolume(const char* path, int what, const char* from, const char* name) {
     int fd;
@@ -249,14 +281,69 @@ static int subvolume(const char* path, int what, const char* from, const char* n
     return rc == 0 ? 0 : complain(path, rc);
 }
 
+/* ---- a mounted file system, named by any folder on it ---- */
+
+static int folder_call(int fd, const char* path, unsigned long what, void* arg) {
+    const int rc = ioctl(fd, what, arg);
+    if (rc < 0) fprintf(stderr, "myfs: %s: %s\n", path, errno == ENOTTY ? "is not on a mounted MyFS" : errno == EOPNOTSUPP ? "the disk does not support it" : strerror(errno));
+    return rc;
+}
+
+static int in_folder(const char* path, const char* cmd, const char* from, const char* name) {
+    int rc = -1;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "myfs: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    if (strcmp(cmd, "info") == 0) {
+        myfs_info_arg_t a;
+        memset(&a, 0, sizeof(a));
+        rc = folder_call(fd, path, MYFS_IOC_INFO, &a);
+        if (rc == 0) printf("size %llu MB, free %llu MB, commit %llu, damaged blocks found %llu\n", (unsigned long long)(a.blocks >> 8),
+                            (unsigned long long)(a.free >> 8), (unsigned long long)a.commit, (unsigned long long)a.errors);
+        if (rc == 0) do {
+            printf("%llu %s: %llu KB, new %llu KB%s\n", (unsigned long long)a.id, a.name, (unsigned long long)a.used * 4,
+                   (unsigned long long)a.fresh * 4, a.flags & MF_SUB_READONLY ? ", read-only" : "");
+        } while (ioctl(fd, MYFS_IOC_INFO, &a) == 0);
+    } else if (strcmp(cmd, "scrub") == 0) {
+        myfs_scrub_arg_t a;
+        memset(&a, 0, sizeof(a));
+        while ((rc = folder_call(fd, path, MYFS_IOC_SCRUB, &a)) == 1) {}
+        if (rc == 0) printf("%s: %llu blocks read, %llu damaged\n", path, (unsigned long long)a.blocks, (unsigned long long)a.bad);
+        if (rc == 0 && a.bad) rc = 1;
+    } else if (strcmp(cmd, "trim") == 0) {
+        myfs_trim_arg_t a = { 0, 0 };
+        while ((rc = folder_call(fd, path, MYFS_IOC_TRIM, &a)) == 1) {}
+        if (rc == 0) printf("%s: %llu MB are given back to the disk\n", path, (unsigned long long)(a.blocks >> 8));
+    } else {
+        myfs_snapshot_arg_t a;
+        memset(&a, 0, sizeof(a));
+        if (strlen(name) >= sizeof(a.name) || (from && strlen(from) >= sizeof(a.from))) {
+            fprintf(stderr, "myfs: the name is too long\n");
+        } else {
+            strcpy(a.name, name);
+            if (from) strcpy(a.from, from);
+            a.flags = strcmp(cmd, "snapshot") == 0;
+            rc = folder_call(fd, path, from ? MYFS_IOC_SNAPSHOT : MYFS_IOC_DELETE, &a);
+        }
+    }
+    close(fd);
+    return rc != 0;
+}
+
 static int usage(void) {
     fprintf(stderr, "Usage: myfs mkfs [-f] DISK                 make a file system; -f: also if the disk is not empty\n"
                     "       myfs check [-n|-y] DISK             look for damage; -n: not in the contents of files; -y: repair\n"
                     "       myfs info DISK                      size, free space, subvolumes\n"
                     "       myfs tree DISK [NAME]               all files with their checksums\n"
+                    "       myfs put DISK FILE NAME             copy a file into its top folder\n"
                     "       myfs snapshot|clone DISK FROM NAME  a copy that cannot, or can, be changed\n"
                     "       myfs delete DISK NAME               delete a snapshot or clone\n"
-                    "DISK is a disk like /dev/sda1 or an image file, and must not be mounted.\n"
+                    "       myfs scrub FOLDER                   read everything and compare the checksums, while it is in use\n"
+                    "       myfs trim FOLDER                    tell an SSD which blocks are free\n"
+                    "DISK is a disk like /dev/sda1 or an image file, and must not be mounted. For info, snapshot, clone and\n"
+                    "delete it can also be a folder on a mounted MyFS.\n"
                     "Mount a snapshot with: mount -t myfs -o subvol=NAME DISK FOLDER\n");
     return 2;
 }
@@ -274,6 +361,12 @@ int main(int argc, char** argv) {
     const int left = argc - at;
     if (left < 1 || argv[at][0] == '-') return usage();
     const char* disk = argv[at];
+    struct stat st;
+    if (!flag && stat(disk, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (left == 1 && (!strcmp(cmd, "info") || !strcmp(cmd, "scrub") || !strcmp(cmd, "trim"))) return in_folder(disk, cmd, 0, 0);
+        if (left == 3 && (!strcmp(cmd, "snapshot") || !strcmp(cmd, "clone"))) return in_folder(disk, cmd, argv[at + 1], argv[at + 2]);
+        if (left == 2 && !strcmp(cmd, "delete")) return in_folder(disk, cmd, 0, argv[at + 1]);
+    }
     if (is_mounted(disk)) {
         fprintf(stderr, "myfs: %s is mounted\n", disk);
         return 1;
@@ -283,6 +376,7 @@ int main(int argc, char** argv) {
     if (flag) return usage();
     if (strcmp(cmd, "info") == 0 && left == 1) return info(disk);
     if (strcmp(cmd, "tree") == 0 && left <= 2) return tree(disk, left == 2 ? argv[at + 1] : "root");
+    if (strcmp(cmd, "put") == 0 && left == 3) return put(disk, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "snapshot") == 0 && left == 3) return subvolume(disk, 0, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "clone") == 0 && left == 3) return subvolume(disk, 1, argv[at + 1], argv[at + 2]);
     if (strcmp(cmd, "delete") == 0 && left == 2) return subvolume(disk, 2, argv[at + 1], 0);

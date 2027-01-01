@@ -73,6 +73,12 @@ static void free_waiter(futex_waiter_t* w) {
     }
 }
 
+int futex_waits_in(uint64_t frame_phys) {
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++)
+        if (waiter_pool[i].active && waiter_pool[i].phys_addr && (waiter_pool[i].phys_addr & ~0xFFFULL) == frame_phys) return 1;
+    return 0;
+}
+
 static inline uint64_t futex_resolve_shared_phys(process_t* cur, int op, uint32_t* uaddr) {
     if (!cur || (op & FUTEX_PRIVATE_FLAG)) return 0;
     const uint64_t f = irq_save();

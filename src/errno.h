@@ -79,4 +79,5 @@
 #define EDQUOT          122
 #define ECANCELED       125
 
+#define ENODATA         61
 #endif

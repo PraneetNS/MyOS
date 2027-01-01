@@ -239,7 +239,7 @@ Signatures and checksums are checked before anything is installed, and an interr
 | | |
 |:---|:---|
 | **Shell** | Pipes, redirection, background jobs, variables. `help` lists the built-in commands. For loops and scripts use `ash` |
-| **Files** | `ls cat cp mv rm mkdir rmdir touch head tail grep sort uniq wc diff tee hexdump edit mount umount sync` |
+| **Files** | `ls cat cp mv rm mkdir rmdir touch head tail grep sort uniq wc diff tee hexdump edit mount umount sync myfs myos-install` |
 | **System** | `ps top free uptime kill date time uname poweroff reboot` |
 | **Network** | `netctl ifconfig dhcp ping nslookup netstat nc wget` |
 | **AI** | `ask agentctl agentrun agentd undoctl memctl modelctl intentctl` |
@@ -371,7 +371,7 @@ There is no Wi-Fi, Bluetooth, GPU acceleration, battery or sleep support.
 
 | Access | Types |
 |:---|:---|
-| Read and write | FAT16, FAT32 (the system disk), ext2, exFAT, tmpfs, overlay |
+| Read and write | FAT32 (the system disk of a release), FAT16, [MyFS](docs/myfs.md), ext2, exFAT, tmpfs, overlay |
 | Read only | ext3, ext4, ISO 9660, SquashFS (gzip), Minix, cramfs, romfs |
 | Virtual | procfs, devfs |
 
@@ -381,7 +381,17 @@ mount /home/backup.img /mnt       image files work too
 umount /mnt
 ```
 
-Files can be up to 4 GB. The limits of each driver, and how to write your own, are in [docs/drivers.md](docs/drivers.md).
+### MyFS
+
+MyFS is the file system of MyOS itself: copy-on-write, with a checksum for every block, snapshots that take no time, owners, permissions and attributes. After a power cut it has exactly the state after one of the operations, without a repair. `myos-install` puts MyOS with MyFS on a disk of its own, which then starts through BIOS or UEFI:
+
+```
+myos-install /dev/nvme0n1         overwrites the whole disk, after a question
+myfs snapshot / root before       keep the present state of all files
+myfs scrub /                      read everything and compare the checksums
+```
+
+Files on FAT can be up to 4 GB. The limits of each driver, and how to write your own, are in [docs/drivers.md](docs/drivers.md).
 
 ## Networking
 
@@ -505,11 +515,11 @@ GitHub builds MyOS and runs a shorter set for each pull request into `main`, and
 
 - Tested only in QEMU, never on a real computer
 - One processor core, and one user
-- The system disk is FAT: no owners and no permissions. Symbolic links are small files that only MyOS understands
+- The system disk of a release is FAT: no owners and no permissions, and symbolic links are small files that only MyOS understands. With MyFS they are stored, but permissions are not enforced yet
 - No glibc, so most ready-made Linux desktop programs do not run
 - No web browser, IPv6 or Wi-Fi
 - DHCP addresses are not renewed
-- After a power cut the FAT disk may need a check with `fsck.fat`
+- After a power cut a FAT disk may need a check with `fsck.fat`; MyFS does not
 - The ATA driver sees only the first 512 MB of a disk; use virtio, SATA or NVMe for the 4 GB image
 
 ## Source layout

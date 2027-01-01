@@ -224,6 +224,7 @@ int blkdev_flush(void) {
 const char* blkdev_name(void) { return s_active_ops.name ? s_active_ops.name : "none"; }
 uint64_t blkdev_capacity_sectors(void) { return s_active_ops.capacity_sectors; }
 uint32_t blkdev_max_sectors(void) { return s_active_ops.max_sectors; }
+int blkdev_is_read_only(void) { return s_active_ops.read_only || !s_active_ops.write; }
 int blkdev_is_virtio(void) { return s_is_virtio; }
 int blkdev_is_dma(void) { return s_is_dma; }
 

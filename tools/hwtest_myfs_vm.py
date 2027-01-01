@@ -3,6 +3,7 @@
 
     hwtest_myfs_vm.py             random operations against a model, ordinary programs, 8 power cuts
     hwtest_myfs_vm.py --kills N   only the power cuts, N of them
+    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory, renames, live
 
 A power cut is a QEMU that gets killed while operations run. Afterwards the disk must pass the check
 without repair, and hold exactly what the model has after one of the operations: one that is not older
@@ -17,11 +18,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ext_model import Model, compare, random_ops, sh  # noqa: E402
-from kernel_vm import SLOW, KernelVM  # noqa: E402
+from kernel_vm import SLOW, KernelVM, readable  # noqa: E402
 
 BAD_WORDS = ("PAGE FAULT", "PANIC", "ASSERTION", "wrong checksum", "Nothing more is written", "could not be written", "WARNING: mutex 'myfs'")
 
@@ -47,6 +49,7 @@ class Tools:
         self.work, self.host = work, f"{work}/myfs"
         sh("bash", f"{HERE}/build_myfs_tool.sh", self.host)
         sh(f"{HERE}/myos-gcc", "-O2", f"{HERE}/ext_ops.c", "-o", f"{work}/ops.elf")
+        sh(f"{HERE}/myos-gcc", "-O2", f"{HERE}/pagetest.c", "-o", f"{work}/pagetest.elf")
 
     def image(self, name, mb):
         path = f"{self.work}/{name}.img"
@@ -171,6 +174,126 @@ def damage(t):
     return "damage"
 
 
+def pages(t):
+    """read, write and shared mappings see the same pages, and all of it reaches the disk"""
+    image = t.image("pages", 400)
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf"}
+    with KernelVM(files, extra=nvme(image), mem="96M") as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf map /mnt/e", "PAGES PASSED: map", timeout=60)
+        # More than fits into memory, written and changed through a mapping
+        vm.check("/home/pagetest.elf big /mnt/e 160", "PAGES PASSED: big", timeout=100)
+        vm.check("/home/pagetest.elf touch /mnt/e ; /home/pagetest.elf all /mnt/e 150", "PAGES PASSED: touch", "PAGES PASSED: all", timeout=100)
+        vm.check("/home/pagetest.elf wait /mnt/e", "PAGES PASSED: wait", timeout=100)
+        vm.check("/home/pagetest.elf full /mnt/e", "PAGES PASSED: full", timeout=100)
+        vm.check("/home/pagetest.elf attr /mnt/e", "PAGES PASSED: attr", timeout=60)
+        vm.check("umount /mnt/e ; mount", "devfs /dev", absent=("/mnt/e myfs",))
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf attrs /mnt/e", "PAGES PASSED: attrs")
+        vm.run("mkdir /mnt/e/a ; agentctl create a --fs-read /home --fs-read /mnt/e/a --fs-write /mnt/e/a --exec /")
+        vm.check("agentctl run 1 /home/pagetest.elf agent /mnt/e/a", "PAGES PASSED: agent")
+        vm.check("/home/pagetest.elf after /mnt/e", "PAGES PASSED: after", timeout=60)
+        # Synced through a mapping, then the power goes
+        vm.check("/home/pagetest.elf sync /mnt/e", "PAGES PASSED: sync", timeout=60)
+        healthy(vm)
+        vm.vm.proc.kill()
+        vm.vm.proc.wait()
+    t.check(image)
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf synced /mnt/e", "PAGES PASSED: synced")
+        healthy(vm)
+        vm.poweroff()
+    return "pages"
+
+
+def memory(t):
+    """An agent pays for the file pages that it maps, and gets no more of them than its budget allows"""
+    image = t.image("mem", 100)
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf"}
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf big /mnt/e 40", "PAGES PASSED: big", timeout=60)
+        vm.run("agentctl create small --fs-read / --fs-write /mnt/e --exec / --mem 8192 --procs 4")
+        vm.check("agentctl run 1 /home/pagetest.elf touch /mnt/e", "BUDGET EXCEEDED: mem pages", absent=("PAGES PASSED",), timeout=60)
+        # What it had is given back
+        vm.run("agentctl create large --fs-read / --fs-write /mnt/e --exec / --mem 12000 --procs 4")
+        vm.check("agentctl run 2 /home/pagetest.elf touch /mnt/e ; agentctl run 2 /home/pagetest.elf touch /mnt/e ; echo 'E'ND", "PAGES PASSED: touch", "END", timeout=60)
+        # The agent pays, another program has the same pages, the agent is killed: nobody pays, and its place is free again
+        vm.run("agentctl create third --fs-read / --exec / --mem 12000 --procs 4 ; agentctl run 3 /home/pagetest.elf hold /mnt/e &")
+        vm.run("sleep 2 ; /home/pagetest.elf hold /mnt/e &")
+        vm.check("sleep 2 ; agentctl status 3 ; agentctl kill 3 ; sleep 1", "Killed")
+        out = vm.run("agentctl status 3")
+        if not re.search(r"MemPages:\s+0\b", out) or vm.console.count("PAGES HELD") != 2:
+            raise AssertionError("after the end of the agent:\n" + readable(out))
+        healthy(vm)
+        vm.poweroff()
+    return "memory"
+
+
+def renames(t):
+    """Files that are written, closed and renamed, without a sync: after a power cut each is whole or not there.
+    So many that the core commits by itself, not only every 5 seconds."""
+    def one(seed):
+        image = t.image(f"ren{seed}", 200)
+        with KernelVM({"/home/pagetest.elf": f"{t.work}/pagetest.elf"}, extra=nvme(image), mem="40M") as vm:
+            vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+            vm.vm.send_line("/home/pagetest.elf storm /mnt/e")
+            if vm.vm.wait_for(f"STORM {1500 + 500 * seed}", timeout=60 * SLOW) is None:
+                raise AssertionError("no storm:\n" + vm.console[-1500:])
+            time.sleep(0.1 * seed)
+            vm.vm.proc.kill()
+            vm.vm.proc.wait()
+            healthy(vm)
+        t.check(image)
+        files = [x for x in t.tree(image) if x.split(" ")[1].startswith("/f")]
+        bad = [x for x in files if x.split(" ", 4)[4] not in whole]
+        if bad or len(files) < 100:
+            raise AssertionError(f"{len(bad)} of {len(files)} files are not whole: {bad[:3]}")
+        return len(files)
+    whole = {f"6000 {zlib.crc32(bytes([65 + k]) * 6000):08x}" for k in range(26)}
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        return f"renames: {list(pool.map(one, range(1, 7)))} files, all whole"
+
+
+def live(t):
+    """Scrub, snapshots and discard on a mounted disk that programs write to"""
+    image = t.image("live", 300)
+    marker = b"FINDME+" * 3000
+    with open(f"{t.work}/marker", "wb") as f:
+        f.write(marker)
+    drive = ["-drive", f"if=none,id=n1,file={image},format=raw,discard=unmap,detect-zeroes=off", "-device", "nvme,drive=n1,serial=1"]
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf", "/home/marker": f"{t.work}/marker"}
+    with KernelVM(files, extra=drive, mem="96M") as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mkdir /mnt/s ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf big /mnt/e 60 ; cp /home/marker /mnt/e/bad ; sync", "PAGES PASSED", timeout=60)
+        # The copy has what was written until then, also what no commit has written yet
+        vm.check("echo one > /mnt/e/f ; myfs snapshot /mnt/e root before ; echo two > /mnt/e/f ; myfs clone /mnt/e before work ; myfs info /mnt/e",
+                 "before", "read-only", "work", "damaged blocks found 0")
+        vm.check("myfs snapshot /mnt/e root before ; echo RC=$?", "RC=1")
+        vm.check("myfs delete /mnt/e root ; echo RC=$?", "busy", "RC=1")
+        vm.check("myfs snapshot /home root x ; echo RC=$?", "is not on a mounted MyFS", "RC=1")
+        # While others write
+        vm.check("/home/pagetest.elf big /mnt/e 50 & myfs scrub /mnt/e ; myfs scrub /mnt/e ; wait ; echo 'D'ONE", " 0 damaged", "DONE", timeout=90)
+        vm.check("agentctl create a --fs-read / --exec / ; agentctl run 1 /bin/myfs scrub /mnt/e", "Not owner", absent=("blocks read",))
+        full = os.stat(image).st_blocks * 512 >> 20
+        vm.check("rm /mnt/e/big ; myfs delete /mnt/e before ; sleep 2 ; myfs delete /mnt/e work ; sleep 3 ; sync ; sync ; sync ; myfs trim /mnt/e", "MB are given back", timeout=60)
+        left = os.stat(image).st_blocks * 512 >> 20
+        if left > 20 or full < 60:
+            raise AssertionError(f"discard: {full} MB were in use on the host, and {left} MB still are")
+        with open(image, "r+b") as f:
+            data = f.read()
+            f.seek(data.index(marker[:4096]) + 5)
+            f.write(b"X")
+        vm.check("myfs scrub /mnt/e ; echo RC=$? ; myfs info /mnt/e", "in the contents of inode", ", 1 damaged", "RC=1", "damaged blocks found 1", absent=("before", "work"))
+        vm.check("cat /mnt/e/f ; rm /mnt/e/bad ; umount /mnt/e ; myfs check /dev/nvme0n1", "two", "no problems")
+        for word in ("PAGE FAULT", "PANIC", "WARNING: mutex 'myfs'"):
+            if word in vm.console:
+                raise AssertionError(vm.console[-3000:])
+        vm.poweroff()
+    t.check(image)
+    return f"live: {full} MB on the host, {left} MB after the discard"
+
+
 def repair(t):
     """All of the reference table is damaged: the program makes it again, and the files are all there"""
     image, m = t.image("fix", 40), new_model()
@@ -243,10 +366,20 @@ def power_cut(t, seed):
 
 def main():
     kills = int(sys.argv[sys.argv.index("--kills") + 1]) if "--kills" in sys.argv else 0
+    parts = (operations, programs, damage, repair, pages, memory, renames, live)
+    if "--only" in sys.argv:
+        name = sys.argv[sys.argv.index("--only") + 1]
+        with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
+            try:
+                print("passed:", {f.__name__: f for f in parts}[name](Tools(work)))
+            except AssertionError as e:
+                print(f"FAILED: {e}")
+                return 1
+        return 0
     with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
         t = Tools(work)
         with concurrent.futures.ThreadPoolExecutor(6 if kills else 2) as pool:
-            jobs = [] if kills else [pool.submit(f, t) for f in (operations, programs, damage, repair)]
+            jobs = [] if kills else [pool.submit(f, t) for f in parts]
             cuts = [pool.submit(power_cut, t, s) for s in range(1, (kills or 8) + 1)]
             bad = 0
             for j in jobs + cuts:

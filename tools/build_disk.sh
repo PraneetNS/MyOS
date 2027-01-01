@@ -158,6 +158,15 @@ fi
 echo "Building userland..."
 bash userland/build.sh
 
+if [ -f isodir/boot/myos.bin ] && command -v grub-mkimage >/dev/null 2>&1 && [ -f /usr/lib/grub/i386-pc/boot.img ]; then
+    echo "Kernel and boot loader for myos-install (/boot)..."
+    BOOTDIR="$(mktemp -d)"
+    bash tools/build_boot.sh "$BOOTDIR"
+    mmd -i "$IMAGE" "::/boot" || true
+    mcopy -o -i "$IMAGE" "$BOOTDIR"/* "::/boot/"
+    rm -rf "$BOOTDIR"
+fi
+
 echo "Copying userland executables..."
 for elf in userland/*.elf; do
     if [ -f "$elf" ]; then

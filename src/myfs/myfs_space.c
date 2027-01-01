@@ -173,6 +173,19 @@ int mf_alloc(mf_fs_t* fs, uint32_t want, uint64_t* block, uint32_t* got) {
     return 0;
 }
 
+int mf_used_counts(mf_fs_t* fs, uint64_t part, uint32_t used[]) {
+    memset(used, 0, MF_COUNTS * sizeof(*used));
+    for (int i = 0; i < (fs->test_flags & MF_BUG_TRIM ? 1 : 3); i++) {
+        mf_buf_t *changed = i == 0 ? changed_part(fs, 0, part) : 0, *b = 0;
+        int rc = changed ? 0 : mf_refs_buf(fs, &fs->old[i == 2], 0, part, &b);
+        if (rc != 0) return rc;
+        const uint32_t* c = changed ? counts(changed) : b ? counts(b) : 0;
+        for (uint32_t k = 0; c && k < MF_COUNTS; k++) used[k] |= c[k];
+        if (b) mf_buf_put(fs, b);
+    }
+    return 0;
+}
+
 /* Blocks that are free in the last state but not in the one before. Parts that both share are skipped. */
 static int compare(mf_fs_t* fs, mf_ptr_t now, mf_ptr_t was, int level, uint64_t index, uint64_t* pinned) {
     if (memcmp(&now, &was, sizeof(now)) == 0 || mf_ptr_block(&was) == 0) return 0;

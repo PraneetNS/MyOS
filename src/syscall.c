@@ -42,6 +42,7 @@
 #include "futex.h"
 #include "epoll.h"
 #include "stress.h"
+#include <string.h>
 
 #include "../libmyos/include/myos_syscalls.h"
 
@@ -560,6 +561,100 @@ static int do_sys_fstat(int fd, struct linux_stat64* u_ls) {
         }
     }
     return ret;
+}
+
+/* The file of a path whose owner, times or attributes are wanted. The caller lets go of it. */
+static int file_for_attributes(process_t* me, int dirfd, const char* path, int follow, uint32_t cap, const char* what, vnode_t** vn) {
+    int err = validate_user_string(path);
+    if (err != 0) return err;
+    const char* base_cwd = me->cwd;
+    err = resolve_dirfd_base(me, dirfd, path, &base_cwd);
+    if (err != 0) return err;
+    char canon[PATH_MAX];
+    vfs_path_canonical(path, base_cwd, canon, sizeof(canon));
+    if (me->agent_id > 0) {
+        err = agent_check_access(me, cap, canon, what);
+        if (err < 0) return err;
+    }
+    canon[0] = '\0';
+    *vn = 0;
+    err = vfs_resolve_path_ex(path, base_cwd, vn, follow, canon, sizeof(canon));
+    if (err != 0 || !*vn) return err ? err : -ENOENT;
+    if (me->agent_id > 0 && canon[0]) {
+        err = agent_check_access(me, cap, canon, what);
+        if (err < 0) {
+            vnode_unref(*vn);
+            return err;
+        }
+    }
+    return 0;
+}
+
+static int fd_for_attributes(process_t* me, int fd, uint32_t cap, const char* what, vnode_t** vn) {
+    if (fd < 0 || fd >= MAX_FDS || !me->fds[fd]) return -EBADF;
+    open_file_t* of = me->fds[fd];
+    if (of->type != OPEN_FILE_VNODE || !of->vnode) return -EOPNOTSUPP;
+    if (me->agent_id > 0) {
+        if (!of->path[0]) return -EACCES;
+        int err = agent_check_access(me, cap, of->path, what);
+        if (err < 0) return err;
+    }
+    *vn = of->vnode;
+    vnode_ref(*vn);
+    return 0;
+}
+
+static int change_owner(process_t* me, vnode_t* vn, uint32_t uid, uint32_t gid) {
+    if (!vn->ops || !vn->ops->chown || (uid == 0xFFFFFFFFU && gid == 0xFFFFFFFFU)) return 0; /* as before: no owners there */
+    struct stat st;
+    if (me->agent_id > 0) { /* only to what it is already */
+        int rc = vfs_stat(vn, &st);
+        if (rc != 0) return rc;
+        return (uid == 0xFFFFFFFFU || uid == st.st_uid) && (gid == 0xFFFFFFFFU || gid == st.st_gid) ? 0 : -EPERM;
+    }
+    return vn->ops->chown(vn, uid, gid);
+}
+
+static int change_times(vnode_t* vn, const struct timespec* utimes) {
+    struct timespec t[2] = { { 0, UTIME_NOW }, { 0, UTIME_NOW } };
+    if (utimes && copy_from_user(t, utimes, sizeof(t)) != 0) return -EFAULT;
+    for (int i = 0; i < 2; i++)
+        if (t[i].tv_nsec != UTIME_NOW && t[i].tv_nsec != UTIME_OMIT && (t[i].tv_nsec < 0 || t[i].tv_nsec >= (int64_t)NS_PER_SEC)) return -EINVAL;
+    return vn->ops && vn->ops->utimens ? vn->ops->utimens(vn, t) : 0;
+}
+
+/* getxattr and its relatives: an access to one file whose attributes are in `vn` */
+static int64_t attributes(process_t* me, vnode_t* vn, int what, const char* uname, void* uvalue, uint64_t size, int flags) {
+    enum { SET, GET, LIST, REMOVE };
+    char name[XATTR_NAME_MAX + 1];
+    if (what != LIST) {
+        int err = validate_user_string(uname);
+        if (err != 0) return err;
+        size_t n = 0;
+        do {
+            if (n > XATTR_NAME_MAX) return -ERANGE;
+            if (copy_from_user(&name[n], uname + n, 1) != 0) return -EFAULT;
+        } while (name[n++]);
+        if (n == 1) return -ERANGE;
+        /* Other names will hold what the system says about a file */
+        if (me->agent_id > 0 && (what == SET || what == REMOVE) && strncmp(name, "user.", 5) != 0) return -EPERM;
+    }
+    if (!vn->ops || !vn->ops->getxattr) return what == LIST ? 0 : -EOPNOTSUPP;
+    if (what == SET && (flags & ~(XATTR_CREATE | XATTR_REPLACE))) return -EINVAL;
+    if (what == SET && size > XATTR_SIZE_MAX) return -E2BIG;
+    if (what == REMOVE) return vn->ops->setxattr(vn, name, NULL, 0, 0);
+    if (size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    uint8_t* value = kmalloc(size ? size : 1);
+    if (!value) return -ENOMEM;
+    int64_t rc;
+    if (what == SET) {
+        rc = size && copy_from_user(value, uvalue, size) != 0 ? -EFAULT : vn->ops->setxattr(vn, name, value, (uint32_t)size, flags);
+    } else {
+        rc = what == GET ? vn->ops->getxattr(vn, name, value, (uint32_t)size) : vn->ops->listxattr(vn, (char*)value, (uint32_t)size);
+        if (rc > 0 && size && copy_to_user(uvalue, value, (uint64_t)rc) != 0) rc = -EFAULT;
+    }
+    kfree(value);
+    return rc;
 }
 
 static int do_sys_statat(int dirfd, const char* path, struct linux_stat64* u_ls, int flags) {
@@ -2364,8 +2459,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
             int dirfd = has_dirfd ? (int) regs->ebx : AT_FDCWD;
             const char* path = (const char*) (has_dirfd ? regs->ecx : regs->ebx);
 
-            if (regs->eax == SYS_UTIMENSAT && !path) {
-                regs->eax = 0;
+            if (regs->eax == SYS_UTIMENSAT && !path) { /* futimens */
+                vnode_t* fvn;
+                int frc = fd_for_attributes(scheduler_current(), dirfd, CAP_FS_WRITE, "utimens", &fvn);
+                if (frc == 0) {
+                    frc = change_times(fvn, (const struct timespec*) regs->edx);
+                    vnode_unref(fvn);
+                }
+                regs->eax = (uint64_t) (int64_t) (frc == -EOPNOTSUPP ? 0 : frc);
                 break;
             }
             int err = validate_user_string(path);
@@ -2385,7 +2486,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             vnode_t* vn = 0;
             char resolved_canon[PATH_MAX];
             resolved_canon[0] = '\0';
-            int ret = vfs_resolve_path_ex(path, base_cwd, &vn, (regs->eax == __NR_lchown) ? 0 : 1, resolved_canon, sizeof(resolved_canon));
+            int ret = vfs_resolve_path_ex(path, base_cwd, &vn, (regs->eax == __NR_lchown || (regs->eax == __NR_fchownat && (regs->edi & AT_SYMLINK_NOFOLLOW)) ||
+                                                                  (regs->eax == SYS_UTIMENSAT && (regs->esi & AT_SYMLINK_NOFOLLOW))) ? 0 : 1, resolved_canon, sizeof(resolved_canon));
             if (ret != 0 || !vn) {
                 regs->eax = (uint32_t) (ret ? ret : -ENOENT);
                 break;
@@ -2405,6 +2507,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 } else if (vn->ops && vn->ops->chmod) {
                     ret = vn->ops->chmod(vn, mode);
                 }
+            } else if (regs->eax == SYS_UTIMENSAT) {
+                ret = change_times(vn, (const struct timespec*) regs->edx);
+            } else if (regs->eax == __NR_fchownat) {
+                ret = change_owner(me, vn, (uint32_t) regs->edx, (uint32_t) regs->esi);
+            } else {
+                ret = change_owner(me, vn, (uint32_t) regs->ecx, (uint32_t) regs->edx);
             }
             vnode_unref(vn);
             regs->eax = (uint32_t) ret;
@@ -2431,8 +2539,52 @@ void syscall_handler_internal(struct syscall_args* regs) {
             } else if (regs->eax == SYS_FCHMOD && of->type == OPEN_FILE_VNODE && of->vnode && of->vnode->ops && of->vnode->ops->chmod) {
                 regs->eax = (uint32_t) of->vnode->ops->chmod(of->vnode, (uint32_t) regs->ecx);
                 break;
+            } else if (regs->eax == __NR_fchown && of->type == OPEN_FILE_VNODE && of->vnode) {
+                regs->eax = (uint64_t) (int64_t) change_owner(me, of->vnode, (uint32_t) regs->ecx, (uint32_t) regs->edx);
+                break;
             }
             regs->eax = 0;
+            break;
+        }
+
+        /* path: set get list remove, l...: the link itself; f...: fd */
+        case __NR_setxattr:
+        case __NR_lsetxattr:
+        case __NR_getxattr:
+        case __NR_lgetxattr:
+        case __NR_listxattr:
+        case __NR_llistxattr:
+        case __NR_removexattr:
+        case __NR_lremovexattr: {
+            process_t* me = scheduler_current();
+            const uint32_t k = (uint32_t) regs->eax - __NR_setxattr, what = k / 3;
+            const int change = what == 0 || what == 3;
+            vnode_t* vn = 0;
+            int64_t rc = file_for_attributes(me, AT_FDCWD, (const char*) regs->ebx, k % 3 == 0, change ? CAP_FS_WRITE : CAP_FS_READ, "xattr", &vn);
+            if (rc == 0) {
+                rc = what == 2 ? attributes(me, vn, 2, 0, (void*) regs->ecx, regs->edx, 0)
+                               : attributes(me, vn, (int) what, (const char*) regs->ecx, (void*) regs->edx, regs->esi, (int) regs->edi);
+                vnode_unref(vn);
+            }
+            regs->eax = (uint64_t) rc;
+            break;
+        }
+
+        case __NR_fsetxattr:
+        case __NR_fgetxattr:
+        case __NR_flistxattr:
+        case __NR_fremovexattr: {
+            process_t* me = scheduler_current();
+            const uint32_t what = ((uint32_t) regs->eax - __NR_setxattr) / 3;
+            const int change = what == 0 || what == 3;
+            vnode_t* vn = 0;
+            int64_t rc = fd_for_attributes(me, (int) regs->ebx, change ? CAP_FS_WRITE : CAP_FS_READ, "fxattr", &vn); /* me->fds[fd] */
+            if (rc == 0) {
+                rc = what == 2 ? attributes(me, vn, 2, 0, (void*) regs->ecx, regs->edx, 0)
+                               : attributes(me, vn, (int) what, (const char*) regs->ecx, (void*) regs->edx, regs->esi, (int) regs->edi);
+                vnode_unref(vn);
+            }
+            regs->eax = (uint64_t) rc;
             break;
         }
 
@@ -3234,6 +3386,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
         case __NR_fstatfs: {
             void* ubuf = (void*) regs->ecx;
             process_t* me = scheduler_current();
+            uint64_t space[3] = { 0, 0, 0 };
             if (regs->eax == __NR_statfs) {
                 const char* upath = (const char*) regs->ebx;
                 int err = validate_user_string(upath);
@@ -3254,6 +3407,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) (ret ? ret : -ENOENT);
                     break;
                 }
+                if (vn->ops && vn->ops->statfs) vn->ops->statfs(vn, space);
                 vnode_unref(vn);
 #ifndef MYOS_MUTATE_STATFS
                 if (me->agent_id > 0 && resolved_canon[0]) {
@@ -3267,6 +3421,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) -EBADF;
                     break;
                 }
+                vnode_t* vn = me->fds[fd]->type == OPEN_FILE_VNODE ? me->fds[fd]->vnode : 0;
+                if (vn && vn->ops && vn->ops->statfs) vn->ops->statfs(vn, space);
             }
             int err = validate_user_buffer(ubuf, 120, 1);
             if (err != 0) { regs->eax = (uint64_t) err; break; }
@@ -3277,6 +3433,10 @@ void syscall_handler_internal(struct syscall_args* regs) {
             kstatfs[2] = 16384;  /* f_blocks */
             kstatfs[3] = 8192;   /* f_bfree */
             kstatfs[4] = 8192;   /* f_bavail */
+            if (space[0]) { /* the file system knows; the others get made-up numbers */
+                kstatfs[0] = 0x4653794D; /* "MyFS" */
+                for (int i = 0; i < 3; i++) kstatfs[2 + i] = space[i];
+            }
             kstatfs[5] = 4096;   /* f_files */
             kstatfs[6] = 2048;   /* f_ffree */
             kstatfs[8] = 255;    /* f_namelen */
@@ -3639,8 +3799,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
 #endif
 
                 if (is_shared && !is_device) {
-                    if (!tmpfs_is_tmpfs_vnode(file)) {
-                        /* Writable MAP_SHARED on a FAT file is unsupported (-ENODEV);
+                    if (!tmpfs_is_tmpfs_vnode(file) && !(file->ops && file->ops->map_shared)) {
+                        /* Writable MAP_SHARED needs a file system with map_shared: MyFS, but not FAT (-ENODEV);
                            read-only MAP_SHARED is supported via demand paging (e.g. GGUF weights). */
                         if (prot & PROT_WRITE) {
                             regs->eax = (uint64_t) -ENODEV;
@@ -3683,6 +3843,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (is_shared) {
                 vma_flags |= VMA_FLAG_SHARED;
+                /* Nor later with mprotect */
+                if (file && !is_device && (me->fds[fd]->flags & O_ACCMODE) != O_RDWR) vma_flags |= VMA_FLAG_NOWRITE;
             }
             uint32_t vma_prot = 0;
             if (prot & PROT_READ)  vma_prot |= VMA_PROT_READ;
@@ -4386,7 +4548,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_MSYNC: {
-            regs->eax = 0;
+            if ((regs->ebx & 0xFFFu) || (regs->edx & ~7ULL) || (regs->edx & 5) == 5) {
+                regs->eax = (uint64_t) -EINVAL;
+                break;
+            }
+            /* MS_SYNC: everything, as fsync */
+            regs->eax = (regs->edx & 4) ? (uint64_t) (int64_t) filesystem_sync_all() : 0;
             break;
         }
 

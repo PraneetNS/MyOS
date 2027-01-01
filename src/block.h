@@ -41,6 +41,8 @@ typedef struct block_device {
     int (*read)(struct block_device* dev, uint64_t lba, uint32_t count, void* buf);
     int (*write)(struct block_device* dev, uint64_t lba, uint32_t count, const void* buf);
     int (*flush)(struct block_device* dev);     /* optional */
+    /* Optional: the contents of these sectors are not needed any more. Whole blocks of 4 KB. */
+    int (*discard)(struct block_device* dev, uint64_t lba, uint32_t count);
     void (*release)(struct block_device* dev);  /* optional, called by block_unregister */
 
     /* Managed by block.c */
@@ -49,6 +51,8 @@ typedef struct block_device {
     int users;                   /* mounts and open claims */
     kmutex_t lock;
     struct block_cache* cache;
+    uint8_t* bulk;               /* buffer for large requests, made when first needed */
+    uint32_t bulk_frames;
     struct block_device* next;
 } block_device_t;
 
@@ -69,6 +73,8 @@ void block_release(block_device_t* dev);
 int block_read(block_device_t* dev, uint64_t offset, void* buf, uint32_t len);
 int block_write(block_device_t* dev, uint64_t offset, const void* buf, uint32_t len);
 int block_flush(block_device_t* dev);
+int block_can_discard(const block_device_t* dev);
+int block_discard(block_device_t* dev, uint64_t offset, uint64_t len); /* whole pages; afterwards they read as anything */
 int block_flush_all(void);
 
 /*
@@ -82,6 +88,12 @@ int block_use_as_root(block_device_t* dev);
  * dropped, so that /dev/<disk> shows what is on the disk.
  */
 int block_root_io(uint64_t lba, uint32_t count, void* rbuf, const void* wbuf);
+
+/*
+ * The disk of blkdev.h is read-only here, because its FAT driver writes past this layer. If it has a MyFS root
+ * instead, this layer writes to it, and blkdev.h nobody any more.
+ */
+void block_take_boot_disk(const block_device_t* root);
 
 /* Register the boot disk; called once at start */
 void block_init(void);

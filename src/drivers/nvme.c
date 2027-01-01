@@ -39,6 +39,7 @@
 #define NVM_FLUSH          0x00
 #define NVM_WRITE          0x01
 #define NVM_READ           0x02
+#define NVM_DATASET        0x09
 
 #define QUEUE_DEPTH      16U   /* a queue is one page, so depth costs nothing here */
 #define MAX_IO_SECTORS   256U
@@ -77,6 +78,7 @@ typedef struct {
     const pci_device_t* pci;
     volatile uint32_t* regs;
     kmutex_t lock;      /* namespaces share the queues */
+    kmutex_t range_lock;
     queue_t admin, io;
     uint32_t depth;
     uint32_t ready_ms;
@@ -86,6 +88,8 @@ typedef struct {
     uint16_t next_cid;
     int index;
     int write_cache;
+    int can_discard;
+    uint64_t range_phys; /* for the list of one discard */
     int dead;
 } ctrl_t;
 
@@ -269,6 +273,24 @@ static int ns_flush(block_device_t* dev) {
     return run_io(n, &cmd, 0, FLUSH_TIMEOUT_MS);
 }
 
+static int ns_discard(block_device_t* dev, uint64_t lba, uint32_t count) {
+    ns_t* n = dev->priv;
+    command_t cmd;
+    if (count == 0 || lba >= dev->sectors || count > dev->sectors - lba || ((lba | count) & ((1U << n->shift) - 1))) return -EINVAL;
+    uint32_t* range = P2V(n->ctrl->range_phys);
+    kmutex_lock(&n->ctrl->range_lock);
+    range[0] = 0;
+    range[1] = count >> n->shift;
+    *(uint64_t*)&range[2] = lba >> n->shift;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.dw0 = NVM_DATASET;
+    cmd.prp1 = n->ctrl->range_phys;
+    cmd.cdw11 = 4; /* deallocate; cdw10 0: one range */
+    int rc = run_io(n, &cmd, 1, FLUSH_TIMEOUT_MS);
+    kmutex_unlock(&n->ctrl->range_lock);
+    return rc;
+}
+
 /* ---- detection ----------------------------------------------------------- */
 
 static uint32_t le32(const uint8_t* p) {
@@ -302,6 +324,7 @@ static int setup_namespace(ctrl_t* c, uint32_t nsid, uint64_t id_phys) {
     n->dev.read = ns_read;
     n->dev.write = ns_write;
     n->dev.flush = ns_flush;
+    if (c->can_discard) n->dev.discard = ns_discard;
     n->dev.read_only = id[99] & 1;
     int rc = block_register(&n->dev);
     if (rc != 0) kfree(n);
@@ -355,10 +378,11 @@ static int setup_controller(ctrl_t* c) {
 
 static void free_controller(ctrl_t* c) {
     give_up(c);
-    uint64_t pages[5] = { c->admin.sq_phys, c->admin.cq_phys, c->io.sq_phys, c->io.cq_phys, c->list_phys };
-    for (int i = 0; i < 5; i++)
+    uint64_t pages[6] = { c->admin.sq_phys, c->admin.cq_phys, c->io.sq_phys, c->io.cq_phys, c->list_phys, c->range_phys };
+    for (int i = 0; i < 6; i++)
         if (pages[i]) pmm_free_frame(pages[i]);
     kmutex_destroy(&c->lock);
+    kmutex_destroy(&c->range_lock);
     kfree(c);
 }
 
@@ -371,6 +395,7 @@ static void add_controller(const pci_device_t* pci) {
     c->pci = pci;
     c->index = s_controllers;
     kmutex_init(&c->lock, "nvme");
+    kmutex_init(&c->range_lock, "nvme_range");
     const uint8_t* id = P2V(id_phys);
     if (setup_controller(c) != 0 || identify(c, 1, 0, id_phys) != 0) {
         kprintf("[nvme] controller does not start\n");
@@ -382,6 +407,8 @@ static void add_controller(const pci_device_t* pci) {
     uint32_t mdts = id[77], count = le32(id + 516);
     c->max_sectors = mdts == 0 || mdts > 5 ? MAX_IO_SECTORS : 8U << mdts;
     c->write_cache = id[525] & 1;
+    c->range_phys = id[520] & 4 ? pmm_alloc_frame_low() : 0; /* dataset management */
+    c->can_discard = c->range_phys != 0;
     char model[41];
     int end = 0;
     for (int i = 0; i < 40; i++) {

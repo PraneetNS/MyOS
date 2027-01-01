@@ -12,7 +12,7 @@
  * one that was running). The model is copied at each commit, so "exactly" means every name, byte and attribute.
  * The state before that one must be whole too (mount -o rollback).
  *
- * MYFS_BUG=1,2,4,8 puts a bug into the core on purpose; then this program has to fail.
+ * MYFS_BUG=1,2,4,8,16 puts a bug into the core on purpose; then this program has to fail.
  */
 #include <algorithm>
 #include <array>
@@ -114,7 +114,13 @@ struct Disk {
         return 0;
     }
     static mf_time_t now(void* c) { return { ((Disk*)c)->clock++, 5, 0 }; }
-    mf_dev_t dev() { return { this, at.size(), read, write, flush, now }; }
+    mf_dev_t dev() { return { this, at.size(), read, write, flush, now, discard }; }
+    /* The worst that a disk may do with blocks that nobody needs */
+    static int discard(void* c, uint64_t b, uint32_t n) {
+        static const Block junk = [] { Block x; x.fill(0xDB); return x; }();
+        for (uint32_t i = 0; i < n; i++) write(c, b + i, 1, junk.data());
+        return 0;
+    }
     void start_record(uint64_t gen) {
         for (auto& p : at) { /* later writes must not change what is there now */
             arena.emplace_back();
@@ -587,8 +593,13 @@ struct Tester {
         return it->first;
     }
 
+    unsigned steps = 0;
+    uint64_t trim_at = 0;
     void step(const Mix& m) {
         touched.clear();
+        /* A part at a time, as in the kernel: others change things in between */
+        uint64_t blocks = 0;
+        if (++steps % 60 == 0 || trim_at) if (mf_trim(fs, &trim_at, 1, &blocks) != 1) trim_at = 0;
         const uint64_t vol = any_vol();
         mf_sub_t* s;
         NEED(mf_sub_get(fs, vol, &s) == 0);
@@ -839,6 +850,8 @@ static int rot(uint64_t seed) {
     t.evict_some(true);
     NEED(mf_commit(t.fs) == 0);
     must_check(t.fs, true, "before the damage");
+    mf_scrub_t whole = {};
+    NEED(mf_scrub(t.fs, &whole, ~0U) == 0 && whole.bad == 0 && whole.blocks > 0);
     std::vector<uint64_t> used;
     for (uint64_t b = MF_FIRST_DATA; b < d.at.size() - MF_SLOTS; b++) {
         uint32_t n;
@@ -862,6 +875,13 @@ static int rot(uint64_t seed) {
         int bad = mf_check(fs, true);
         if (bad == 0) fail("damage in block %llu was not found", (unsigned long long)b);
         found++;
+        /* The scrub of a mounted one has to find it too, in steps of any size, and the same number each time */
+        mf_scrub_t a = {}, c = {};
+        int rc;
+        while ((rc = mf_scrub(fs, &a, 1 + (uint32_t)rnd(40))) == 1) {}
+        NEED(rc == 0 && a.bad > 0);
+        while ((rc = mf_scrub(fs, &c, ~0U)) == 1) {}
+        NEED(rc == 0 && c.bad == a.bad);
         mf_sub_t* s;
         if (mf_sub_get(fs, 1, &s) == 0) read_all(fs, s, MF_ROOT_INO, 0);
         mf_unmount(fs);

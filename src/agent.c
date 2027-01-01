@@ -13,6 +13,7 @@
 #include "signal.h"
 #include "kheap.h"
 #include "tmpfs.h"
+#include "pagecache.h"
 #include "stress.h"
 
 static size_t kstrlen(const char* s) {
@@ -686,6 +687,7 @@ int agent_kill_kernel(int agent_id) {
             agent_kill_kernel(s_agents[i].id);
 
     tmpfs_reclaim_agent(agent_id);
+    pagecache_reclaim_agent(agent_id);
     kmutex_lock(&s_agent_lock);
     ag->reclaiming_memory = 0;
     agent_audit_log(agent_id, AUDIT_EVENT_KILL, "agent_kill");

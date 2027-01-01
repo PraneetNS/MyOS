@@ -58,7 +58,7 @@ MyOS supports native ELF64 dynamic linking via `PT_INTERP` (verified with `/lib/
 ### Not Supported (Yet)
 - **glibc `ld-linux-x86-64.so.2`** (only musl `ld-musl-x86_64.so.1` is shipped and verified).
 - **Shared library page deduplication across processes** (private file mappings demand-page per process through the block cache; a unified page cache is planned).
-- **`MAP_SHARED` writable file mappings on FAT16** (supported on `tmpfs`, returns `-ENODEV` on FAT16).
+- **`MAP_SHARED` writable file mappings on FAT** (supported on `tmpfs` and MyFS, returns `-ENODEV` on FAT).
 - **Thread-local dynamic `TLSGD` across `dlopen`** beyond musl's static/initial-exec TLS model (basic `dlopen` works; exotic `dlmopen` namespaces are unsupported).
 
 ---
@@ -220,7 +220,8 @@ During regression test suite execution (Session 23, `musltest.elf`, `busybox`, `
 | 269 | `faccessat` | Musl libc | Directory relative access check |
 | 273 | `set_robust_list`| Musl libc, POSIX threads | Robust futex list pointer registration |
 | 274 | `get_robust_list`| Musl libc, POSIX threads | Robust futex list pointer retrieval |
-| 280 | `utimensat` | Musl libc, BusyBox touch | High-resolution timestamp modification |
+| 280 | `utimensat` | Musl libc, BusyBox touch | Times with nanoseconds on MyFS; accepted without effect elsewhere |
+| 188-199 | `setxattr` ... `fremovexattr` | `setfattr`, `getfattr` | Attributes on MyFS, `EOPNOTSUPP` elsewhere. Agents may set only `user.` names |
 | 293 | `pipe2` | Musl libc | Pipe with O_CLOEXEC / O_NONBLOCK |
 | 302 | `prlimit64` | Musl libc | 64-bit resource limit control |
 | 318 | `getrandom` | Musl libc, CSPRNG | Kernel CSPRNG random bytes |

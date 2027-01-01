@@ -327,16 +327,27 @@ void kernel_main(uint64_t magic, uint64_t mb_info_addr) {
     block_init();
     filesystem_init();
     drivers_init_early();
-    blkdev_late_init(); /* the root disk may belong to one of these drivers */
-
-    if (fat16_init() == 0) {
-        const char* ftype = fat16_is_fat32() ? "fat32" : "fat16";
-        vfs_mount_type("/dev/root", "/", ftype, fat16_get_root());
-        kprintf("[ok] Mounted %s filesystem at /\n", fat16_is_fat32() ? "FAT32" : "FAT16");
-    } else {
-        kprintf("[err] FAT16 init failed, falling back to MyFS\n");
+#if !defined(MYOS_TINY)
+    int rooted = root_mount_myfs(0) == 0; /* does the command line name one? */
+#else
+    int rooted = 0;
+#endif
+    if (!rooted) {
+        blkdev_late_init(); /* the root disk may belong to one of these drivers */
+        if (fat16_init() == 0) {
+            const char* ftype = fat16_is_fat32() ? "fat32" : "fat16";
+            vfs_mount_type("/dev/root", "/", ftype, fat16_get_root());
+            kprintf("[ok] Mounted %s filesystem at /\n", fat16_is_fat32() ? "FAT32" : "FAT16");
+            rooted = 1;
+        }
+    }
+#if !defined(MYOS_TINY)
+    if (!rooted && root_mount_myfs(1) == 0) rooted = 1;
+#endif
+    if (!rooted) {
+        kprintf("[err] No disk with a root file system: neither FAT nor MyFS\n");
         fs_init();
-        vfs_mount_type("/dev/root", "/", "myfs", myfs_get_root_vnode());
+        vfs_mount_type("/dev/root", "/", "none", myfs_get_root_vnode());
     }
 
 #ifdef MYOS_STRESS

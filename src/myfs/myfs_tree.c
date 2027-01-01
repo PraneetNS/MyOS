@@ -173,7 +173,7 @@ void mf_drop_all(mf_fs_t* fs) {
 
 /* The checksum in the pointer finds damage. What is checked here in addition protects the kernel from
  * images that somebody made on purpose. */
-static int node_ok(const mf_fs_t* fs, const mf_buf_t* b, const mf_ptr_t* p, int level) {
+int mf_node_ok(const mf_fs_t* fs, const mf_buf_t* b, const mf_ptr_t* p, int level) {
     const mf_node_t* n = b->node;
     if (n->magic != MF_NODE_MAGIC || n->level != level || n->block != mf_ptr_block(p) || n->gen != mf_ptr_gen(p)) return 0;
     if (memcmp(n->uuid, fs->super.uuid, 16) != 0) return 0;
@@ -238,7 +238,7 @@ int mf_read_node(mf_fs_t* fs, const mf_ptr_t* p, int level, mf_buf_t** out) {
     int rc = read_buf(fs, p, &b);
     if (rc < 0) return rc;
     if (rc == 0) {
-        if (!node_ok(fs, b, p, level)) {
+        if (!mf_node_ok(fs, b, p, level)) {
             mf_log("myfs: block %llu is not the node it should be\n", (unsigned long long)mf_ptr_block(p));
             fs->bad_blocks++;
             buf_free(b);

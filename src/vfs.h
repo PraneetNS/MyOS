@@ -131,6 +131,14 @@ struct timezone {
     int tz_dsttime;
 };
 
+#define UTIME_NOW       0x3FFFFFFF
+#define UTIME_OMIT      0x3FFFFFFE
+#define XATTR_CREATE    1
+#define XATTR_REPLACE   2
+#define XATTR_NAME_MAX  255
+#define XATTR_SIZE_MAX  65536
+#define XATTR_LIST_MAX  65536
+
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 
@@ -153,6 +161,7 @@ struct dirent {
 
 typedef struct vnode vnode_t;
 typedef struct vma vma_t;
+struct process;
 
 #define POLLIN      0x0001
 #define POLLPRI     0x0002
@@ -194,6 +203,19 @@ struct fs_ops {
     int (*symlink)(struct vnode* dir, const char* name, const char* target); /* optional; else a MYOSLNK file */
     int (*link)(struct vnode* dir, const char* name, struct vnode* node);    /* optional hard link */
     int (*chmod)(struct vnode* node, uint32_t mode);                         /* optional */
+    /* Optional. An id of 0xFFFFFFFF stays as it is; so does a time whose tv_nsec is UTIME_OMIT, and UTIME_NOW is the
+     * time of the call. Attributes: size 0 asks for the length; flags are XATTR_CREATE and XATTR_REPLACE; a value of
+     * NULL removes; listxattr gives all names, each with its 0. */
+    int (*chown)(struct vnode* node, uint32_t uid, uint32_t gid);
+    int (*utimens)(struct vnode* node, const struct timespec times[2]);
+    int (*getxattr)(struct vnode* node, const char* name, void* value, uint32_t size);
+    int (*setxattr)(struct vnode* node, const char* name, const void* value, uint32_t size, int flags);
+    int (*listxattr)(struct vnode* node, char* names, uint32_t size);
+    /* Blocks of st_blksize: all, free, and free for programs */
+    int (*statfs)(struct vnode* node, uint64_t blocks[3]);
+    /* Optional: map the page of a file that all programs share. With `write` the program is about to change it;
+     * without, the page must be mapped so that the first write comes here again. -EFAULT: behind the end. */
+    int (*map_shared)(struct vnode* node, uint64_t offset, struct process* proc, uint64_t va, uint64_t pte_flags, int write);
 };
 
 typedef struct vnode {

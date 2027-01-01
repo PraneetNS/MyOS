@@ -28,6 +28,7 @@ int blkdev_flush(void);
 const char* blkdev_name(void);
 uint64_t blkdev_capacity_sectors(void);
 uint32_t blkdev_max_sectors(void);
+int blkdev_is_read_only(void);
 int blkdev_is_virtio(void);
 int blkdev_is_dma(void); /* large requests are cheap */
 

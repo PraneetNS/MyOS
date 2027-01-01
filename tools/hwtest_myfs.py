@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The core of MyFS on the build machine (myfstest.cpp): power cuts, random operations against a model,
-damaged blocks, a full disk. Four bugs that are put in on purpose must be found.
+damaged blocks, a full disk. Five bugs that are put in on purpose must be found.
 
     hwtest_myfs.py          a part of it, for each test run
     hwtest_myfs.py --full   at least 20,000 power cuts and 500,000 changes; takes a few minutes
-    hwtest_myfs.py --bugs   only the four bugs
+    hwtest_myfs.py --bugs   only the five bugs
 """
 
 import concurrent.futures
@@ -23,6 +23,7 @@ BUGS = (
     (2, "no flush before the superblock", ("crash", "11", "600", "300", "write"), r"wrong checksum|problems write seed|instead of 0"),
     (4, "blocks are overwritten in place", ("crash", "11", "600", "300", "write"), r"problems write seed .* after flush"),
     (8, "freed blocks are used again at once", ("crash", "11", "600", "300", "write"), r"mf_commit|problems write seed|wrong checksum"),
+    (16, "discard forgets the states on the disk", ("crash", "11", "600", "300", "write"), r"problems after a rollback|problems write seed"),
 )
 
 
