@@ -35,6 +35,13 @@ for src in *.c; do
         fi
         continue
     fi
+    if [ "$name" = "myos-install" ]; then
+        if command -v musl-gcc >/dev/null 2>&1 && { [ ! -f "$name.elf" ] || [ -n "$(find "$src" ../src/myfs -newer "$name.elf")" ]; }; then
+            musl-gcc -static -O2 -D_GNU_SOURCE -DMYFS_HOST "$src" ../src/myfs/*.c -o "$name.elf"
+            echo "Built userland/$name.elf (musl-gcc -static)"
+        fi
+        continue
+    fi
     if [ "$name" = "mpkg" ] || [ "$name" = "ssltest" ] || [ "$name" = "llama_dispatch" ]; then
         continue
     fi

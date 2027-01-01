@@ -122,6 +122,34 @@ out:
     return rc;
 }
 
+int filesystem_mount_root(block_device_t* dev, const char* type, const char* options) {
+    fs_mount_t* m = &s_mounts[0];
+    char source[24] = "/dev/";
+    filesystem_t* fs = s_types;
+    while (fs && !same(fs->name, type)) fs = fs->next;
+    if (!fs || m->used) return -EINVAL;
+    strncpy(source + 5, dev->name, sizeof(source) - 6);
+    int rc = block_claim(dev);
+    if (rc != 0) return rc;
+    rc = fs->mount(dev, options, dev->read_only, &m->state, &m->root);
+    if (rc == 0) {
+        rc = vfs_mount_type(source, "/", fs->name, m->root);
+        if (rc != 0) fs->unmount(m->state, m->root);
+    }
+    if (rc != 0) {
+        block_release(dev);
+        return rc;
+    }
+    if (dev->read_only) vfs_set_mount_flags("/", 1);
+    m->dev = dev;
+    m->fs = fs;
+    m->path[0] = '/';
+    m->path[1] = '\0';
+    m->used = 1;
+    kprintf("[ok] Mounted %s on %s at /%s\n", type, source, dev->read_only ? " (read-only)" : "");
+    return 0;
+}
+
 int filesystem_unmount(const char* target) {
     int rc = -EINVAL;
     kmutex_lock(&s_lock);

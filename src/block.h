@@ -89,6 +89,12 @@ int block_use_as_root(block_device_t* dev);
  */
 int block_root_io(uint64_t lba, uint32_t count, void* rbuf, const void* wbuf);
 
+/*
+ * The disk of blkdev.h is read-only here, because its FAT driver writes past this layer. If it has a MyFS root
+ * instead, this layer writes to it, and blkdev.h nobody any more.
+ */
+void block_take_boot_disk(const block_device_t* root);
+
 /* Register the boot disk; called once at start */
 void block_init(void);
 

@@ -42,6 +42,9 @@ void filesystem_init(void);         /* registers the built-in drivers */
 
 /* source: /dev/<name>, or a regular file, which gets a loop device. type may be NULL. */
 int filesystem_mount(const char* source, const char* target, const char* type, int read_only, const char* options);
+/* At the start of the system, before anything else is mounted */
+int filesystem_mount_root(block_device_t* dev, const char* type, const char* options);
+int root_mount_myfs(int any);       /* fs/root.c; any: also if the command line does not ask for it */
 int filesystem_unmount(const char* target);
 int filesystem_sync_all(void);
 
