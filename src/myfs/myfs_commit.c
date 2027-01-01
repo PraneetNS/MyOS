@@ -173,6 +173,12 @@ int mf_commit(mf_fs_t* fs) {
     return rc != 0 || !is_dirty(fs) ? rc : commit_now(fs);
 }
 
+int mf_settle(mf_fs_t* fs) {
+    int rc = mf_commit(fs);
+    for (int i = 0; i < 2 && rc == 0 && fs->pinned_now + fs->pinned_old > 0; i++) rc = commit_all(fs);
+    return rc;
+}
+
 static int over_quota(const mf_fs_t* fs, const mf_sub_t* s, uint64_t need) {
     const mf_subvol_item_t* i = &s->item;
     need += fs->promised;

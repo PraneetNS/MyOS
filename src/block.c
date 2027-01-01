@@ -271,6 +271,38 @@ int block_flush(block_device_t* dev) {
     return rc;
 }
 
+int block_can_discard(const block_device_t* dev) {
+    return (dev->parent ? dev->parent : dev)->discard != 0;
+}
+
+int block_discard(block_device_t* dev, uint64_t offset, uint64_t len) {
+    const uint64_t size = dev->sectors * BLOCK_SECTOR;
+    if (offset > size || len > size - offset) return -EINVAL;
+    if (dev->read_only) return -EROFS;
+    if (dev->parent) {
+        offset += dev->start * BLOCK_SECTOR;
+        dev = dev->parent;
+    }
+    if (!dev->discard) return -EOPNOTSUPP;
+    if (offset % BLOCK_PAGE || len % BLOCK_PAGE) return -EINVAL;
+    int rc = 0;
+    kmutex_lock(&dev->lock);
+    kmutex_begin_long_op(&dev->lock);
+    for (int i = 0; dev->cache && i < BLOCK_CACHE_PAGES; i++) {
+        const uint64_t page = dev->cache->slot[i].page;
+        if (page >= offset / BLOCK_PAGE && page < (offset + len) / BLOCK_PAGE) drop_page(dev, page);
+    }
+    while (len > 0 && rc == 0) {
+        const uint64_t n = len < 1U << 30 ? len : 1U << 30;
+        rc = dev->gone ? -EIO : dev->discard(dev, offset / BLOCK_SECTOR, (uint32_t)(n / BLOCK_SECTOR));
+        offset += n;
+        len -= n;
+    }
+    kmutex_end_long_op(&dev->lock);
+    kmutex_unlock(&dev->lock);
+    return rc;
+}
+
 int block_flush_all(void) {
     int rc = 0;
     kmutex_lock(&s_list_lock); /* nothing is unregistered meanwhile */

@@ -41,6 +41,8 @@ typedef struct block_device {
     int (*read)(struct block_device* dev, uint64_t lba, uint32_t count, void* buf);
     int (*write)(struct block_device* dev, uint64_t lba, uint32_t count, const void* buf);
     int (*flush)(struct block_device* dev);     /* optional */
+    /* Optional: the contents of these sectors are not needed any more. Whole blocks of 4 KB. */
+    int (*discard)(struct block_device* dev, uint64_t lba, uint32_t count);
     void (*release)(struct block_device* dev);  /* optional, called by block_unregister */
 
     /* Managed by block.c */
@@ -71,6 +73,8 @@ void block_release(block_device_t* dev);
 int block_read(block_device_t* dev, uint64_t offset, void* buf, uint32_t len);
 int block_write(block_device_t* dev, uint64_t offset, const void* buf, uint32_t len);
 int block_flush(block_device_t* dev);
+int block_can_discard(const block_device_t* dev);
+int block_discard(block_device_t* dev, uint64_t offset, uint64_t len); /* whole pages; afterwards they read as anything */
 int block_flush_all(void);
 
 /*

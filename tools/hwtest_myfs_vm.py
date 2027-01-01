@@ -3,7 +3,7 @@
 
     hwtest_myfs_vm.py             random operations against a model, ordinary programs, 8 power cuts
     hwtest_myfs_vm.py --kills N   only the power cuts, N of them
-    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory, renames
+    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory, renames, live
 
 A power cut is a QEMU that gets killed while operations run. Afterwards the disk must pass the check
 without repair, and hold exactly what the model has after one of the operations: one that is not older
@@ -246,6 +246,45 @@ def renames(t):
         return f"renames: {list(pool.map(one, range(1, 7)))} files, all whole"
 
 
+def live(t):
+    """Scrub, snapshots and discard on a mounted disk that programs write to"""
+    image = t.image("live", 300)
+    marker = b"FINDME+" * 3000
+    with open(f"{t.work}/marker", "wb") as f:
+        f.write(marker)
+    drive = ["-drive", f"if=none,id=n1,file={image},format=raw,discard=unmap,detect-zeroes=off", "-device", "nvme,drive=n1,serial=1"]
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf", "/home/marker": f"{t.work}/marker"}
+    with KernelVM(files, extra=drive, mem="96M") as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mkdir /mnt/s ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf big /mnt/e 60 ; cp /home/marker /mnt/e/bad ; sync", "PAGES PASSED", timeout=60)
+        # The copy has what was written until then, also what no commit has written yet
+        vm.check("echo one > /mnt/e/f ; myfs snapshot /mnt/e root before ; echo two > /mnt/e/f ; myfs clone /mnt/e before work ; myfs info /mnt/e",
+                 "before", "read-only", "work", "damaged blocks found 0")
+        vm.check("myfs snapshot /mnt/e root before ; echo RC=$?", "RC=1")
+        vm.check("myfs delete /mnt/e root ; echo RC=$?", "busy", "RC=1")
+        vm.check("myfs snapshot /home root x ; echo RC=$?", "is not on a mounted MyFS", "RC=1")
+        # While others write
+        vm.check("/home/pagetest.elf big /mnt/e 50 & myfs scrub /mnt/e ; myfs scrub /mnt/e ; wait ; echo 'D'ONE", " 0 damaged", "DONE", timeout=90)
+        vm.check("agentctl create a --fs-read / --exec / ; agentctl run 1 /bin/myfs scrub /mnt/e", "Not owner", absent=("blocks read",))
+        full = os.stat(image).st_blocks * 512 >> 20
+        vm.check("rm /mnt/e/big ; myfs delete /mnt/e before ; sleep 2 ; myfs delete /mnt/e work ; sleep 3 ; sync ; sync ; sync ; myfs trim /mnt/e", "MB are given back", timeout=60)
+        left = os.stat(image).st_blocks * 512 >> 20
+        if left > 20 or full < 60:
+            raise AssertionError(f"discard: {full} MB were in use on the host, and {left} MB still are")
+        with open(image, "r+b") as f:
+            data = f.read()
+            f.seek(data.index(marker[:4096]) + 5)
+            f.write(b"X")
+        vm.check("myfs scrub /mnt/e ; echo RC=$? ; myfs info /mnt/e", "in the contents of inode", ", 1 damaged", "RC=1", "damaged blocks found 1", absent=("before", "work"))
+        vm.check("cat /mnt/e/f ; rm /mnt/e/bad ; umount /mnt/e ; myfs check /dev/nvme0n1", "two", "no problems")
+        for word in ("PAGE FAULT", "PANIC", "WARNING: mutex 'myfs'"):
+            if word in vm.console:
+                raise AssertionError(vm.console[-3000:])
+        vm.poweroff()
+    t.check(image)
+    return f"live: {full} MB on the host, {left} MB after the discard"
+
+
 def repair(t):
     """All of the reference table is damaged: the program makes it again, and the files are all there"""
     image, m = t.image("fix", 40), new_model()
@@ -318,7 +357,7 @@ def power_cut(t, seed):
 
 def main():
     kills = int(sys.argv[sys.argv.index("--kills") + 1]) if "--kills" in sys.argv else 0
-    parts = (operations, programs, damage, repair, pages, memory, renames)
+    parts = (operations, programs, damage, repair, pages, memory, renames, live)
     if "--only" in sys.argv:
         name = sys.argv[sys.argv.index("--only") + 1]
         with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:

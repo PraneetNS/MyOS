@@ -24,6 +24,8 @@
 #include "../vma.h"
 #include "../vmm.h"
 #include "../myfs/myfs_core.h"
+#include "../myfs/myfs_ioctl.h"
+#include "../uaccess.h"
 #include <stdarg.h>
 #include <string.h>
 
@@ -128,6 +130,10 @@ static int dev_write(void* ctx, uint64_t block, uint32_t count, const void* buf)
 static int dev_flush(void* ctx) {
     int rc = stage_out(ctx);
     return rc != 0 ? rc : block_flush(((mount_t*)ctx)->dev);
+}
+
+static int dev_discard(void* ctx, uint64_t block, uint32_t count) {
+    return block_discard(((mount_t*)ctx)->dev, block * MF_BLOCK, (uint64_t)count * MF_BLOCK);
 }
 
 static mf_time_t time_now(void) {
@@ -870,12 +876,73 @@ static int myfs_stat(vnode_t* vn, struct stat* st) {
     return 0;
 }
 
+static int commit(mount_t* m);
+
+static int get_info(mount_t* m, myfs_info_arg_t* a) {
+    mf_subvol_item_t item;
+    uint64_t id;
+    lock(m);
+    int rc = mf_sub_next(m->fs, a->id, &id, &item);
+    mf_sub_t* s;
+    if (rc == 0 && mf_sub_get(m->fs, id, &s) == 0) item = s->item; /* newer than what is in the tree */
+    memset(a, 0, sizeof(*a));
+    a->blocks = m->fs->super.blocks;
+    a->free = m->fs->super.free;
+    a->commit = m->fs->old[0].gen;
+    a->errors = m->fs->bad_blocks;
+    unlock(m);
+    if (rc != 0) return rc;
+    a->id = id;
+    a->used = item.used;
+    a->fresh = item.fresh;
+    a->flags = item.flags;
+    memcpy(a->name, item.name, item.name_len < sizeof(item.name) ? item.name_len : sizeof(item.name));
+    return 0;
+}
+
+static int change_subvolumes(mount_t* m, myfs_snapshot_arg_t* a, int make) {
+    uint64_t id, made;
+    a->from[sizeof(a->from) - 1] = a->name[sizeof(a->name) - 1] = '\0';
+    lock(m);
+    int rc = commit(m); /* a snapshot has what was written until now */
+    if (rc == 0) rc = mf_sub_find(m->fs, make ? a->from : a->name, &id);
+    if (rc == 0 && make) rc = mf_snapshot(m->fs, id, a->name, a->flags & MF_SUB_READONLY, &made);
+    else if (rc == 0) rc = id == m->sub->id ? -EBUSY : mf_sub_delete(m->fs, id);
+    if (rc == 0) rc = commit(m);
+    if (rc == 0 && !make) m->reaping = 1; /* the thread frees it, little by little */
+    unlock(m);
+    return rc;
+}
+
+static int myfs_ioctl(vnode_t* vn, unsigned long req, void* arg) {
+    mount_t* m = ((file_t*)vn->fs_data)->m;
+    union { myfs_info_arg_t info; myfs_scrub_arg_t scrub; myfs_trim_arg_t trim; myfs_snapshot_arg_t snapshot; mf_scrub_t core; } a;
+    _Static_assert(sizeof(a.scrub) == sizeof(a.core), "the cursor of the scrub");
+    const size_t size = req == MYFS_IOC_INFO ? sizeof(a.info) : req == MYFS_IOC_SCRUB ? sizeof(a.scrub) :
+                        req == MYFS_IOC_TRIM ? sizeof(a.trim) : req == MYFS_IOC_SNAPSHOT || req == MYFS_IOC_DELETE ? sizeof(a.snapshot) : 0;
+    const process_t* me = scheduler_current();
+    if (!size) return -ENOTTY;
+    if (me->agent_id > 0 && req != MYFS_IOC_INFO) return -EPERM;
+    if (copy_from_user(&a, arg, size) != 0) return -EFAULT;
+    int rc;
+    if (req == MYFS_IOC_INFO) {
+        rc = get_info(m, &a.info);
+    } else if (req == MYFS_IOC_SNAPSHOT || req == MYFS_IOC_DELETE) {
+        return change_subvolumes(m, &a.snapshot, req == MYFS_IOC_SNAPSHOT);
+    } else {
+        lock(m);
+        rc = req == MYFS_IOC_SCRUB ? mf_scrub(m->fs, &a.core, 512) : mf_trim(m->fs, &a.trim.cursor, 8, &a.trim.blocks);
+        unlock(m);
+    }
+    return rc >= 0 && copy_to_user(arg, &a, size) != 0 ? -EFAULT : rc;
+}
+
 static const struct fs_ops myfs_ops = {
     .lookup = myfs_lookup, .read = myfs_read, .write = myfs_write, .create = myfs_create, .mkdir = myfs_mkdir,
     .unlink = myfs_unlink, .rmdir = myfs_rmdir, .rename = myfs_rename, .readdir = myfs_readdir, .truncate = myfs_truncate,
     .stat = myfs_stat, .cleanup = myfs_cleanup, .symlink = myfs_symlink, .link = myfs_link, .chmod = myfs_chmod,
     .map_shared = myfs_map_shared, .chown = myfs_chown, .utimens = myfs_utimens, .statfs = myfs_statfs,
-    .getxattr = myfs_getxattr, .setxattr = myfs_setxattr, .listxattr = myfs_listxattr,
+    .ioctl = myfs_ioctl, .getxattr = myfs_getxattr, .setxattr = myfs_setxattr, .listxattr = myfs_listxattr,
 };
 
 /* ---- mounting ------------------------------------------------------------ */
@@ -954,7 +1021,7 @@ static int myfs_mount(block_device_t* dev, const char* options, int read_only, v
     m->dev_id = 0x20000 + __sync_fetch_and_add(&s_next_id, 1) % 0x10000;
     m->committed = timer_get_ticks();
     kmutex_init(&m->lock, "myfs");
-    const mf_dev_t d = { m, dev->sectors / (MF_BLOCK / 512), dev_read, dev_write, dev_flush, dev_now };
+    const mf_dev_t d = { m, dev->sectors / (MF_BLOCK / 512), dev_read, dev_write, dev_flush, dev_now, block_can_discard(dev) ? dev_discard : 0 };
     uint32_t flags = read_only ? MF_MOUNT_RO : 0;
     if (option(options, "rollback", name, sizeof(name)) == 0) flags |= MF_MOUNT_ROLLBACK;
     lock(m);
