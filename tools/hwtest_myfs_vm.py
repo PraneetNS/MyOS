@@ -238,7 +238,7 @@ def renames(t):
         with KernelVM({"/home/pagetest.elf": f"{t.work}/pagetest.elf"}, extra=nvme(image), mem="40M") as vm:
             vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
             vm.vm.send_line("/home/pagetest.elf storm /mnt/e")
-            if vm.vm.wait_for(f"STORM {5000 + 1500 * seed}", timeout=60 * SLOW) is None:
+            if vm.vm.wait_for(f"STORM {1500 + 500 * seed}", timeout=60 * SLOW) is None:
                 raise AssertionError("no storm:\n" + vm.console[-1500:])
             time.sleep(0.1 * seed)
             vm.vm.proc.kill()

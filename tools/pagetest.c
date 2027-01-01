@@ -218,23 +218,41 @@ static void all(const char* dir, uint32_t mb) {
     OK(unlink(s_path) == 0);
 }
 
-/* Two processes wait for each other in a shared file page, while a third one needs all of the memory */
+/* Processes wait in shared file pages while another one needs all of the memory. Several, because a page that went
+ * away can come back to the same address by chance. */
 static void wait_part(const char* dir) {
+    enum { N = 8 };
     int fd = file(dir, "wait", O_RDWR | O_CREAT | O_TRUNC), st;
-    OK(ftruncate(fd, P) == 0);
-    volatile uint32_t* m = mmap(0, P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    pid_t c[N];
+    OK(ftruncate(fd, N * P) == 0);
+    volatile uint32_t* m = mmap(0, N * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     OK(m != MAP_FAILED);
-    const pid_t c = fork();
-    if (c == 0) {
-        while (m[0] == 0) sys(202, (long)m, 0, 0, 0, 0);
-        _exit(m[0] == 7 ? 0 : 1);
+    for (int i = 0; i < N; i++) {
+        volatile uint32_t* w = m + i * (P / 4);
+        if ((c[i] = fork()) == 0) {
+            while (*w == 0) sys(202, (long)w, 0, 0, 0, 0);
+            _exit(*w == 7 ? 0 : 1);
+        }
+        OK(c[i] > 0);
     }
     sleep(1);
-    fsync(fd); /* a clean page, which could go */
+    fsync(fd); /* clean pages, which could go */
     all(dir, 120);
-    m[0] = 7;
-    OK(sys(202, (long)m, 1, 10, 0, 0) == 1); /* exactly one was waiting there */
-    OK(waitpid(c, &st, 0) == c && st == 0);
+    /* Backwards: pages that come back in the order in which they came first would get the same addresses */
+    for (int i = N; i-- > 0;) {
+        volatile uint32_t* w = m + i * (P / 4);
+        *w = 7;
+        OK(sys(202, (long)w, 1, 10, 0, 0) == 1); /* exactly one was waiting there */
+        pid_t done = 0;
+        for (int k = 0; k < 50 && done == 0; k++) { /* not for ever: perhaps another one woke up */
+            done = waitpid(c[i], &st, WNOHANG);
+            if (done == 0) usleep(100000);
+        }
+        if (done != c[i] || st != 0) {
+            for (int k = 0; k < N; k++) kill(c[k], SIGKILL);
+            fail("a waiting program was not woken", i);
+        }
+    }
     close(fd);
 }
 
@@ -315,11 +333,11 @@ static void storm(const char* dir) {
         memset(s_buf, 'A' + i % 26, 6000);
         OK(write(fd, s_buf, 6000) == 6000);
         close(fd);
-        snprintf(to, sizeof(to), "%s/f%d", dir, i % 4000);
+        snprintf(to, sizeof(to), "%s/f%d", dir, i);
         OK(rename(s_path, to) == 0);
         /* Names alone fill tree nodes too: so commits also come while contents are still unwritten */
         for (int k = 0; k < 3; k++) {
-            snprintf(to, sizeof(to), "a-long-name-without-any-contents-%0100d-%d", i % 4000, k);
+            snprintf(to, sizeof(to), "a-long-name-without-any-contents-%0100d-%d", i, k);
             close(file(dir, to, O_WRONLY | O_CREAT));
         }
         if (i % 500 == 0) printf("STORM %d\n", i), fflush(stdout);
