@@ -62,7 +62,32 @@ static int kill_waiting(void) {
     return bad != 0;
 }
 
+/* Several parents whose children only begin and end: the kernel uses their memory again and again */
+static int fork_storm(void) {
+    pid_t parents[8];
+    for (int k = 0; k < 8; k++) {
+        parents[k] = fork();
+        if (parents[k] == 0) {
+            for (int i = 0; i < 400; i++) {
+                int st = -1;
+                pid_t p = fork();
+                if (p == 0) _exit(i & 63);
+                if (p < 0 || waitpid(p, &st, 0) != p || st != (i & 63) << 8) _exit(1);
+            }
+            _exit(0);
+        }
+    }
+    int bad = 0;
+    for (int k = 0; k < 8; k++) {
+        int st = -1;
+        if (waitpid(parents[k], &st, 0) != parents[k] || st != 0) bad++;
+    }
+    printf(bad ? "FORKTEST FAILED: %d parents\n" : "FORKTEST PASSED\n", bad);
+    return bad != 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "fork") == 0) return fork_storm();
     if (argc > 1 && strcmp(argv[1], "kill") == 0) return kill_waiting();
     const int seconds = argc > 1 ? atoi(argv[1]) : 5;
     const time_t end = time(NULL) + seconds;

@@ -552,7 +552,7 @@ void process_destroy(process_t* p) {
         if (last) thread_group_free(group);
         STRESS_PREEMPT("process_destroy_group_freed", 2);
 #ifdef MYOS_TEST_GROUP_REUSE
-        for (int i = 0; i < 3 && scheduler_current() != p; i++) scheduler_yield();
+        for (int i = 0; i < 60 && scheduler_current() != p; i++) scheduler_yield(); /* time for a whole process */
 #endif
         p->group = NULL;
     }
