@@ -1648,6 +1648,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     int reaped_pid = zombie->pid;
                     int exit_code = zombie->exit_code;
                     int sig = zombie->term_sig;
+                    zombie->ppid = -1; /* it is ours: no other thread that waits finds it any more */
                     irq_restore(wf);
                     if (user_status) {
                         if (sig == 0 && exit_code >= 128 && exit_code < 160) {

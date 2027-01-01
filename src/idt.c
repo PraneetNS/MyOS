@@ -213,6 +213,7 @@ void isr_handler(struct registers* regs) {
         asm volatile ("mov %%cr2, %0" : "=r"(cr2));
         if (cur_p && (is_kstack_guard_fault(cr2, cur_p) || is_kstack_guard_fault(regs->rsp, cur_p) ||
             (regs->rsp >= (uint64_t)cur_p->kernel_stack_base - 8192 && regs->rsp <= (uint64_t)cur_p->kernel_stack_base + 512))) {
+            kstack_report(cur_p, regs->rsp);
             if (kmutex_any_held_by_current()) {
                 serial_printf("*** KERNEL PANIC: kernel stack overflow in pid %d (syscall %lu) with locks held! ***\n",
                               cur_p->pid, (unsigned long)cur_p->current_syscall);

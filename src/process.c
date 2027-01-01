@@ -3,6 +3,7 @@
 #include "vma.h"
 #include "pmm.h"
 #include "kheap.h"
+#include "stress.h"
 #include "vga.h"
 #include "elf.h"
 #include "paging.h"
@@ -530,18 +531,29 @@ void process_destroy(process_t* p) {
     p->exact_next = 0;
     p->num_poll_channels = 0;
 
-    if (p->group) {
+    /* First let go of it: once it is freed, a new process can get the same memory for its group. If this one still
+     * pointed to it when that one ends, each of the two would look like a thread of the other, and they would destroy
+     * each other without end. */
+    thread_group_t* const group = p->group;
+#ifndef MYOS_MUTATE_GROUP_REUSE
+    p->group = NULL;
+#endif
+    if (group) {
         if (p->tid == p->pid) {
             for (int i = 1; i < MAX_PROCESSES; i++) {
-                if (&table[i] != p && table[i].group == p->group && table[i].state == PROC_ZOMBIE) {
+                if (&table[i] != p && table[i].group == group && table[i].state == PROC_ZOMBIE) {
                     process_destroy(&table[i]);
                 }
             }
         }
-        p->group->ref_count--;
-        if (p->group->ref_count <= 0) {
-            thread_group_free(p->group);
-        }
+        const uint64_t gf = irq_save();
+        const int last = --group->ref_count <= 0;
+        irq_restore(gf);
+        if (last) thread_group_free(group);
+        STRESS_PREEMPT("process_destroy_group_freed", 2);
+#ifdef MYOS_TEST_GROUP_REUSE
+        for (int i = 0; i < 3 && scheduler_current() != p; i++) scheduler_yield();
+#endif
         p->group = NULL;
     }
 

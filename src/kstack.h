@@ -18,4 +18,6 @@ size_t kstack_get_hwm(struct process* p);
 int    is_kstack_guard_fault(uint64_t fault_addr, struct process* p);
 void   trigger_stack_overflow(volatile int d);
 
+void kstack_report(const struct process* p, uint64_t rsp);
+
 #endif

@@ -143,6 +143,27 @@ rm -f "$LOG_FILE"
 touch src/kstack.c
 make -j"$(nproc)" > /dev/null 2>&1
 
+# A new process gets the memory of the group of one that is just being taken apart. Both kernels switch tasks in that gap.
+for entry in "correct:" "GROUP_REUSE:-DMYOS_MUTATE_GROUP_REUSE"; do
+    IFS=: read -r name flag <<< "$entry"
+    touch src/process.c
+    make EXTRA_CFLAGS="-DMYOS_TEST_GROUP_REUSE $flag" -j"$(nproc)" > /dev/null 2>&1
+    LOG_FILE=$(mktemp)
+    python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 && RC=0 || RC=$?
+    if [ "$name" = correct ] && [ "$RC" -eq 0 ]; then
+        echo "GROUP_GAP PASS: processes that end and begin at the same moment"
+    elif [ "$name" != correct ] && [ "$RC" -ne 0 ] && grep -q "kernel stack overflow" "$LOG_FILE"; then
+        echo "$name PASS: $(grep -m1 "kernel stack overflow" "$LOG_FILE")"
+    else
+        echo "$name FAIL: processes that end and begin at the same moment (rc $RC)"
+        tail -c 2000 "$LOG_FILE"
+        ALL_MUTANTS_PASSED=0
+    fi
+    rm -f "$LOG_FILE"
+done
+touch src/process.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 # Agents must not read the trace of the kernel
 touch src/trace.c
 make MYOS_MUTATE=TRACE_AGENT -j"$(nproc)" > /dev/null 2>&1

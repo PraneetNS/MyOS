@@ -127,6 +127,7 @@ static void handle_page_fault(struct registers* regs) {
             asm volatile ("cli");
             for (;;) asm volatile ("hlt");
         }
+        kstack_report(proc, regs->rsp);
         serial_printf("kernel stack overflow in pid %d (syscall %lu)\n",
                       proc->pid, (unsigned long)proc->current_syscall);
         scheduler_exit_current(139);

@@ -22,6 +22,7 @@ SECTIONS
 
     .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) {
         *(.text .text.*)
+        kernel_text_end = .;
     }
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
