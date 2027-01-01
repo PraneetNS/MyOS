@@ -164,7 +164,7 @@ void vmm_destroy_address_space(address_space_t* as) {
     as->pml4_phys = 0;
 }
 
-int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_list) {
+int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, struct process* owner) {
     uint64_t vf = irq_save();
     for (uint64_t pml4_idx = 0; pml4_idx < 256; pml4_idx++) {
         if (!(src->pml4[pml4_idx] & PAGE_PRESENT)) continue;
@@ -189,7 +189,7 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, vma_t* vma_
                     uint64_t vaddr = (pml4_idx << 39) | (pdpt_idx << 30) | (pd_idx << 21) | (pt_idx << 12);
 
                     if (pmm_is_ram(frame_phys)) {
-                        vma_t* v = vma_list;
+                        vma_t* v = vma_head(owner); /* interrupts are off */
                         while (v) {
                             if (v->start <= vaddr && vaddr < v->end) break;
                             v = v->next;

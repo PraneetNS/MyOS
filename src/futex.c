@@ -75,8 +75,11 @@ static void free_waiter(futex_waiter_t* w) {
 
 static inline uint64_t futex_resolve_shared_phys(process_t* cur, int op, uint32_t* uaddr) {
     if (!cur || (op & FUTEX_PRIVATE_FLAG)) return 0;
-    vma_t* v = vma_find(cur, (uint64_t)(uintptr_t)uaddr);
-    if (!v || !(v->flags & VMA_FLAG_SHARED)) return 0;
+    const uint64_t f = irq_save();
+    const vma_t* v = vma_find(cur, (uint64_t)(uintptr_t)uaddr);
+    const int shared = v && (v->flags & VMA_FLAG_SHARED);
+    irq_restore(f);
+    if (!shared) return 0;
     return vmm_virt_to_phys(&cur->as, (uint64_t)(uintptr_t)uaddr);
 }
 

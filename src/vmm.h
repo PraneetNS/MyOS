@@ -28,7 +28,8 @@ void vmm_destroy_address_space(address_space_t* as);
 
 struct vma;
 /* Duplicates every user page currently mapped in `src` into `dst` (COW / shared handling) */
-int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, struct vma* vma_list);
+struct process;
+int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, struct process* owner);
 
 /* Translates a virtual address in the given address space to its physical address.
    Returns 0 if the page is not mapped. */

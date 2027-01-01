@@ -608,7 +608,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
         return 0;
     }
 
-    if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
+    if (vmm_clone_user_pages(&p->as, &parent->as, parent) != 0) {
         serial_printf("[proc] fork: failed to clone address space (out of memory?)\n");
         vmm_destroy_address_space(&p->as);
         if (parent->agent_id > 0) agent_proc_exited(parent->agent_id);
@@ -624,7 +624,7 @@ process_t* process_fork(process_t* parent, const struct registers* parent_regs, 
         return 0;
     }
 
-    p->vma_list = vma_clone_list(parent->vma_list);
+    p->vma_list = vma_clone_of(parent);
     if (parent->vma_list && !p->vma_list) {
         vmm_destroy_address_space(&p->as);
         thread_group_free(tg);
@@ -867,14 +867,14 @@ int process_clone(process_t* parent, unsigned long clone_flags, void* child_stac
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
-            if (vmm_clone_user_pages(&p->as, &parent->as, parent->vma_list) != 0) {
+            if (vmm_clone_user_pages(&p->as, &parent->as, parent) != 0) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);
                 agent_proc_exited(parent->agent_id);
                 p->state = PROC_UNUSED;
                 return -ENOMEM;
             }
-            p->vma_list = vma_clone_list(parent->vma_list);
+            p->vma_list = vma_clone_of(parent);
             if (parent->vma_list && !p->vma_list) {
                 vmm_destroy_address_space(&p->as);
                 thread_group_free(tg);

@@ -674,7 +674,7 @@ static void test_lost_wakeup_stress(void) {
 }
 
 /* --- Subtest 15: Detached Threads --- */
-static volatile int s_detached_counter = 0;
+static _Atomic int s_detached_counter = 0;
 static void* sub15_detached_worker(void* arg) {
     (void)arg;
     s_detached_counter++;
@@ -690,7 +690,10 @@ static void test_detached_threads(void) {
 
     for (int i = 0; i < 100; i++) {
         pthread_t th;
-        pthread_create(&th, &attr, sub15_detached_worker, NULL);
+        int rc, tries = 0;
+        /* Those that are just ending still take places in the process table */
+        while ((rc = pthread_create(&th, &attr, sub15_detached_worker, NULL)) == EAGAIN && ++tries < 2000) usleep(1000);
+        if (rc != 0) { printf("FAIL: detached thread %d: %d\n", i, rc); exit(1); }
     }
     pthread_attr_destroy(&attr);
 

@@ -38,7 +38,7 @@ for src in *.c; do
     if [ "$name" = "mpkg" ] || [ "$name" = "ssltest" ] || [ "$name" = "llama_dispatch" ]; then
         continue
     fi
-    if [ "$name" = "musltest" ] || [ "$name" = "threadtest" ] || [ "$name" = "epolltest" ] || [ "$name" = "limittest" ] || [ "$name" = "leak_stageb" ] || [ "$name" = "dyn_sandbox_test" ] || [ "$name" = "bugfix_regress" ] || [ "$name" = "unint_test" ] || [ "$name" = "scallow_test" ] || [ "$name" = "fat32test" ] || [ "$name" = "modelctl" ] || [ "$name" = "xsavetest" ] || [ "$name" = "membudgettest" ] || [ "$name" = "clocktest" ] || [ "$name" = "cachetest" ]; then
+    if [ "$name" = "musltest" ] || [ "$name" = "threadtest" ] || [ "$name" = "epolltest" ] || [ "$name" = "limittest" ] || [ "$name" = "leak_stageb" ] || [ "$name" = "dyn_sandbox_test" ] || [ "$name" = "bugfix_regress" ] || [ "$name" = "unint_test" ] || [ "$name" = "scallow_test" ] || [ "$name" = "fat32test" ] || [ "$name" = "modelctl" ] || [ "$name" = "xsavetest" ] || [ "$name" = "membudgettest" ] || [ "$name" = "clocktest" ] || [ "$name" = "cachetest" ] || [ "$name" = "maptest" ]; then
         if [ ! -f "$name.elf" ] || [ "$src" -nt "$name.elf" ] || [ "../libmyos/include/agent.h" -nt "$name.elf" ]; then
             if command -v musl-gcc >/dev/null 2>&1; then
                 musl-gcc -static -O2 -pthread "$src" -o "$name.elf"

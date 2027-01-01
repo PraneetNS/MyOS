@@ -13,6 +13,8 @@ def main():
     with KernelVM() as vm:
         vm.check(f"proctest {seconds}", "PROCTEST PASSED", timeout=seconds + 25)
         vm.check("proctest fork", "FORKTEST PASSED", timeout=60)
+        for _ in range(3):
+            vm.check("maptest", "MAPS PASSED", timeout=60)
         vm.check("proctest kill", "KILLTEST PASSED", timeout=30)
         # The shell of BusyBox opens with O_EXCL when noclobber is set
         vm.check("/usr/bin/ln -s /tmp/target /tmp/link ; ash -c 'set -C; echo x > /tmp/link' ; /usr/bin/ls /tmp ; echo LISTED",

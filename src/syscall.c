@@ -76,25 +76,14 @@ int validate_user_buffer(const void* ptr, uint64_t len, int write) {
     if (me->vma_list) {
         /* Auto-expand stack VMA downward if buffer is within valid user stack range */
         if (start >= USER_STACK_BOTTOM && end <= USER_STACK_TOP) {
-            vma_t* sv = me->vma_list;
-            while (sv) {
-                if (sv->flags & VMA_FLAG_STACK) {
-                    if (start < sv->start) {
-                        sv->start = start & ~0xFFFULL;
-                    }
-                    break;
-                }
-                sv = sv->next;
-            }
+            vma_grow_stack(me, start);
         }
 
         uint64_t cur = start;
         while (cur < end) {
-            vma_t* vma = vma_find(me, cur);
-            if (!vma) return -EFAULT;
-            if (write && !(vma->prot & VMA_PROT_WRITE)) return -EFAULT;
-            if (!write && !(vma->prot & VMA_PROT_READ)) return -EFAULT;
-            cur = vma->end;
+            uint32_t prot;
+            if (!vma_rights(me, cur, &prot, &cur)) return -EFAULT;
+            if (!(prot & (write ? VMA_PROT_WRITE : VMA_PROT_READ))) return -EFAULT;
         }
         return 0;
     }
@@ -136,25 +125,14 @@ int validate_user_string_max(const char* s, int max_len) {
 
     if (me->vma_list) {
         if (va >= USER_STACK_BOTTOM && va < USER_STACK_TOP) {
-            vma_t* sv = me->vma_list;
-            while (sv) {
-                if (sv->flags & VMA_FLAG_STACK) {
-                    if (va < sv->start) {
-                        sv->start = va & ~0xFFFULL;
-                    }
-                    break;
-                }
-                sv = sv->next;
-            }
+            vma_grow_stack(me, va);
         }
-        vma_t* vma = vma_find(me, va);
-        if (!vma || !(vma->prot & VMA_PROT_READ)) return -EFAULT;
+        uint32_t prot;
+        uint64_t end;
+        if (!vma_rights(me, va, &prot, &end) || !(prot & VMA_PROT_READ)) return -EFAULT;
         int len = 0;
         while (1) {
-            if (va >= vma->end) {
-                vma = vma_find(me, va);
-                if (!vma || !(vma->prot & VMA_PROT_READ)) return -EFAULT;
-            }
+            if (va >= end && (!vma_rights(me, va, &prot, &end) || !(prot & VMA_PROT_READ))) return -EFAULT;
             char c = *(const char*) va;
             if (c == '\0') return 0;
             len++;
@@ -1524,7 +1502,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
 
             /* Change both together: other processes may look for pages to share */
             uint64_t swap_flags = irq_save();
-            vma_t* old_vmas = me->vma_list;
+            vma_t* old_vmas = vma_head(me);
             address_space_t old_as = me->as;
             me->vma_list = new_vmas;
             me->as = new_as;
@@ -1717,16 +1695,7 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
 
             me->heap_end = new_break;
-            if (me->vma_list) {
-                vma_t* v = me->vma_list;
-                while (v) {
-                    if (v->flags & VMA_FLAG_HEAP) {
-                        v->end = (new_break + 4095ULL) & ~4095ULL;
-                        break;
-                    }
-                    v = v->next;
-                }
-            }
+            vma_set_heap_end(me, (new_break + 4095ULL) & ~4095ULL);
             regs->eax = new_break;
             break;
         }
@@ -3699,19 +3668,14 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) -EINVAL;
                     break;
                 }
-                vma_unmap_range(me, addr_hint, len);
                 target_addr = addr_hint;
             } else if (addr_hint != 0 && (addr_hint & 0xFFFu) == 0 &&
                        addr_hint >= 0x1000 && addr_hint + len <= 0x00007FFFFFFFFFFFULL &&
-                       !vma_overlaps(me, addr_hint, addr_hint + len)) {
-                target_addr = addr_hint;
-            } else {
-                target_addr = vma_find_free_gap(me, len);
-                if (!target_addr) {
-                    regs->eax = (uint64_t) -ENOMEM;
-                    break;
-                }
-            }
+                       !(flags & MAP_FIXED)) {
+                const uint64_t of = irq_save();
+                if (!vma_overlaps(me, addr_hint, addr_hint + len)) target_addr = addr_hint;
+                irq_restore(of);
+            } /* else 0: vma_add() finds a place */
 
             uint32_t vma_flags = (flags & MAP_ANON) ? VMA_FLAG_ANON : VMA_FLAG_FILE;
             if (is_device) {
@@ -3735,18 +3699,34 @@ void syscall_handler_internal(struct syscall_args* regs) {
                 vma_set_file_path(new_vma, file_path);
             }
 
-            if (vma_insert(&me->vma_list, new_vma) != 0) {
-                if (file) vnode_unref(file);
-                kfree(new_vma);
+            /* Another thread can take the place at the same moment: then once more */
+            vma_t shared_copy; /* for the driver: the area itself can be gone by then */
+            int placed = -ENOMEM;
+            for (int tries = 0; tries < 8 && placed != 0; tries++) {
+                if (flags & MAP_FIXED) {
+                    placed = vma_unmap_range(me, target_addr, len);
+                    if (placed != 0) break;
+                } else if (tries) {
+                    new_vma->start = 0;
+                    new_vma->end = len;
+                }
+                const uint64_t af = irq_save();
+                placed = vma_add(me, new_vma);
+                if (placed == 0) {
+                    target_addr = new_vma->start;
+                    if (is_device) memcpy(&shared_copy, new_vma, sizeof(shared_copy));
+                }
+                irq_restore(af);
+            }
+            if (placed != 0) {
+                new_vma->next = NULL;
+                vma_free_list(new_vma);
                 regs->eax = (uint64_t) -ENOMEM;
                 break;
             }
-            if (me->group) {
-                me->group->vma_list = me->vma_list;
-            }
 
             if (is_device && file && file->ops && file->ops->mmap) {
-                int mr = file->ops->mmap(file, new_vma);
+                int mr = file->ops->mmap(file, &shared_copy);
                 if (mr != 0) {
                     vma_unmap_range(me, target_addr, len);
                     regs->eax = (uint64_t) mr;
@@ -5817,8 +5797,9 @@ void syscall_handler_internal(struct syscall_args* regs) {
                     regs->eax = (uint64_t) test_smap_behavior(ptr);
                 }
             } else if (type == 2) {
-                vma_t* pv = (ptr && validate_user_buffer(ptr, 1, 0) == 0) ? vma_find(me, (uint64_t)ptr) : NULL;
-                if (!pv || !(pv->prot & VMA_PROT_EXEC) || !vmm_virt_to_phys(&me->as, (uint64_t)ptr)) {
+                uint32_t rights = 0;
+                uint64_t area_end;
+                if (!ptr || validate_user_buffer(ptr, 1, 0) != 0 || !vma_rights(me, (uint64_t)ptr, &rights, &area_end) || !(rights & VMA_PROT_EXEC) || !vmm_virt_to_phys(&me->as, (uint64_t)ptr)) {
                     regs->eax = (uint64_t) -EFAULT;
                 } else {
                     regs->eax = (uint64_t) test_smep_behavior(ptr);

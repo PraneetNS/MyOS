@@ -164,6 +164,21 @@ done
 touch src/process.c
 make -j"$(nproc)" > /dev/null 2>&1
 
+# Each thread uses its own idea of where the list of memory areas begins
+touch src/vma.c
+make EXTRA_CFLAGS="-DMYOS_MUTATE_VMA_HEAD" -j"$(nproc)" > /dev/null 2>&1
+LOG_FILE=$(mktemp)
+if python3 tools/hwtest_proc.py > "$LOG_FILE" 2>&1 || ! grep -qE "MAPS FAILED|KERNEL PANIC|maptest" "$LOG_FILE"; then
+    echo "VMA_HEAD FAIL: threads with different lists of memory areas were not noticed"
+    tail -c 2000 "$LOG_FILE"
+    ALL_MUTANTS_PASSED=0
+else
+    echo "VMA_HEAD PASS: $(grep -m1 -oE "MAPS FAILED.*|KERNEL PANIC.*|.maptest. was not answered" "$LOG_FILE" | cut -c1-100)"
+fi
+rm -f "$LOG_FILE"
+touch src/vma.c
+make -j"$(nproc)" > /dev/null 2>&1
+
 # Agents must not read the trace of the kernel
 touch src/trace.c
 make MYOS_MUTATE=TRACE_AGENT -j"$(nproc)" > /dev/null 2>&1
