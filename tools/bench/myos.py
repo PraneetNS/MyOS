@@ -228,14 +228,14 @@ def write(page, folder):
         v = pick(r["samples"]) / mhz
         return f"{v * 1000:.0f} ns" if v < 10 else f"{v:.1f} µs" if v < 1000 else f"{v / 1000:.1f} ms"
     bus, mhz = load("myos-bus"), load("myos-bus")["host"]["tsc_mhz"]
-    extra = [load(f"experiments/myos-bus-{n}")["results"] for n in ("without-kernel-log", "without-flow-control")]
-    t = "| | median | worst | samples | without the kernel's log | without flow control |\n|:---|---:|---:|---:|---:|---:|\n"
+    before = load("../" + "2026-12-31" + "/myos-bus")["results"]
+    t = "| | median | worst | samples | before the improvements |\n|:---|---:|---:|---:|---:|\n"
     for name, r in bus["results"].items():
         if "error" in r:
-            t += f"| {name} | failed: {r['error']} | | | | |\n"
+            t += f"| {name} | failed: {r['error']} | | | |\n"
             continue
         t += f"| {name} | {us(r, mhz)} | {us(r, mhz, max)} | {len(r['samples'])} | "
-        t += " | ".join(us(x[name], mhz) if "samples" in x.get(name, {}) else "" for x in extra) + " |\n"
+        t += (us(before[name], mhz) if "samples" in before.get(name, {}) else "") + " |\n"
     limits = load("myos-limits")["results"]
     u = "| | MyOS | Linux |\n|:---|---:|---:|\n"
     for key, title in (("max_processes", "More processes"), ("max_threads", "More threads"), ("process_memory", "Memory for each forked process that sleeps"),
@@ -248,8 +248,9 @@ def write(page, folder):
     b = d["boot_to_desktop_s"]
     u += f"| Start of QEMU to the desktop | {statistics.median(b):.2f} s ({min(b):.2f} to {max(b):.2f}) | |\n"
     u += f"| RAM in use with the desktop | {statistics.median(d['ram_used_kb']) / 1024:.1f} MB | |\n"
+    has_models = os.path.exists(os.path.join(folder, "myos-models.json"))
     w = "| | MyOS | Linux | ratio |\n|:---|---:|---:|---:|\n"
-    for model, r in load("myos-models")["results"].items():
+    for model, r in (load("myos-models")["results"] if has_models else {}).items():
         if "error" in r:
             continue
         a, c = r["myos"], r["linux"]
@@ -259,10 +260,12 @@ def write(page, folder):
             x, y = statistics.median(a[key]), statistics.median(c[key])
             w += f"| {title} | {x:.0f} {unit} | {y:.0f} {unit} | {(y / x if 'tokens' in unit else x / y):.2f} |\n"
         w += f"| Memory, as the worker reports it | {a['worker_memory_mb']} MB | {c['worker_memory_mb']} MB | |\n"
+    w = w if has_models else ""
     with open(page, encoding="utf-8") as f:
         text = f.read()
     for name, new in (("bus", t), ("limits", u), ("models", w)):
-        text = put(text, name, new)
+        if new:
+            text = put(text, name, new)
     with open(page, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 

@@ -1,0 +1,9 @@
+{
+ "comment": "What the most important numbers may cost on an AMD Ryzen 7 6800HS with KVM inside WSL 2: 10 to 30 % beyond the slowest of several measurements. ns, MB/s, s, KB or %. See tools/bench/budget.py.",
+ "limits": {
+  "syscall_null": 230, "clock_gettime": 30, "sleep_1ms": 1500000, "switch_process": 1250, "fork_wait": 45000, "fork_exec_wait": 75000,
+  "thread_create_join": 32000, "fault_anon": 650, "fault_file": 1500, "pipe_4KB": 4500, "unix_64KB": 13000, "tcp_64KB": 1000,
+  "read_seq_disk": 6500, "read_rand4k_disk": 3800, "write_seq_disk": 300, "epoll_100": 1500, "boot of myos": 1.0, "boot of myos-tiny": 0.3,
+  "RAM at the prompt of myos": 18432, "RAM at the prompt of myos-tiny": 768, "kernel file of myos": 820, "kernel file of myos-tiny": 340, "idle processor use of myos": 2
+ }
+}
