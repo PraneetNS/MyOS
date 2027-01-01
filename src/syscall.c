@@ -3639,8 +3639,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
 #endif
 
                 if (is_shared && !is_device) {
-                    if (!tmpfs_is_tmpfs_vnode(file)) {
-                        /* Writable MAP_SHARED on a FAT file is unsupported (-ENODEV);
+                    if (!tmpfs_is_tmpfs_vnode(file) && !(file->ops && file->ops->map_shared)) {
+                        /* Writable MAP_SHARED needs a file system with map_shared: MyFS, but not FAT (-ENODEV);
                            read-only MAP_SHARED is supported via demand paging (e.g. GGUF weights). */
                         if (prot & PROT_WRITE) {
                             regs->eax = (uint64_t) -ENODEV;
@@ -3683,6 +3683,8 @@ void syscall_handler_internal(struct syscall_args* regs) {
             }
             if (is_shared) {
                 vma_flags |= VMA_FLAG_SHARED;
+                /* Nor later with mprotect */
+                if (file && !is_device && (me->fds[fd]->flags & O_ACCMODE) != O_RDWR) vma_flags |= VMA_FLAG_NOWRITE;
             }
             uint32_t vma_prot = 0;
             if (prot & PROT_READ)  vma_prot |= VMA_PROT_READ;
@@ -4386,7 +4388,12 @@ void syscall_handler_internal(struct syscall_args* regs) {
         }
 
         case SYS_MSYNC: {
-            regs->eax = 0;
+            if ((regs->ebx & 0xFFFu) || (regs->edx & ~7ULL) || (regs->edx & 5) == 5) {
+                regs->eax = (uint64_t) -EINVAL;
+                break;
+            }
+            /* MS_SYNC: everything, as fsync */
+            regs->eax = (regs->edx & 4) ? (uint64_t) (int64_t) filesystem_sync_all() : 0;
             break;
         }
 

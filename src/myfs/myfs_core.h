@@ -69,6 +69,11 @@ typedef struct mf_fs {
     int broken;             /* a change could not be finished: nothing is written any more */
     int changed;            /* the running operation has changed something */
     int committing;
+    /* For a caller that keeps data in memory: blocks that it will still write, and the function that writes all of
+     * them. It runs before each commit, so that no commit has only a part of what was done until then. */
+    uint64_t promised;
+    int (*write_back)(struct mf_fs* fs);
+    int writing_back;
     mf_super_t super;       /* the state being made; gen is that of the next commit */
     mf_super_t old[2];      /* the last two on the disk; gen 0: there is none */
     uint32_t reserve;

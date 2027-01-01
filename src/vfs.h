@@ -153,6 +153,7 @@ struct dirent {
 
 typedef struct vnode vnode_t;
 typedef struct vma vma_t;
+struct process;
 
 #define POLLIN      0x0001
 #define POLLPRI     0x0002
@@ -194,6 +195,9 @@ struct fs_ops {
     int (*symlink)(struct vnode* dir, const char* name, const char* target); /* optional; else a MYOSLNK file */
     int (*link)(struct vnode* dir, const char* name, struct vnode* node);    /* optional hard link */
     int (*chmod)(struct vnode* node, uint32_t mode);                         /* optional */
+    /* Optional: map the page of a file that all programs share. With `write` the program is about to change it;
+     * without, the page must be mapped so that the first write comes here again. -EFAULT: behind the end. */
+    int (*map_shared)(struct vnode* node, uint64_t offset, struct process* proc, uint64_t va, uint64_t pte_flags, int write);
 };
 
 typedef struct vnode {

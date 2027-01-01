@@ -168,6 +168,33 @@ static void drop_page(block_device_t* d, uint64_t page) {
         }
 }
 
+/* Whole pages past the cache, in requests as large as the disk takes. The device lock is held. Returns the bytes
+ * that are done; 0: this way is not possible. */
+static uint32_t bulk(block_device_t* d, uint64_t off, uint8_t* rbuf, const uint8_t* wbuf, uint32_t len, int* rc) {
+    if (off % BLOCK_PAGE || len < 2 * BLOCK_PAGE || d->max_sectors < 16 || d == &s_boot) return 0;
+    if (!d->bulk) {
+        const uint32_t frames = (d->max_sectors < 256 ? d->max_sectors : 256) / 8;
+        uint64_t phys = pmm_alloc_contiguous_frames(frames);
+        if (!phys) return 0;
+        if (phys + frames * BLOCK_PAGE > 1ULL << 32) { /* not every controller reaches it */
+            pmm_free_contiguous_frames(phys, frames);
+            return 0;
+        }
+        d->bulk = P2V(phys);
+        d->bulk_frames = frames;
+    }
+    uint32_t n = len / BLOCK_PAGE;
+    if (n > d->bulk_frames) n = d->bulk_frames;
+    const uint64_t page = off / BLOCK_PAGE;
+    if (wbuf) {
+        memcpy(d->bulk, wbuf, n * BLOCK_PAGE);
+        for (uint32_t i = 0; i < n; i++) drop_page(d, page + i);
+    }
+    *rc = request(d, page * 8, n * 8, wbuf ? 0 : d->bulk, wbuf ? d->bulk : 0);
+    if (rbuf && *rc == 0) memcpy(rbuf, d->bulk, n * BLOCK_PAGE);
+    return n * BLOCK_PAGE;
+}
+
 static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint8_t* wbuf, uint32_t len) {
     if (!dev) return -ENODEV;
     uint64_t size = dev->sectors * BLOCK_SECTOR;
@@ -185,6 +212,14 @@ static int transfer(block_device_t* dev, uint64_t off, uint8_t* rbuf, const uint
         if (dev->gone) { /* the cache must not hide it */
             rc = -EIO;
             break;
+        }
+        const uint32_t many = bulk(dev, off, rbuf, wbuf, len, &rc);
+        if (many) {
+            if (rbuf) rbuf += many;
+            else wbuf += many;
+            off += many;
+            len -= many;
+            continue;
         }
         uint64_t page = off / BLOCK_PAGE;
         uint32_t at = (uint32_t)(off % BLOCK_PAGE), n = BLOCK_PAGE - at;

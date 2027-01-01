@@ -18,6 +18,10 @@ void     pmm_free_frame(uint64_t phys_addr);
 void     pmm_free_contiguous_frames(uint64_t phys_addr, size_t count);
 void     pmm_ref(uint64_t phys_addr);
 void     pmm_unref(uint64_t phys_addr);
+void     pmm_cache(uint64_t phys_addr);        /* these four: for the page cache, see pmm.c */
+void     pmm_uncache(uint64_t phys_addr);
+int      pmm_charge_cached(uint64_t phys_addr, int agent_id);
+uint32_t pmm_cached_in_use(void);
 void     pmm_pin(uint64_t phys_addr);          /* keep a frame for ever, however often it is mapped */
 int      pmm_can_allocate(uint64_t count);
 void     pmm_set_emergency(int on);            /* allow use of the last few frames; interrupts must be off */

@@ -154,29 +154,54 @@ static int is_dirty(const mf_fs_t* fs) {
     return 0;
 }
 
+static int write_back(mf_fs_t* fs) {
+    return fs->write_back ? fs->write_back(fs) : 0;
+}
+
+static int commit_all(mf_fs_t* fs) {
+#ifndef MYOS_MUTATE_COMMIT_ORDER
+    int rc = write_back(fs);
+    if (rc != 0) return rc;
+#endif
+    return commit_now(fs);
+}
+
 int mf_commit(mf_fs_t* fs) {
     if (fs->broken) return -EIO;
-    if (fs->read_only || !is_dirty(fs)) return 0;
-    return commit_now(fs);
+    if (fs->read_only) return 0;
+    int rc = write_back(fs);
+    return rc != 0 || !is_dirty(fs) ? rc : commit_now(fs);
+}
+
+static int over_quota(const mf_fs_t* fs, const mf_sub_t* s, uint64_t need) {
+    const mf_subvol_item_t* i = &s->item;
+    need += fs->promised;
+    return (i->quota_used && i->used + need > i->quota_used) || (i->quota_fresh && i->fresh + need > i->quota_fresh);
 }
 
 int mf_begin(mf_fs_t* fs, mf_sub_t* s, uint32_t need, int frees) {
     if (fs->read_only) return -EROFS;
     if (fs->broken) return -EIO;
+    if (fs->writing_back) { /* the checks were made when the program wrote */
+        fs->changed = 0;
+        return mf_available(fs) < (int64_t)need + OP_BLOCKS + fs->reserve / 4 ? -ENOSPC : 0;
+    }
+    int rc = 0;
     if (s && !frees) {
-        const mf_subvol_item_t* i = &s->item;
-        if (i->flags & (MF_SUB_READONLY | MF_SUB_DYING)) return -EROFS;
-        if (i->quota_used && i->used + need > i->quota_used) return -EDQUOT;
-        if (i->quota_fresh && i->fresh + need > i->quota_fresh) return -EDQUOT;
+        if (s->item.flags & (MF_SUB_READONLY | MF_SUB_DYING)) return -EROFS;
+        /* What is overwritten counts twice until it is written */
+        if (over_quota(fs, s, need) && fs->promised) rc = write_back(fs);
+        if (rc == 0 && over_quota(fs, s, need)) rc = -EDQUOT;
+        if (rc != 0) return rc;
     } else if (s && (s->item.flags & MF_SUB_READONLY)) {
         return -EROFS;
     }
-    int rc = 0;
-    if (fs->dirty_count + fs->dirty_refs_count >= fs->dirty_max) rc = commit_now(fs);
+    if (fs->dirty_count + fs->dirty_refs_count >= fs->dirty_max) rc = commit_all(fs);
     /* Freed blocks come back after two commits */
     const int64_t want = (int64_t)need + OP_BLOCKS + (frees ? fs->reserve / 4 : fs->reserve);
-    for (int i = 0; i < 2 && rc == 0 && mf_available(fs) < want && fs->pinned_now + fs->pinned_old > 0; i++) rc = commit_now(fs);
-    if (rc == 0 && mf_available(fs) < want) rc = -ENOSPC;
+#define SHORT(fs) (mf_available(fs) < want + (int64_t)(frees ? 0 : (fs)->promised))
+    for (int i = 0; i < 3 && rc == 0 && SHORT(fs) && fs->pinned_now + fs->pinned_old + fs->promised > 0; i++) rc = commit_all(fs);
+    if (rc == 0 && SHORT(fs)) rc = -ENOSPC;
     fs->changed = 0;
     return rc;
 }

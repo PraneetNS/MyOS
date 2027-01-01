@@ -120,7 +120,7 @@ static int area_changed(process_t* proc, const vma_t* vma, uint64_t page_va) {
 }
 
 /* Brings the page for an address into the program. `vma` is a copy: this can wait for the disk. */
-static int demand_page(process_t* proc, const vma_t* vma, uint64_t faulting_addr, int from_usermode, int in_uaccess) {
+static int demand_page(process_t* proc, const vma_t* vma, uint64_t faulting_addr, int write, int from_usermode, int in_uaccess) {
     uint64_t page_va = faulting_addr & ~0xFFFULL;
     uint64_t off_in_vma = page_va - vma->start;
     uint64_t file_offset = vma->offset + off_in_vma;
@@ -177,6 +177,21 @@ static int demand_page(process_t* proc, const vma_t* vma, uint64_t faulting_addr
             irq_restore(f);
             return FAULT_DONE;
         }
+    }
+
+    if (vma_maps_cache(vma)) {
+        uint64_t rights = PAGE_PRESENT | PAGE_USER | (vma->prot & VMA_PROT_EXEC ? 0 : PAGE_NX);
+        if (vma->prot & VMA_PROT_WRITE) rights |= PAGE_WRITE;
+        const int rc = vma->file->ops->map_shared(vma->file, file_offset, proc, page_va, rights, write);
+        if (rc == 0) {
+            const uint64_t f = irq_save();
+            if (area_changed(proc, vma, page_va)) vmm_unmap_user_page(&proc->as, page_va);
+            invlpg_page(page_va);
+            irq_restore(f);
+            return FAULT_DONE;
+        }
+        if (rc == -ENOMEM) return FAULT_NO_MEMORY;
+        return from_usermode ? FAULT_BUS : FAULT_ACCESS;
     }
 
 #if CONFIG_SHARE_FILE_PAGES
@@ -342,7 +357,13 @@ static void handle_page_fault(struct registers* regs) {
     }
 
     /* 2. Demand Paging & Stack Growth */
-    if (!(err & 1) && proc && !proc->is_kernel_task) {
+    int first_write = 0; /* to a page of a shared file that is there, but read-only */
+    if ((err & 3) == 3 && proc && !proc->is_kernel_task) {
+        const uint64_t f = irq_save();
+        first_write = vma_maps_cache(vma_find(proc, faulting_addr));
+        irq_restore(f);
+    }
+    if ((!(err & 1) || first_write) && proc && !proc->is_kernel_task) {
         if (faulting_addr >= USER_STACK_BOTTOM && faulting_addr < USER_STACK_TOP) {
             vma_grow_stack(proc, faulting_addr);
         }
@@ -351,7 +372,7 @@ static void handle_page_fault(struct registers* regs) {
         if (vma_get(proc, faulting_addr, &area)) {
             const int allowed = (err & 0x2) ? (area.prot & VMA_PROT_WRITE) != 0
                                             : (area.prot & (VMA_PROT_READ | VMA_PROT_EXEC)) != 0;
-            const int result = allowed ? demand_page(proc, &area, faulting_addr, from_usermode, in_uaccess) : -1;
+            const int result = allowed ? demand_page(proc, &area, faulting_addr, (err & 2) != 0, from_usermode, in_uaccess) : -1;
             if (area.file) vnode_unref(area.file); /* first: what follows need not come back */
             switch (result) {
             case FAULT_DONE:

@@ -126,6 +126,24 @@ void vmm_unmap_user_page(address_space_t* as, uint64_t vaddr) {
     }
 }
 
+void vmm_write_protect(address_space_t* as, uint64_t vaddr, uint64_t frame_phys) {
+    if (!as || !as->pml4 || vaddr >= 0x0000800000000000ULL) return;
+    const uint64_t flags = irq_save();
+    uint64_t* table = as->pml4;
+    for (int shift = 39; shift > 12 && table; shift -= 9) {
+        const uint64_t e = table[(vaddr >> shift) & 0x1FF];
+        table = e & PAGE_PRESENT ? P2V(e & ~0xFFFULL & ~(1ULL << 63)) : 0;
+    }
+    if (table) {
+        uint64_t* pte = &table[(vaddr >> 12) & 0x1FF];
+        if ((*pte & PAGE_PRESENT) && (*pte & ~0xFFFULL & ~(1ULL << 63)) == frame_phys) {
+            *pte &= ~(uint64_t)PAGE_WRITE;
+            invlpg_page(vaddr);
+        }
+    }
+    irq_restore(flags);
+}
+
 void vmm_destroy_address_space(address_space_t* as) {
     if (!as || !as->pml4) return;
 
@@ -197,6 +215,7 @@ int vmm_clone_user_pages(address_space_t* dst, address_space_t* src, struct proc
                         int is_shared = (v && (v->flags & VMA_FLAG_SHARED));
 
                         if (is_shared) {
+                            if (vma_maps_cache(v)) flags &= ~(uint64_t)PAGE_WRITE; /* it asks when it writes */
                             if (vmm_map_page(dst, vaddr, frame_phys, flags | nx) != 0) {
                                 paging_flush(src->pml4_phys);
                                 irq_restore(vf);

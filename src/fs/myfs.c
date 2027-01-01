@@ -3,34 +3,50 @@
  *
  * One lock per mount covers every call into the core. Data from and to programs goes through a
  * buffer outside the lock, because touching user memory can fault, and the fault may need this lock.
+ *
+ * The contents of files are in the page cache (pagecache.h). write only changes pages there; write_back() gives
+ * them to the core, which finds a place for them. It runs before every commit and always for all files, so a
+ * commit has the state after one of the operations, never a part of it. The space is promised in advance.
  */
 #include "../filesystem.h"
 #include "../driver.h"
 #include "../io.h"
 #include "../kheap.h"
 #include "../kmutex.h"
+#include "../pagecache.h"
+#include "../paging.h"
 #include "../pmm.h"
 #include "../process.h"
 #include "../rtc.h"
 #include "../scheduler.h"
 #include "../serial.h"
 #include "../timer.h"
+#include "../vma.h"
+#include "../vmm.h"
 #include "../myfs/myfs_core.h"
 #include <stdarg.h>
 #include <string.h>
 
 #define COPY_MAX        65536U
 #define COMMIT_TICKS    500U    /* 5 seconds */
+#define BATCH           128U    /* pages, for reading ahead and writing; one extent */
+#define FILE_BUCKETS    256U
 
 struct mount;
 
-/* An inode that somebody uses */
+/* An inode that somebody uses, or that has pages in memory */
 typedef struct file {
+    pc_file_t pc;           /* first */
+    struct file* next_dirty;
+    int on_dirty;
+    uint64_t size;          /* the disk may not know it yet */
+    mf_time_t mtime;        /* of the unwritten changes */
+    uint32_t ahead_at, ahead; /* reading in sequence: the next page, and how many at once */
     struct file* next;
     struct mount* m;
     vnode_t* vn;        /* the newest one; an older one may still wait in cleanup */
     uint64_t ino;
-    uint32_t refs;      /* vnodes, those in cleanup too */
+    uint32_t refs;      /* vnodes, those in cleanup too; 0: only the pages are left */
     uint32_t kind;      /* S_IFMT bits, they never change */
     int gone;           /* no name left: free the contents with the last vnode */
 } file_t;
@@ -39,7 +55,14 @@ typedef struct mount {
     struct mount* next;
     mf_fs_t* fs;
     mf_sub_t* sub;
-    file_t* files;
+    file_t* files[FILE_BUCKETS];
+    file_t* dirty;          /* files with unwritten pages */
+    uint32_t dirty_files, dirty_pages, dirty_limit;
+    const mf_time_t* now;   /* while writing back: the time of the change */
+    uint8_t* spare;         /* a page for when memory is short */
+    uint8_t* stage;         /* writes of blocks side by side are collected here; may be 0 */
+    uint64_t stage_at;
+    uint32_t stage_count;
     block_device_t* dev;
     kmutex_t lock;
     uint32_t dev_id;
@@ -75,20 +98,46 @@ void mf_log(const char* format, ...) {
     va_end(args);
 }
 
+/* Many small files, and the nodes of a commit, mostly get places side by side: one request instead of many */
+static int stage_out(mount_t* m) {
+    const uint32_t n = m->stage_count;
+    m->stage_count = 0;
+    return n ? block_write(m->dev, m->stage_at * MF_BLOCK, m->stage, n * MF_BLOCK) : 0;
+}
+
 static int dev_read(void* ctx, uint64_t block, uint32_t count, void* buf) {
-    return block_read(ctx, block * MF_BLOCK, buf, count * MF_BLOCK);
+    mount_t* m = ctx;
+    int rc = 0;
+    if (m->stage_count && block < m->stage_at + m->stage_count && m->stage_at < block + count) rc = stage_out(m);
+    return rc != 0 ? rc : block_read(m->dev, block * MF_BLOCK, buf, count * MF_BLOCK);
 }
 
 static int dev_write(void* ctx, uint64_t block, uint32_t count, const void* buf) {
-    return block_write(ctx, block * MF_BLOCK, buf, count * MF_BLOCK);
+    mount_t* m = ctx;
+    if (m->stage_count && (block != m->stage_at + m->stage_count || m->stage_count + count > BATCH)) {
+        int rc = stage_out(m);
+        if (rc != 0) return rc;
+    }
+    if (!m->stage || count >= BATCH) return block_write(m->dev, block * MF_BLOCK, buf, count * MF_BLOCK);
+    if (!m->stage_count) m->stage_at = block;
+    memcpy(m->stage + m->stage_count * MF_BLOCK, buf, count * MF_BLOCK);
+    m->stage_count += count;
+    return 0;
 }
 
-static int dev_flush(void* ctx) { return block_flush(ctx); }
+static int dev_flush(void* ctx) {
+    int rc = stage_out(ctx);
+    return rc != 0 ? rc : block_flush(((mount_t*)ctx)->dev);
+}
 
-static mf_time_t dev_now(void* ctx) {
-    (void)ctx;
+static mf_time_t time_now(void) {
     mf_time_t t = { rtc_get_epoch(), 0, 0 };
     return t;
+}
+
+static mf_time_t dev_now(void* ctx) {
+    const mount_t* m = ctx;
+    return m->now ? *m->now : time_now();
 }
 
 static void lock(mount_t* m) {
@@ -101,22 +150,165 @@ static void unlock(mount_t* m) {
     kmutex_unlock(&m->lock);
 }
 
+/* ---- unwritten pages ----------------------------------------------------- */
+
+/* Each vnode of the file may be mapped in any process */
+static void for_mappings(pc_file_t* f, uint32_t index, uint64_t phys, int unmap) {
+    const uint64_t offset = (uint64_t)index * FRAME_SIZE;
+    for (int i = 0; i < MAX_PROCESSES; i++) { /* interrupts are off */
+        process_t* p = process_table_entry(i);
+        if (!p || p->state == PROC_UNUSED || p->state == PROC_EMBRYO || p->state == PROC_ZOMBIE || p->exiting) continue;
+        for (vma_t* v = vma_head(p); v; v = v->next) {
+            if (!vma_maps_cache(v) || v->file->ops != &myfs_ops || v->file->fs_data != f ||
+                offset < v->offset || offset - v->offset >= v->end - v->start) continue;
+            const uint64_t va = v->start + (offset - v->offset);
+            if (!unmap) vmm_write_protect(&p->as, va, phys);
+            else if (vmm_virt_to_phys(&p->as, va) == phys) vmm_unmap_user_page(&p->as, va);
+        }
+    }
+}
+
+static void protect_page(pc_file_t* f, uint32_t index, uint64_t phys) { for_mappings(f, index, phys, 0); }
+static void unmap_page(pc_file_t* f, uint32_t index, uint64_t phys) { for_mappings(f, index, phys, 1); }
+
+/* What the core must keep free for us: the pages, and some room for the trees */
+static void promise(mount_t* m) { m->fs->promised = m->dirty_pages + m->dirty_files; }
+
+static void made_dirty(file_t* f, uint32_t index) {
+    mount_t* m = f->m;
+    f->mtime = time_now();
+    if (!pc_mark_dirty(&f->pc, index)) return;
+    m->dirty_pages++;
+    if (!f->on_dirty) {
+        f->on_dirty = 1;
+        f->next_dirty = m->dirty;
+        m->dirty = f;
+        m->dirty_files++;
+    }
+    promise(m);
+}
+
+static void drop_pages(file_t* f, uint32_t first) {
+    mount_t* m = f->m;
+    const uint32_t before = f->pc.dirty_count;
+    pc_drop(&f->pc, first, unmap_page);
+    m->dirty_pages -= before - f->pc.dirty_count;
+    if (f->on_dirty && f->pc.dirty_count == 0) {
+        for (file_t** at = &m->dirty; *at; at = &(*at)->next_dirty)
+            if (*at == f) { *at = f->next_dirty; break; }
+        f->on_dirty = 0;
+        m->dirty_files--;
+    }
+    promise(m);
+}
+
+/* All unwritten pages of a file. -ENOMEM: try again later; other errors: they are lost, and the log says so. */
+static int write_file(mount_t* m, file_t* f, uint8_t* buf, uint32_t room) {
+    int result = 0;
+    uint32_t first, index;
+    pc_sort_dirty(&f->pc);
+    m->now = &f->mtime;
+    while (pc_clean_first(&f->pc, 0, 1, buf, &first, protect_page)) {
+        uint32_t n = 1;
+        while (n < room && pc_clean_first(&f->pc, first + n, 0, buf + n * FRAME_SIZE, &index, protect_page)) n++;
+        m->dirty_pages -= n;
+        const uint64_t at = (uint64_t)first * FRAME_SIZE;
+        if (at >= f->size) continue;
+        uint64_t len = (uint64_t)n * FRAME_SIZE;
+        if (len > f->size - at) len = f->size - at;
+        int64_t done = 0;
+        while ((uint64_t)done < len) {
+            const int64_t rc = mf_write(m->fs, m->sub, f->ino, at + (uint64_t)done, buf + done, (uint32_t)(len - (uint64_t)done));
+            if (rc <= 0) {
+                result = rc ? (int)rc : -EIO;
+                break;
+            }
+            done += rc;
+        }
+        if ((uint64_t)done == len) continue;
+        if (result == -ENOMEM) {
+            for (uint32_t i = 0; i < n; i++) m->dirty_pages += (uint32_t)pc_mark_dirty(&f->pc, first + i);
+            break;
+        }
+        kprintf("myfs: contents of inode %lu could not be written (error %d)\n", (unsigned long)f->ino, result);
+    }
+    m->now = 0;
+    return result;
+}
+
+/* The core calls this before each commit. The lock is held. */
+static int write_back(mf_fs_t* fs) {
+    mount_t* m = fs->user;
+    if (!m->dirty || fs->writing_back) return 0;
+    int result = 0;
+    uint32_t room = BATCH;
+    uint8_t* buf = 0;
+    while (room > 1 && !(buf = kmalloc(room * FRAME_SIZE))) room /= 2;
+    if (!buf) room = 1;
+    fs->writing_back = 1;
+    /* In the order in which they were first changed: small files of one folder come to lie side by side */
+    file_t* list = 0;
+    while (m->dirty) {
+        file_t* f = m->dirty;
+        m->dirty = f->next_dirty;
+        f->next_dirty = list;
+        list = f;
+    }
+    m->dirty_files = 0;
+    while (list) {
+        file_t* f = list;
+        list = f->next_dirty;
+        f->on_dirty = 0;
+        const int rc = write_file(m, f, buf ? buf : m->spare, room);
+        if (rc != 0 && result != -ENOMEM) result = rc;
+        if (f->pc.dirty_count) {
+            f->on_dirty = 1;
+            f->next_dirty = m->dirty;
+            m->dirty = f;
+            m->dirty_files++;
+        }
+    }
+    fs->writing_back = 0;
+    promise(m);
+    kfree(buf);
+    return result;
+}
+
 /* ---- vnodes -------------------------------------------------------------- */
 
 static file_t* find(mount_t* m, uint64_t ino) {
-    file_t* f = m->files;
+    file_t* f = m->files[ino % FILE_BUCKETS];
     while (f && f->ino != ino) f = f->next;
     return f;
 }
 
-static void drop(file_t* f) {
-    mount_t* m = f->m;
-    if (--f->refs) return;
-    for (file_t** at = &m->files; *at; at = &(*at)->next)
+static void free_file(file_t* f) {
+    for (file_t** at = &f->m->files[f->ino % FILE_BUCKETS]; *at; at = &(*at)->next)
         if (*at == f) { *at = f->next; break; }
-    /* If this fails, the inode is still on the list of deleted ones, and the next mount frees it */
-    if (f->gone) mf_evict(m->fs, m->sub, f->ino);
     kfree(f);
+}
+
+/* Without a name and without users */
+static void end_of_file(file_t* f) {
+    drop_pages(f, 0);
+    /* If this fails, the inode is still on the list of deleted ones, and the next mount frees it */
+    mf_evict(f->m->fs, f->m->sub, f->ino);
+    free_file(f);
+}
+
+static void drop(file_t* f) {
+    if (--f->refs) return;
+    if (f->gone) end_of_file(f);
+    else if (f->pc.count == 0) free_file(f);
+}
+
+/* The pages of these files went when memory was short */
+static void sweep(mount_t* m) {
+    for (uint32_t i = 0; i < FILE_BUCKETS; i++)
+        for (file_t *f = m->files[i], *next; f; f = next) {
+            next = f->next;
+            if (!f->refs && !f->pc.count) free_file(f);
+        }
 }
 
 static int get_vnode(mount_t* m, uint64_t ino, vnode_t** out) {
@@ -142,9 +334,10 @@ static int get_vnode(mount_t* m, uint64_t ino, vnode_t** out) {
         f->m = m;
         f->ino = ino;
         f->kind = i.mode & S_IFMT;
+        f->size = i.size;
         f->gone = i.links == 0;
-        f->next = m->files;
-        m->files = f;
+        f->next = m->files[ino % FILE_BUCKETS];
+        m->files[ino % FILE_BUCKETS] = f;
     }
     f->refs++;
     vnode_t* vn = vnode_alloc(S_ISDIR(i.mode) ? VNODE_DIR : VNODE_FILE, &myfs_ops, f);
@@ -152,7 +345,7 @@ static int get_vnode(mount_t* m, uint64_t ino, vnode_t** out) {
         drop(f);
         return -ENFILE;
     }
-    vn->size = S_ISDIR(i.mode) ? 0 : i.size;
+    vn->size = S_ISDIR(i.mode) ? 0 : f->size;
     f->vn = vn;
     *out = vn;
     return 0;
@@ -162,8 +355,12 @@ static int get_vnode(mount_t* m, uint64_t ino, vnode_t** out) {
 static void last_name_gone(mount_t* m, uint64_t ino) {
     if (!ino) return;
     file_t* f = find(m, ino);
-    if (f) f->gone = 1;
-    else mf_evict(m->fs, m->sub, ino);
+    if (!f) {
+        mf_evict(m->fs, m->sub, ino);
+        return;
+    }
+    f->gone = 1;
+    if (!f->refs) end_of_file(f);
 }
 
 static int myfs_cleanup(vnode_t* vn) {
@@ -255,6 +452,8 @@ static int myfs_readdir(vnode_t* vn, uint64_t pos, struct dirent* entry) {
     lock(m);
     int rc = mf_readdir(m->fs, m->sub, d->ino, pos, e);
     if (rc == 1 && (e->type != MF_DT_FILE || mf_getattr(m->fs, m->sub, e->ino, &i) != 0)) i.size = 0;
+    const file_t* open = rc == 1 && e->type == MF_DT_FILE ? find(m, e->ino) : 0;
+    if (open) i.size = open->size;
     unlock(m);
     if (rc == 1) {
         entry->d_ino = e->ino;
@@ -280,6 +479,61 @@ static uint8_t* copy_buffer(uint32_t count, uint32_t* size) {
     }
 }
 
+static uint32_t pages_for(uint64_t bytes) { return (uint32_t)((bytes + FRAME_SIZE - 1) / FRAME_SIZE); }
+
+/* Page `index` of the file from the disk, and up to `want` in all into the cache. The lock is held. On success a
+ * frame with a reference; it may not be in the cache if memory is short. */
+static int fill(file_t* f, uint32_t index, uint32_t want, uint64_t* frame) {
+    mount_t* m = f->m;
+    mf_inode_t i;
+    if ((*frame = pc_get(&f->pc, index)) != 0) return 0; /* somebody else was faster */
+    int rc = mf_getattr(m->fs, m->sub, f->ino, &i);
+    if (rc != 0) return rc;
+    const uint64_t at = (uint64_t)index * FRAME_SIZE;
+    const uint64_t on_disk = i.size > at ? i.size - at : 0;
+    if (want > pages_for(f->size) - index) want = pages_for(f->size) - index;
+    if (want > BATCH) want = BATCH;
+    if (want == 0) want = 1;
+    uint8_t* buf = 0;
+    if (on_disk <= FRAME_SIZE) want = 1;
+    while (want > 1 && !(buf = kmalloc(want * FRAME_SIZE))) want /= 2;
+    if (!buf) buf = m->spare;
+    const uint32_t bytes = want * FRAME_SIZE;
+    const uint32_t expect = on_disk < bytes ? (uint32_t)on_disk : bytes;
+    int64_t got = expect ? mf_read(m->fs, m->sub, f->ino, at, buf, expect) : 0;
+    if (got >= 0) {
+        uint32_t good = want;
+        if ((uint32_t)got < expect) good = (uint32_t)got / FRAME_SIZE; /* a damaged block behind */
+        else memset(buf + got, 0, bytes - (uint32_t)got);
+        if (good == 0) rc = -EIO;
+        for (uint32_t k = 0; k < good; k++) {
+            uint64_t there = k ? pc_get(&f->pc, index + k) : 0;
+            if (there) { /* may be newer than the disk */
+                pmm_unref(there);
+                continue;
+            }
+            uint64_t phys = pc_new_frame();
+            const int cached = phys != 0;
+            if (!phys && k == 0) phys = pmm_alloc_frame();
+            if (!phys) {
+                if (k == 0) rc = -ENOMEM;
+                break;
+            }
+            memcpy(P2V(phys), buf + k * FRAME_SIZE, FRAME_SIZE);
+            if (k == 0) {
+                pmm_ref(phys); /* for the caller */
+                *frame = phys;
+            }
+            if (!cached) pmm_unref(phys);
+            else if (pc_add(&f->pc, index + k, phys) != 0) break;
+        }
+    } else {
+        rc = (int)got;
+    }
+    if (buf != m->spare) kfree(buf);
+    return rc;
+}
+
 static int myfs_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count) {
     file_t* f = vn->fs_data;
     mount_t* m = f->m;
@@ -300,23 +554,80 @@ static int myfs_read(vnode_t* vn, uint64_t offset, uint8_t* buf, uint32_t count)
         kfree(text);
         return rc;
     }
-    if (offset >= vn->size) return 0;
-    if (count > vn->size - offset) count = (uint32_t)(vn->size - offset); /* no large buffer for a small file */
-    uint32_t size = 1U << 20, done = 0; /* let others have the lock from time to time */
-    uint8_t* copy = 0;
-    if (!is_kernel_memory(buf) && !(copy = copy_buffer(count, &size))) return -ENOMEM;
-    int64_t rc = 0;
+    uint32_t done = 0;
     while (done < count) {
-        uint32_t n = count - done < size ? count - done : size;
-        lock(m);
-        rc = mf_read(m->fs, m->sub, f->ino, offset + done, copy ? copy : buf + done, n);
-        unlock(m);
-        if (rc <= 0) break;
-        if (copy) memcpy(buf + done, copy, (size_t)rc);
-        done += (uint32_t)rc;
+        const uint64_t at = offset + done, size = f->size;
+        if (at >= size) break;
+        const uint32_t index = (uint32_t)(at / FRAME_SIZE), skip = (uint32_t)(at % FRAME_SIZE);
+        uint32_t n = FRAME_SIZE - skip;
+        if (n > count - done) n = count - done;
+        if (n > size - at) n = (uint32_t)(size - at);
+        uint64_t frame = pc_get(&f->pc, index);
+        if (!frame) {
+            lock(m);
+            const uint32_t wanted = pages_for((uint64_t)skip + (count - done));
+            f->ahead = index == f->ahead_at || index == 0 ? (f->ahead ? f->ahead * 2 : 8) : 0;
+            if (f->ahead > BATCH) f->ahead = BATCH;
+            const int rc = fill(f, index, wanted > f->ahead ? wanted : f->ahead, &frame);
+            unlock(m);
+            if (rc != 0) return done ? (int)done : rc;
+        }
+        f->ahead_at = index + 1;
+        /* The reference keeps the frame, so this can fault and wait */
+        memcpy(buf + done, (const uint8_t*)P2V(frame) + skip, n);
+        pmm_unref(frame);
+        done += n;
     }
-    kfree(copy);
-    return done ? (int)done : (int)rc;
+    return (int)done;
+}
+
+/* The rest of the last page gets visible when the file grows, and programs can have written there */
+static void clear_tail(file_t* f) {
+    const uint32_t tail = (uint32_t)(f->size % FRAME_SIZE);
+    const uint64_t frame = tail ? pc_get(&f->pc, (uint32_t)(f->size / FRAME_SIZE)) : 0;
+    if (!frame) return;
+    memset((uint8_t*)P2V(frame) + tail, 0, FRAME_SIZE - tail);
+    pmm_unref(frame);
+}
+
+static void set_size(file_t* f, uint64_t size) {
+    f->size = size;
+    if (f->vn) f->vn->size = size;
+}
+
+/* A part of one page. The lock is held, and the space is there. */
+static int write_page(file_t* f, uint64_t at, const uint8_t* data, uint32_t n) {
+    mount_t* m = f->m;
+    const uint32_t index = (uint32_t)(at / FRAME_SIZE), skip = (uint32_t)(at % FRAME_SIZE);
+    uint64_t frame = pc_get(&f->pc, index);
+    if (!frame) {
+        if (n == FRAME_SIZE || (uint64_t)index * FRAME_SIZE >= f->size) {
+            frame = pc_new_frame();
+            if (frame) {
+                memset(P2V(frame), 0, FRAME_SIZE);
+                pmm_ref(frame);
+                if (pc_add(&f->pc, index, frame) != 0) {
+                    pmm_unref(frame);
+                    frame = 0;
+                }
+            }
+        } else {
+            int rc = fill(f, index, 1, &frame);
+            if (rc != 0) return rc;
+        }
+    }
+    if (frame) {
+        memcpy((uint8_t*)P2V(frame) + skip, data, n);
+        /* The pages of the cache can go at any moment, but not while we have a reference */
+        const uint64_t again = pc_get(&f->pc, index);
+        if (again) pmm_unref(again);
+        if (again == frame) made_dirty(f, index);
+        pmm_unref(frame);
+        if (again == frame) return 0;
+    }
+    /* No memory for the cache: straight to the disk */
+    const int64_t rc = mf_write(m->fs, m->sub, f->ino, at, data, n);
+    return rc == n ? 0 : rc < 0 ? (int)rc : -EIO;
 }
 
 static int myfs_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t count) {
@@ -326,22 +637,41 @@ static int myfs_write(vnode_t* vn, uint64_t offset, const uint8_t* buf, uint32_t
     if (!S_ISREG(f->kind)) return -EINVAL;
     if (count > 0x7FFFF000U) count = 0x7FFFF000U;
     if (count == 0) return 0;
-    uint32_t size = 1U << 20, done = 0;
+    if (offset >= MF_MAX_SIZE) return -EFBIG;
+    if (count > MF_MAX_SIZE - offset) count = (uint32_t)(MF_MAX_SIZE - offset);
+    uint32_t size = COPY_MAX, done = 0;
     uint8_t* copy = 0;
     if (!is_kernel_memory(buf) && !(copy = copy_buffer(count, &size))) return -ENOMEM;
-    int64_t rc = 0;
-    while (done < count) {
+    int rc = 0;
+#if CONFIG_SHARE_FILE_PAGES
+    vma_file_changed((uint32_t)f->ino);
+#endif
+    while (done < count && rc == 0) {
         uint32_t n = count - done < size ? count - done : size;
         if (copy) memcpy(copy, buf + done, n);
+        const uint8_t* from = copy ? copy : buf + done;
         lock(m);
-        rc = mf_write(m->fs, m->sub, f->ino, offset + done, copy ? copy : buf + done, n);
-        if (rc > 0 && offset + done + (uint64_t)rc > vn->size) vn->size = offset + done + (uint64_t)rc;
+        /* mf_begin looks for the space and commits if that helps. The pages are the most that this can need. */
+        rc = mf_begin(m->fs, m->sub, pages_for((offset + done) % FRAME_SIZE + n) + 1, 0);
+        if (rc == 0 && offset + done > f->size) clear_tail(f);
+        for (uint32_t part = 0; part < n && rc == 0;) {
+            const uint64_t at = offset + done;
+            uint32_t k = FRAME_SIZE - (uint32_t)(at % FRAME_SIZE);
+            if (k > n - part) k = n - part;
+            rc = write_page(f, at, from + part, k);
+            if (rc != 0) break;
+            if (at + k > f->size) set_size(f, at + k);
+            part += k;
+            done += k;
+        }
+        if (m->dirty_pages > m->dirty_limit) { /* whoever writes a lot waits for the disk here */
+            const int wrc = write_back(m->fs);
+            if (rc == 0 && wrc != -ENOMEM) rc = wrc;
+        }
         unlock(m);
-        if (rc <= 0) break;
-        done += (uint32_t)rc;
     }
     kfree(copy);
-    return done ? (int)done : (int)rc;
+    return done ? (int)done : rc;
 }
 
 static int myfs_truncate(vnode_t* vn, uint64_t length) {
@@ -349,9 +679,62 @@ static int myfs_truncate(vnode_t* vn, uint64_t length) {
     mount_t* m = f->m;
     if (S_ISDIR(f->kind)) return -EISDIR;
     if (!S_ISREG(f->kind)) return -EINVAL;
+#if CONFIG_SHARE_FILE_PAGES
+    vma_file_changed((uint32_t)f->ino);
+#endif
     lock(m);
-    int rc = mf_truncate(m->fs, m->sub, f->ino, length);
-    if (rc == 0) vn->size = length;
+    const uint64_t before = f->size;
+    /* If this has to write and commit, then with the old size */
+    int rc = length > MF_MAX_SIZE ? -EFBIG : mf_begin(m->fs, m->sub, 2, length < before);
+    if (rc == 0) {
+        if (length > before) clear_tail(f);
+        set_size(f, length);
+        rc = mf_truncate(m->fs, m->sub, f->ino, length);
+        if (rc != 0) set_size(f, before);
+    }
+    if (rc == 0) {
+        f->mtime = time_now();
+        drop_pages(f, pages_for(length));
+        clear_tail(f);
+    }
+    unlock(m);
+    return rc;
+}
+
+/* A page of a shared mapping. Programs may write to it only while it is dirty: writing it back takes the right away. */
+static int myfs_map_shared(vnode_t* vn, uint64_t offset, process_t* p, uint64_t va, uint64_t pte_flags, int write) {
+    file_t* f = vn->fs_data;
+    mount_t* m = f->m;
+    const uint32_t index = (uint32_t)(offset / FRAME_SIZE);
+    uint64_t frame = 0;
+    int rc = 0;
+    if (!S_ISREG(f->kind)) return -EINVAL;
+    lock(m);
+    if (offset >= f->size) rc = -EFAULT;
+    if (rc == 0 && write) rc = mf_begin(m->fs, m->sub, 2, 0);
+    if (rc == 0) {
+        f->ahead = index == f->ahead_at ? (f->ahead ? f->ahead * 2 : 8) : 0;
+        if (f->ahead > BATCH) f->ahead = BATCH;
+        f->ahead_at = index + 1;
+        rc = fill(f, index, f->ahead ? f->ahead : 1, &frame);
+    }
+    if (rc == 0) {
+        const uint64_t flags = irq_save();
+        const uint64_t again = pc_get(&f->pc, index); /* a frame outside the cache would be a private copy */
+        if (again) pmm_unref(again);
+        if (again != frame || !pmm_charge_cached(frame, p->agent_id)) {
+            rc = -ENOMEM;
+        } else {
+            if (write) made_dirty(f, index);
+            if (!pc_is_dirty(&f->pc, index)) pte_flags &= ~(uint64_t)PAGE_WRITE;
+            vmm_unmap_user_page(&p->as, va);
+            if (vmm_map_page(&p->as, va, frame, pte_flags) == 0) pmm_ref(frame);
+            else rc = -ENOMEM;
+        }
+        irq_restore(flags);
+        pmm_unref(frame);
+    }
+    if (rc == 0 && write && m->dirty_pages > m->dirty_limit) write_back(m->fs); /* the program faults again */
     unlock(m);
     return rc;
 }
@@ -373,6 +756,11 @@ static int myfs_stat(vnode_t* vn, struct stat* st) {
     mf_inode_t i;
     lock(m);
     int rc = mf_getattr(m->fs, m->sub, f->ino, &i);
+    if (f->on_dirty) { /* the disk does not know yet */
+        i.size = f->size;
+        i.mtime = i.ctime = f->mtime;
+        if (f->size > MF_INLINE_MAX && i.blocks < f->pc.dirty_count) i.blocks = f->pc.dirty_count;
+    }
     unlock(m);
     if (rc != 0) return rc;
     memset(st, 0, sizeof(*st));
@@ -398,13 +786,15 @@ static const struct fs_ops myfs_ops = {
     .lookup = myfs_lookup, .read = myfs_read, .write = myfs_write, .create = myfs_create, .mkdir = myfs_mkdir,
     .unlink = myfs_unlink, .rmdir = myfs_rmdir, .rename = myfs_rename, .readdir = myfs_readdir, .truncate = myfs_truncate,
     .stat = myfs_stat, .cleanup = myfs_cleanup, .symlink = myfs_symlink, .link = myfs_link, .chmod = myfs_chmod,
+    .map_shared = myfs_map_shared,
 };
 
 /* ---- mounting ------------------------------------------------------------ */
 
 static int commit(mount_t* m) {
     m->committed = timer_get_ticks();
-    return mf_commit(m->fs);
+    const int rc = mf_commit(m->fs), last = stage_out(m); /* the second copy of the superblock */
+    return rc != 0 ? rc : last;
 }
 
 static void sleep_until(uint32_t deadline) {
@@ -424,6 +814,7 @@ static void commit_thread(void) {
             lock(m);
             if (m->reaping && !m->fs->read_only) m->reaping = mf_sub_reap(m->fs, 256) == 1;
             if (timer_get_ticks() - m->committed >= COMMIT_TICKS) commit(m);
+            sweep(m);
             unlock(m);
         }
         kmutex_end_long_op(&s_list_lock);
@@ -464,11 +855,17 @@ static int myfs_mount(block_device_t* dev, const char* options, int read_only, v
     mount_t* m = kmalloc(sizeof(*m));
     if (!m) return -ENOMEM;
     memset(m, 0, sizeof(*m));
+    m->spare = kmalloc(FRAME_SIZE);
+    if (!m->spare) {
+        kfree(m);
+        return -ENOMEM;
+    }
+    m->stage = pmm_plenty() ? kmalloc(BATCH * MF_BLOCK) : 0;
     m->dev = dev;
     m->dev_id = 0x20000 + __sync_fetch_and_add(&s_next_id, 1) % 0x10000;
     m->committed = timer_get_ticks();
     kmutex_init(&m->lock, "myfs");
-    const mf_dev_t d = { dev, dev->sectors / (MF_BLOCK / 512), dev_read, dev_write, dev_flush, dev_now };
+    const mf_dev_t d = { m, dev->sectors / (MF_BLOCK / 512), dev_read, dev_write, dev_flush, dev_now };
     uint32_t flags = read_only ? MF_MOUNT_RO : 0;
     if (option(options, "rollback", name, sizeof(name)) == 0) flags |= MF_MOUNT_ROLLBACK;
     lock(m);
@@ -476,6 +873,12 @@ static int myfs_mount(block_device_t* dev, const char* options, int read_only, v
     if (rc == 0) {
         /* 1/64 of the free memory for nodes, and the same for changed ones; between 256 KB and 4 MB */
         uint64_t n = pmm_free_count() / 64;
+        m->fs->user = m;
+        m->fs->write_back = write_back;
+        /* A tenth of the memory, between 1 and 64 MB */
+        m->dirty_limit = (uint32_t)(pmm_total_count() / 10);
+        if (m->dirty_limit < 256) m->dirty_limit = 256;
+        if (m->dirty_limit > 16384) m->dirty_limit = 16384;
         m->fs->clean_max = m->fs->dirty_max = n < 64 ? 64 : n > 1024 ? 1024 : (uint32_t)n;
         const int want = option(options, "subvol", name, sizeof(name));
         rc = want == 0 ? mf_sub_find(m->fs, name, &id) : want == -ENOENT ? 0 : want;
@@ -487,6 +890,8 @@ static int myfs_mount(block_device_t* dev, const char* options, int read_only, v
     unlock(m);
     if (rc != 0) {
         kmutex_destroy(&m->lock);
+        kfree(m->stage);
+        kfree(m->spare);
         kfree(m);
         return rc;
     }
@@ -514,8 +919,9 @@ static int myfs_unmount(void* state, vnode_t* root) {
     kmutex_begin_long_op(&s_list_lock);
     lock(m);
     int busy = root->refcount > 1;
-    for (file_t* f = m->files; f; f = f->next)
-        if (f->ino != MF_ROOT_INO) busy = 1;
+    for (uint32_t i = 0; i < FILE_BUCKETS; i++)
+        for (const file_t* f = m->files[i]; f; f = f->next)
+            if (f->refs && f->ino != MF_ROOT_INO) busy = 1;
     if (!busy) {
         for (mount_t** at = &s_mounts; *at; at = &(*at)->next)
             if (*at == m) { *at = m->next; break; }
@@ -528,9 +934,16 @@ static int myfs_unmount(void* state, vnode_t* root) {
     lock(m);
     int rc = commit(m);
     if (rc != 0) kprintf("myfs: the last changes could not be written (error %d)\n", rc);
+    for (uint32_t i = 0; i < FILE_BUCKETS; i++)
+        while (m->files[i]) {
+            drop_pages(m->files[i], 0);
+            free_file(m->files[i]);
+        }
     mf_unmount(m->fs);
     unlock(m);
     kmutex_destroy(&m->lock);
+    kfree(m->stage);
+    kfree(m->spare);
     kfree(m);
     return 0;
 }

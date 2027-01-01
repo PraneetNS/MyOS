@@ -7,6 +7,7 @@
 #include "io.h"
 #include "agent.h"
 #include "bcache.h"
+#include "pagecache.h"
 
 /* Support up to 16GB of physical RAM in x86-64 long mode:
    16GB / 4096 = 4,194,304 frames.
@@ -20,7 +21,10 @@ static uint64_t first_free = 0; /* no frame below this one is free */
 static uint64_t highest_freed = 0; /* for pmm_alloc_frame_high() */
 static uint16_t* frame_refcount = 0;
 static uint8_t* frame_owner = 0;
-_Static_assert(MAX_AGENTS <= UINT8_MAX, "agent IDs must fit in the frame owner table");
+/* The frame belongs to the page cache. An agent is charged for it only while it is mapped somewhere. */
+#define OWNER_CACHE 0x80U
+_Static_assert(MAX_AGENTS < OWNER_CACHE, "agent IDs must fit in the frame owner table");
+static uint32_t cached_in_use = 0; /* frames of the page cache with more than one reference */
 static uint64_t highest_frame = 0;
 static uint64_t free_frames = 0;
 static uint64_t total_usable_frames = 0;
@@ -43,12 +47,15 @@ static int frames_left(uint64_t count) {
 
 /* Interrupts are off. When frames get short, the block cache gives some back; early, because it cannot always. */
 static int frames_available(uint64_t count) {
-    if (free_frames < total_usable_frames / 16 + count) bcache_reclaim((uint32_t)count + 64);
+    if (free_frames < total_usable_frames / 16 + count) {
+        const uint32_t want = (uint32_t)count + 64, got = bcache_reclaim(want);
+        if (got < want) pagecache_reclaim(want - got);
+    }
     return frames_left(count);
 }
 
 int pmm_can_allocate(uint64_t count) {
-    return free_frames + bcache_reclaimable() >= count + (s_emergency ? 0 : PMM_RESERVE);
+    return free_frames + bcache_reclaimable() + pagecache_reclaimable() >= count + (s_emergency ? 0 : PMM_RESERVE);
 }
 
 int pmm_plenty(void) {
@@ -293,7 +300,7 @@ uint64_t pmm_alloc_agent_frame(int agent_id, const char* detail) {
 
 int pmm_frame_agent_id(uint64_t phys_addr) {
     uint64_t index = phys_addr / FRAME_SIZE;
-    return frame_owner && index <= highest_frame ? frame_owner[index] : 0;
+    return frame_owner && index <= highest_frame ? (int)(frame_owner[index] & ~OWNER_CACHE) : 0;
 }
 
 /* Allocate a frame strictly below 4GB (0x100000000) for legacy 32-bit DMA (virtio-net, ATA) */
@@ -349,9 +356,10 @@ uint64_t pmm_alloc_contiguous_frames(size_t count) {
     if (count == 0) return 0;
     if (count == 1) return pmm_alloc_frame();
     uint64_t phys = find_contiguous(count);
-    if (!phys && bcache_reclaimable()) { /* perhaps the block cache is in the way */
+    if (!phys && (bcache_reclaimable() || pagecache_reclaimable())) { /* perhaps a cache is in the way */
         uint64_t flags = irq_save();
         bcache_reclaim(UINT32_MAX);
+        pagecache_reclaim(UINT32_MAX);
         irq_restore(flags);
         phys = find_contiguous(count);
     }
@@ -368,7 +376,7 @@ void pmm_ref(uint64_t phys_addr) {
     uint64_t flags = irq_save();
     uint64_t frame = phys_addr / FRAME_SIZE;
     if (frame < MAX_FRAMES && frame_refcount && frame_refcount[frame] != REFCOUNT_PINNED) {
-        frame_refcount[frame]++;
+        if (++frame_refcount[frame] == 2 && (frame_owner[frame] & OWNER_CACHE)) cached_in_use++;
     }
     irq_restore(flags);
 }
@@ -393,6 +401,12 @@ void pmm_unref(uint64_t phys_addr) {
     }
 
     frame_refcount[frame]--;
+    if (frame_refcount[frame] == 1 && (frame_owner[frame] & OWNER_CACHE)) {
+        cached_in_use--;
+        const int agent = (int)(frame_owner[frame] & ~OWNER_CACHE);
+        if (agent) agent_uncharge_mem(agent, 1);
+        frame_owner[frame] = OWNER_CACHE;
+    }
     if (frame_refcount[frame] == 0) {
         if (frame_owner[frame]) {
             agent_uncharge_mem(frame_owner[frame], 1);
@@ -403,6 +417,37 @@ void pmm_unref(uint64_t phys_addr) {
     }
     irq_restore(flags);
 }
+
+/* For the page cache. It has the only reference to the frame. */
+void pmm_cache(uint64_t phys_addr) {
+    frame_owner[phys_addr / FRAME_SIZE] = OWNER_CACHE;
+}
+
+/* The page cache lets go of the frame; whoever has mapped it keeps it, and stays charged */
+void pmm_uncache(uint64_t phys_addr) {
+    uint64_t flags = irq_save();
+    const uint64_t frame = phys_addr / FRAME_SIZE;
+    if (frame_refcount[frame] > 1) cached_in_use--;
+    frame_owner[frame] &= (uint8_t)~OWNER_CACHE;
+    irq_restore(flags);
+}
+
+/* An agent maps a frame of the page cache. 0: its memory budget does not allow it. The first one pays. */
+int pmm_charge_cached(uint64_t phys_addr, int agent_id) {
+    uint64_t flags = irq_save();
+    uint8_t* owner = &frame_owner[phys_addr / FRAME_SIZE];
+    int ok = 1;
+#ifndef MYOS_MUTATE_MEM_CACHED
+    if (agent_id > 0 && *owner == OWNER_CACHE) {
+        ok = agent_try_charge_mem(agent_id, 1, "memory: mapped file page");
+        if (ok) *owner = (uint8_t)(OWNER_CACHE | (uint32_t)agent_id);
+    }
+#endif
+    irq_restore(flags);
+    return ok;
+}
+
+uint32_t pmm_cached_in_use(void) { return cached_in_use; }
 
 void pmm_free_frame(uint64_t phys_addr) {
     pmm_unref(phys_addr);
@@ -420,7 +465,7 @@ uint64_t pmm_free_count(void) {
 
 /* What programs can get: with the frames that the block cache would give back */
 uint64_t pmm_free_frame_count(void) {
-    return free_frames + bcache_reclaimable();
+    return free_frames + bcache_reclaimable() + pagecache_reclaimable();
 }
 
 uint64_t pmm_total_count(void) {

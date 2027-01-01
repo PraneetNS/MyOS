@@ -3,6 +3,7 @@
 
     hwtest_myfs_vm.py             random operations against a model, ordinary programs, 8 power cuts
     hwtest_myfs_vm.py --kills N   only the power cuts, N of them
+    hwtest_myfs_vm.py --only pages   one part: operations, programs, damage, repair, pages, memory
 
 A power cut is a QEMU that gets killed while operations run. Afterwards the disk must pass the check
 without repair, and hold exactly what the model has after one of the operations: one that is not older
@@ -47,6 +48,7 @@ class Tools:
         self.work, self.host = work, f"{work}/myfs"
         sh("bash", f"{HERE}/build_myfs_tool.sh", self.host)
         sh(f"{HERE}/myos-gcc", "-O2", f"{HERE}/ext_ops.c", "-o", f"{work}/ops.elf")
+        sh(f"{HERE}/myos-gcc", "-O2", f"{HERE}/pagetest.c", "-o", f"{work}/pagetest.elf")
 
     def image(self, name, mb):
         path = f"{self.work}/{name}.img"
@@ -171,6 +173,49 @@ def damage(t):
     return "damage"
 
 
+def pages(t):
+    """read, write and shared mappings see the same pages, and all of it reaches the disk"""
+    image = t.image("pages", 400)
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf"}
+    with KernelVM(files, extra=nvme(image), mem="96M") as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf map /mnt/e", "PAGES PASSED: map", timeout=60)
+        # More than fits into memory, written and changed through a mapping
+        vm.check("/home/pagetest.elf big /mnt/e 160", "PAGES PASSED: big", timeout=100)
+        vm.check("/home/pagetest.elf full /mnt/e", "PAGES PASSED: full", timeout=100)
+        vm.check("umount /mnt/e ; mount", absent=("/mnt/e",))
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf after /mnt/e", "PAGES PASSED: after", timeout=60)
+        # Synced through a mapping, then the power goes
+        vm.check("/home/pagetest.elf sync /mnt/e", "PAGES PASSED: sync", timeout=60)
+        healthy(vm)
+        vm.vm.proc.kill()
+        vm.vm.proc.wait()
+    t.check(image)
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e")
+        vm.check("mount /dev/nvme0n1 /mnt/e ; /home/pagetest.elf synced /mnt/e", "PAGES PASSED: synced")
+        healthy(vm)
+        vm.poweroff()
+    return "pages"
+
+
+def memory(t):
+    """An agent pays for the file pages that it maps, and gets no more of them than its budget allows"""
+    image = t.image("mem", 100)
+    files = {"/home/pagetest.elf": f"{t.work}/pagetest.elf"}
+    with KernelVM(files, extra=nvme(image)) as vm:
+        vm.run("mkdir /mnt ; mkdir /mnt/e ; mount /dev/nvme0n1 /mnt/e")
+        vm.check("/home/pagetest.elf big /mnt/e 40", "PAGES PASSED: big", timeout=60)
+        vm.run("agentctl create small --fs-read / --fs-write /mnt/e --exec / --mem 8192 --procs 4")
+        vm.check("agentctl run 1 /home/pagetest.elf touch /mnt/e", "BUDGET EXCEEDED: mem pages", absent=("PAGES PASSED",), timeout=60)
+        # What it had is given back
+        vm.run("agentctl create large --fs-read / --fs-write /mnt/e --exec / --mem 12000 --procs 4")
+        vm.check("agentctl run 2 /home/pagetest.elf touch /mnt/e ; agentctl run 2 /home/pagetest.elf touch /mnt/e ; echo 'E'ND", "PAGES PASSED: touch", "END", timeout=60)
+        healthy(vm)
+        vm.poweroff()
+    return "memory"
+
+
 def repair(t):
     """All of the reference table is damaged: the program makes it again, and the files are all there"""
     image, m = t.image("fix", 40), new_model()
@@ -243,10 +288,20 @@ def power_cut(t, seed):
 
 def main():
     kills = int(sys.argv[sys.argv.index("--kills") + 1]) if "--kills" in sys.argv else 0
+    parts = (operations, programs, damage, repair, pages, memory)
+    if "--only" in sys.argv:
+        name = sys.argv[sys.argv.index("--only") + 1]
+        with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
+            try:
+                print("passed:", {f.__name__: f for f in parts}[name](Tools(work)))
+            except AssertionError as e:
+                print(f"FAILED: {e}")
+                return 1
+        return 0
     with tempfile.TemporaryDirectory(dir=os.environ.get("MYOS_TMPDIR", "/var/tmp")) as work:
         t = Tools(work)
         with concurrent.futures.ThreadPoolExecutor(6 if kills else 2) as pool:
-            jobs = [] if kills else [pool.submit(f, t) for f in (operations, programs, damage, repair)]
+            jobs = [] if kills else [pool.submit(f, t) for f in parts]
             cuts = [pool.submit(power_cut, t, s) for s in range(1, (kills or 8) + 1)]
             bad = 0
             for j in jobs + cuts:

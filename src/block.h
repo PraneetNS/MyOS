@@ -49,6 +49,8 @@ typedef struct block_device {
     int users;                   /* mounts and open claims */
     kmutex_t lock;
     struct block_cache* cache;
+    uint8_t* bulk;               /* buffer for large requests, made when first needed */
+    uint32_t bulk_frames;
     struct block_device* next;
 } block_device_t;
 
